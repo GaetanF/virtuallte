@@ -1512,6 +1512,15 @@ static int challenge_verdict(struct ims_registration *reg,
         rc = CHALLENGE_UNANSWERABLE;
         goto out;
     }
+    /* The attempt answers IMS_REG_MAX_AUTH_ROUNDS valid challenges at
+     * most: one it will not answer is neither recorded nor keyed. */
+    if (reg->auth_rounds >= IMS_REG_MAX_AUTH_ROUNDS) {
+        reg->auth_fail = IMS_REG_AUTH_ROUNDS;
+        LOG_WRN(IMS, "IMS AKA: %d challenges answered in this attempt already, "
+                "this one not recorded nor answered", reg->auth_rounds);
+        rc = CHALLENGE_UNANSWERABLE;
+        goto out;
+    }
     /* 4. (With IPsec, the Security-Server is read here, 24229a.txt:5464.)
      * 5. The new SQN state recorded durably before anything of this
      *    challenge is answered or used: without IPsec, USIM_USE_IMS. The
@@ -2091,7 +2100,14 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     }
 
     if (deregistering) {
-        /* Nothing more to do: the network expires the binding. */
+        /* Nothing more to do: the network expires the binding. Nothing of
+         * a challenge outlives it (no REGISTER is built from idle). */
+        reg->have_challenge = false;
+        reg->challenge_accepted = false;
+        reg->challenge_refused = false;
+        reg->resync = false;
+        memset(reg->auts, 0, sizeof(reg->auts));
+        ims_reg_wipe_aka(reg);
         reg->state = IMS_REG_IDLE;
         reg->refresh_at_ms = 0;
         reg->n_service_routes = 0;

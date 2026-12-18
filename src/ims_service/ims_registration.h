@@ -250,6 +250,8 @@ enum ims_reg_auth_fail {
     IMS_REG_AUTH_RAND_SEEN,     /* RAND accepted once already: no answer */
     IMS_REG_AUTH_STATE_IO,      /* the state not durable: no answer */
     IMS_REG_AUTH_NO_STATE,      /* no USIM state: no answer */
+    IMS_REG_AUTH_ROUNDS,        /* valid, but the attempt answered enough:
+                                 * not recorded, no answer */
 };
 
 struct ims_registration {

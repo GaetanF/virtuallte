@@ -5924,8 +5924,111 @@ static void test_auts_kept_until_challenge_replaced(void)
     assert(!strcmp(first, again) && !strstr(req.authorization, "response=\"\""));
 }
 
+/* ------------------------------------------------------------------------ */
+/* a challenge the attempt will not answer                                   */
+/* ------------------------------------------------------------------------ */
+
+/* Registered on `f` (permissive), then stopped: the de-REGISTER built. */
+static void registered_then_stopped(struct ims_registration *reg,
+                                    struct ims_usim_fake *f,
+                                    struct ims_usim_ops *ops)
+{
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true), ok = response(200, 3600);
+
+    start_pol(reg, f, ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(reg, &req) == 0);
+    assert(ims_reg_on_response(reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_stop(reg, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(reg, &req) == 0);
+}
+
+/*
+ * A de-REGISTER challenged a third time with a valid challenge: the
+ * attempt answers two at most, so the third is neither recorded in the
+ * USIM state nor keyed, and nothing of it is left once idle.
+ */
+static void test_ck_ik_wiped_on_dereg_round_limit(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true);
+    unsigned accepts;
+
+    fake_init_permissive(&f);
+    registered_then_stopped(&reg, &f, &ops);
+    accepts = f.accepts;
+    for (int k = 0; k < 2; k++) {
+        assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+        assert(ims_reg_build_request(&reg, &req) == 0);
+    }
+    assert(f.accepts == accepts + 2);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_DEREGISTERED);
+    assert(f.accepts == accepts + 2);   /* the third: never recorded */
+    assert(reg.state == IMS_REG_IDLE);
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+    assert(!reg.have_challenge && !reg.challenge_accepted);
+}
+
+/*
+ * Three invalid challenges on a de-REGISTER (SQN behind each time): the
+ * third is not answered, and no challenge, AUTS or resync mark is left
+ * once idle (a later REGISTER could not be built from them).
+ */
+static void test_dereg_third_invalid_leaves_nothing(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true);
+
+    fake_init_permissive(&f);
+    registered_then_stopped(&reg, &f, &ops);
+    f.permissive = false;
+    usim_sqn_init(&f.sqn, SQN);         /* every challenge() now behind */
+    for (int k = 0; k < 2; k++) {
+        assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+        assert(reg.auth_fail == IMS_REG_AUTH_SQN && reg.resync);
+        assert(ims_reg_build_request(&reg, &req) == 0);
+    }
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_DEREGISTERED);
+    assert(reg.state == IMS_REG_IDLE);
+    assert(!reg.have_challenge && !reg.challenge_refused && !reg.resync);
+    assert(bytes_zero(reg.auts, sizeof(reg.auts)));
+}
+
+/* A refresh's challenge judged valid, then a stop before the refresh is
+ * built: its keys go with the stop, not at the de-REGISTER's build. */
+static void test_ck_ik_wiped_on_stop_before_build(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true), ok = response(200, 3600);
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(reg.aka.valid);
+    assert(ims_reg_stop(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
 int main(void)
 {
+    test_ck_ik_wiped_on_dereg_round_limit();
+    test_dereg_third_invalid_leaves_nothing();
+    test_ck_ik_wiped_on_stop_before_build();
     test_auts_kept_until_challenge_replaced();
     test_akav2_offered_never_answered_v1();
     test_network_order_wins();
