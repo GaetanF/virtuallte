@@ -1538,6 +1538,133 @@ static void test_reaka_offer_avoids_both_sets(void)
     printf("test_reaka_offer_avoids_both_sets: ok\n");
 }
 
+/* With cur and a temporary set held, a new offer (a REGISTER answered by a
+ * MAC-invalid 401 before the caller dropped the temporary set) draws
+ * neither of the temporary set's P-CSCF SPIs (33203.txt:1318): the RNG
+ * returns its spi_pc, then its spi_ps. */
+static void test_offer_avoids_temporary_set_spis(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_set_status t;
+    uint32_t script[5];
+    char sc[512];
+    uint32_t cu, us;
+    uint16_t pc, ps;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    offer(ip);
+    assert(challenge(ip, GCM, 2, CK2, IK2, NOW0 + 1000) == IMS_IPSEC_R_NONE);
+    t = set_of(ip, IMS_IPSEC_ROLE_NEXT);
+    assert(t.spi_pc == 9004 && t.spi_ps == 9005);
+    script[0] = t.spi_pc;
+    script[1] = 3000;
+    script[2] = t.spi_ps;
+    script[3] = 4000;
+    script[4] = 0;
+    g_rng = (struct rng){ script, 5, 0, 0, 0, 0 };
+    assert(ims_ipsec_offer(ip, sc, sizeof(sc)) > 0);
+    sc_values(sc, &cu, &us, &pc, &ps);
+    assert(cu == 3000 && us == 4000);
+    ims_ipsec_destroy(ip);
+    printf("test_offer_avoids_temporary_set_spis: ok\n");
+}
+
+/* The ids, roles, pending transactions and expiries of the sets held. */
+struct sets_snap { uint8_t n; struct { ims_ipsec_set_id id; uint8_t role; uint32_t pending;
+                                       uint64_t exp; } s[2]; uint32_t txn_lost; };
+
+static struct sets_snap snap(const struct ims_ipsec *ip)
+{
+    struct ims_ipsec_status st;
+    struct sets_snap z;
+
+    memset(&z, 0, sizeof(z));
+    ims_ipsec_get_status(ip, &st);
+    z.n = st.n_sets;
+    for (unsigned i = 0; i < st.n_sets; i++) {
+        z.s[i].id = st.sets[i].id;
+        z.s[i].role = st.sets[i].role;
+        z.s[i].pending = st.sets[i].pending_txn;
+        z.s[i].exp = st.sets[i].expires_at_ms;
+    }
+    z.txn_lost = st.txn_lost;
+    return z;
+}
+
+static bool snap_eq(const struct sets_snap *a, const struct sets_snap *b)
+{
+    if (a->n != b->n || a->txn_lost != b->txn_lost)
+        return false;
+    for (unsigned i = 0; i < a->n; i++)
+        if (a->s[i].id != b->s[i].id || a->s[i].role != b->s[i].role ||
+            a->s[i].pending != b->s[i].pending || a->s[i].exp != b->s[i].exp)
+            return false;
+    return true;
+}
+
+/* A 401 with RAND k and the n Security-Server values v. */
+static enum ims_ipsec_reason challenge_v(struct ims_ipsec *ip, const char *const *v, size_t n,
+                                         uint8_t k, size_t verify_cap, uint64_t now)
+{
+    char verify[512];
+    struct ims_ipsec_verdict vd[4];
+    size_t nv = 0;
+    uint8_t rand[16];
+
+    rand_of(rand, k);
+    return ims_ipsec_on_challenge(ip, v, n, CK2, IK2, rand, now, verify, verify_cap, vd, 4,
+                                  &nv);
+}
+
+/* Every refused 401 (steps 1 to 6) leaves every set as it was: while old
+ * retires with a ringing INVITE on it, and while a temporary set waits for
+ * its 200. */
+static void test_refused_challenge_keeps_every_set(void)
+{
+    static const char *const bad[1] = { "ipsec-3gpp;;;=" };
+    static const char *const none_common[1] = {
+        "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=9100;spi-s=9101;port-c=6100;"
+        "port-s=6101" };
+    static const char *const fine[1] = {
+        "ipsec-3gpp;alg=hmac-sha2-256-128;ealg=aes-cbc;spi-c=9100;spi-s=9101;port-c=6100;"
+        "port-s=6101" };
+    struct reauth r;
+    struct sets_snap before, after;
+
+    /* cur and old, old with a pending INVITE. */
+    reauth_setup(&r, 1);
+    reauth_200(&r);
+    before = snap(r.ip);
+    assert(before.n == 2);
+    assert(challenge_v(r.ip, fine, 1, 3, 512, NOW0 + 2000) == IMS_IPSEC_R_NO_PORT);
+    offer(r.ip);
+    assert(challenge_v(r.ip, NULL, 0, 3, 512, NOW0 + 2000) == IMS_IPSEC_R_NO_SERVER);
+    assert(challenge_v(r.ip, bad, 1, 3, 512, NOW0 + 2000) == IMS_IPSEC_R_BAD_SERVER);
+    assert(challenge_v(r.ip, none_common, 1, 3, 512, NOW0 + 2000) == IMS_IPSEC_R_NO_COMMON);
+    assert(challenge_v(r.ip, fine, 1, 3, 10, NOW0 + 2000) == IMS_IPSEC_R_BAD_SERVER);
+    assert(challenge_v(r.ip, fine, 1, 2, 512, NOW0 + 2000) == IMS_IPSEC_R_RAND_REUSED);
+    after = snap(r.ip);
+    assert(snap_eq(&before, &after));
+    assert(set_of(r.ip, IMS_IPSEC_ROLE_OLD).id == r.old.id);
+    reauth_done(&r);
+
+    /* cur and a temporary set. */
+    reauth_setup(&r, 1);
+    before = snap(r.ip);
+    assert(before.n == 2);
+    assert(challenge_v(r.ip, NULL, 0, 3, 512, NOW0 + 2000) == IMS_IPSEC_R_NO_SERVER);
+    assert(challenge_v(r.ip, bad, 1, 3, 512, NOW0 + 2000) == IMS_IPSEC_R_BAD_SERVER);
+    assert(challenge_v(r.ip, none_common, 1, 3, 512, NOW0 + 2000) == IMS_IPSEC_R_NO_COMMON);
+    assert(challenge_v(r.ip, fine, 1, 3, 10, NOW0 + 2000) == IMS_IPSEC_R_BAD_SERVER);
+    assert(challenge_v(r.ip, fine, 1, 1, 512, NOW0 + 2000) == IMS_IPSEC_R_RAND_REUSED);
+    assert(challenge_v(r.ip, fine, 1, 2, 512, NOW0 + 2000) == IMS_IPSEC_R_RETRANSMIT);
+    after = snap(r.ip);
+    assert(snap_eq(&before, &after));
+    assert(set_of(r.ip, IMS_IPSEC_ROLE_NEXT).id == r.cur.id);
+    reauth_done(&r);
+    printf("test_refused_challenge_keeps_every_set: ok\n");
+}
+
 /* --- invariants ------------------------------------------------------------ */
 
 struct spy { unsigned calls, earlier; };
@@ -1745,6 +1872,8 @@ int main(void)
     test_reaka_offer_avoids_live_spis();
     test_new_offer_avoids_pending_offer();
     test_reaka_offer_avoids_both_sets();
+    test_offer_avoids_temporary_set_spis();
+    test_refused_challenge_keeps_every_set();
     test_set_expiry_never_earlier();
     test_wipe_all_zeroes_keys();
     test_no_wake_without_deadline();

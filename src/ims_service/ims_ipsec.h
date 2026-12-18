@@ -192,6 +192,12 @@ struct ims_ipsec_verdict { enum ims_sec_suite suite; char alg[24], ealg[24]; boo
  *     reg_await_auth_ms (24229a.txt:5470, :14132): R_CRYPTO if refused.
  * R_NONE on success. Returns 1 to 6 leave every set as it was. The copies of
  * CK and IK made here are wiped on every path.
+ *
+ * A second 401 refused at steps 2 to 6 while a temporary set exists still
+ * ends the earlier authentication: one registration procedure at a time
+ * (33203.txt:1561). The caller then calls ims_ipsec_on_reauth_failed to
+ * delete that temporary set; this call does not, so that a refusal leaves
+ * the sets untouched.
  */
 enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
         const char *const *server, size_t n_server,
