@@ -87,7 +87,14 @@ enum ue_ims_ipsec_mode { UE_IMS_IPSEC_DISABLED = 0, UE_IMS_IPSEC_REQUIRED };
 enum ue_ims_ipsec_policy { UE_IMS_IPSEC_POLICY_STANDARD = 0,
                            UE_IMS_IPSEC_POLICY_LAB_COMPAT };
 
+/* [ims] aka_policy: the AKA algorithms the UE answers. standard: AKAv2-
+ * SHA-256 and AKAv1-MD5; strict: AKAv2-SHA-256 only; lab-legacy: standard
+ * and the historical Digest MD5 (never with ipsec = required). */
+enum ue_ims_aka_policy { UE_IMS_AKA_POLICY_STANDARD = 0, UE_IMS_AKA_POLICY_STRICT,
+                         UE_IMS_AKA_POLICY_LAB_LEGACY };
+
 const char *ue_ims_ipsec_mode_name(enum ue_ims_ipsec_mode m);
+const char *ue_ims_aka_policy_name(enum ue_ims_aka_policy p);
 const char *ue_ims_ipsec_policy_name(enum ue_ims_ipsec_policy p);
 
 /* [ims] max_refresh_interval_s: 0 (off) or within these bounds. The floor
@@ -99,6 +106,7 @@ struct ue_ims_config {
     bool enabled;
     enum ue_ims_ipsec_mode ipsec;          /* default DISABLED */
     enum ue_ims_ipsec_policy ipsec_policy; /* default STANDARD */
+    enum ue_ims_aka_policy aka_policy;     /* default STANDARD */
     /* [ims] ipsec_port_range: the UE's protected ports port_uc and port_us
      * are taken in [lo, hi], excluded ports skipped (ims_ipsec_ports.h).
      * Default 5100-5199. */

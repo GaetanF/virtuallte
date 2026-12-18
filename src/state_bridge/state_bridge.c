@@ -31,7 +31,8 @@
 enum bridge_command_type {
     BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT,
     BRIDGE_IMS_RECYCLE, BRIDGE_ATTACH, BRIDGE_ADMIN_DATA, BRIDGE_END_ONCE,
-    BRIDGE_USIM_CHECK, BRIDGE_USIM_ACCEPT
+    BRIDGE_USIM_CHECK, BRIDGE_USIM_ACCEPT, BRIDGE_USIM_AKAV2_LEARNED,
+    BRIDGE_USIM_LEARN_AKAV2
 };
 
 struct bridge_command {
@@ -45,6 +46,8 @@ struct bridge_command {
     const uint8_t *rand, *sqn;
     uint8_t *sqn_ms;
     bool with_sa;
+    /* BRIDGE_USIM_AKAV2_LEARNED, BRIDGE_USIM_LEARN_AKAV2: the pair. */
+    const char *impi, *realm;
     int result;
     bool done;
     pthread_cond_t done_cond;
@@ -384,6 +387,18 @@ static void bridge_execute_commands(struct state_bridge *b)
                 : -ENODEV;
             usim_cmd_ran_here(b);
             break;
+        case BRIDGE_USIM_AKAV2_LEARNED:
+            cmd->result = b->usim
+                ? (usim_state_akav2_learned(b->usim, cmd->impi, cmd->realm) ? 1 : 0)
+                : -ENODEV;
+            usim_cmd_ran_here(b);
+            break;
+        case BRIDGE_USIM_LEARN_AKAV2:
+            cmd->result = b->usim
+                ? (int)usim_state_learn_akav2(b->usim, cmd->impi, cmd->realm)
+                : -ENODEV;
+            usim_cmd_ran_here(b);
+            break;
         case BRIDGE_DISCONNECT:
             /* Data only: the radio, the registration and the IMS PDU stay. */
             cmd->result = ue_engine_set_desired(&b->engine, UE_SESS_INTERNET,
@@ -476,6 +491,22 @@ static int bridge_ims_usim_accept(void *ud, const uint8_t rand[16],
 {
     struct bridge_command cmd = { .type = BRIDGE_USIM_ACCEPT, .rand = rand,
                                   .sqn = sqn, .with_sa = with_sa };
+
+    return bridge_submit(ud, &cmd);
+}
+
+static int bridge_ims_akav2_learned(void *ud, const char *impi, const char *realm)
+{
+    struct bridge_command cmd = { .type = BRIDGE_USIM_AKAV2_LEARNED,
+                                  .impi = impi, .realm = realm };
+
+    return bridge_submit(ud, &cmd);
+}
+
+static int bridge_ims_learn_akav2(void *ud, const char *impi, const char *realm)
+{
+    struct bridge_command cmd = { .type = BRIDGE_USIM_LEARN_AKAV2,
+                                  .impi = impi, .realm = realm };
 
     return bridge_submit(ud, &cmd);
 }
@@ -1268,9 +1299,12 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
     ims_service_set_notify_callback(bridge->ims, bridge_ims_notify_cb, bridge);
     ims_service_set_recycle_callback(bridge->ims, bridge_ims_recycle_cb, bridge);
     {
-        const struct ims_usim_ops ops = { .check = bridge_ims_usim_check,
-                                          .accept = bridge_ims_usim_accept,
-                                          .u = bridge };
+        const struct ims_usim_ops ops = {
+            .check = bridge_ims_usim_check,
+            .accept = bridge_ims_usim_accept,
+            .akav2_learned = bridge_ims_akav2_learned,
+            .learn_akav2 = bridge_ims_learn_akav2,
+            .u = bridge };
 
         ims_service_set_usim(bridge->ims, &ops);
     }
@@ -2140,6 +2174,8 @@ void state_bridge_test_ims_usim_ops(struct ims_usim_ops *out)
         return;
     out->check = bridge_ims_usim_check;
     out->accept = bridge_ims_usim_accept;
+    out->akav2_learned = bridge_ims_akav2_learned;
+    out->learn_akav2 = bridge_ims_learn_akav2;
     out->u = g_default_bridge;
 }
 

@@ -14,12 +14,16 @@
  *    as usim_state_check / usim_state_accept apply them: nothing of C.2 is
  *    coded here again.
  * Failures can be injected (no state, a check that is not durable, an
- * accept that fails), and every call is recorded in order.
+ * accept that fails, a learning not durable), and every check, accept
+ * and learning is recorded in order (the learned queries are counted).
+ * The learned AKAv2 table is that of usim_state_learn_akav2(): an entry
+ * whose write failed is kept, pending, and counts as learned.
  */
 
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "../src/ims_service/ims_registration.h"
@@ -29,8 +33,9 @@
 #define FAKE_FN static __attribute__((unused))
 #define FAKE_RING 64
 #define FAKE_LOG 64
+#define FAKE_LEARNED 8
 
-enum fake_call { FAKE_CHECK = 'c', FAKE_ACCEPT = 'a' };
+enum fake_call { FAKE_CHECK = 'c', FAKE_ACCEPT = 'a', FAKE_LEARN = 'L' };
 
 struct ims_usim_fake {
     bool permissive;
@@ -49,6 +54,13 @@ struct ims_usim_fake {
     /* Optional: called at each accept, before it returns (an order probe). */
     void (*on_accept)(void *ud);
     void *on_accept_ud;
+    /* Learned AKAv2 (IMPI, realm) pairs. */
+    int learn_fails;            /* learn: this enum usim_st_err (0: none) */
+    bool learned_query_fails;   /* akav2_learned: -ENODEV */
+    char learned[FAKE_LEARNED][2][160];
+    unsigned n_learned;
+    bool learn_pending;
+    unsigned learned_queries;
 };
 
 FAKE_FN void fake_log(struct ims_usim_fake *f, char what, int rc)
@@ -127,6 +139,56 @@ FAKE_FN int fake_accept(void *u, const uint8_t rand[16], const uint8_t sqn[6],
     return rc;
 }
 
+FAKE_FN int fake_learned_find(const struct ims_usim_fake *f, const char *impi,
+                              const char *realm)
+{
+    for (unsigned i = 0; i < f->n_learned; i++)
+        if (!strcmp(f->learned[i][0], impi) && !strcmp(f->learned[i][1], realm))
+            return (int)i;
+    return -1;
+}
+
+FAKE_FN int fake_akav2_learned(void *u, const char *impi, const char *realm)
+{
+    struct ims_usim_fake *f = u;
+
+    f->learned_queries++;
+    if (f->no_state || f->learned_query_fails)
+        return -ENODEV;
+    return fake_learned_find(f, impi, realm) >= 0;
+}
+
+FAKE_FN int fake_learn_akav2(void *u, const char *impi, const char *realm)
+{
+    struct ims_usim_fake *f = u;
+    int rc;
+
+    if (f->no_state) {
+        rc = -ENODEV;
+    } else {
+        if (fake_learned_find(f, impi, realm) < 0 && f->n_learned < FAKE_LEARNED) {
+            snprintf(f->learned[f->n_learned][0], sizeof(f->learned[0][0]), "%s", impi);
+            snprintf(f->learned[f->n_learned][1], sizeof(f->learned[0][1]), "%s", realm);
+            f->n_learned++;
+        }
+        rc = f->learn_fails;
+        f->learn_pending = rc != 0;
+    }
+    fake_log(f, FAKE_LEARN, rc);
+    return rc;
+}
+
+/* vlte usim aka-reset [REALM] (usim_state_forget_aka): realm NULL, all. */
+FAKE_FN void fake_forget_aka(struct ims_usim_fake *f, const char *realm)
+{
+    unsigned k = 0;
+
+    for (unsigned i = 0; i < f->n_learned; i++)
+        if (realm && strcmp(f->learned[i][1], realm))
+            memcpy(f->learned[k++], f->learned[i], sizeof(f->learned[i]));
+    f->n_learned = k;
+}
+
 /* Every challenge fresh, every accept durable. */
 FAKE_FN void fake_init_permissive(struct ims_usim_fake *f)
 {
@@ -144,7 +206,8 @@ FAKE_FN void fake_init_seq(struct ims_usim_fake *f, const uint8_t *sqn_ms)
 FAKE_FN struct ims_usim_ops fake_ops(struct ims_usim_fake *f)
 {
     struct ims_usim_ops ops = { .check = fake_check, .accept = fake_accept,
-                                .u = f };
+                                .akav2_learned = fake_akav2_learned,
+                                .learn_akav2 = fake_learn_akav2, .u = f };
 
     return ops;
 }

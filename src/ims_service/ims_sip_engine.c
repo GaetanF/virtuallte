@@ -1406,6 +1406,7 @@ static void read_challenge(const pjsip_www_authenticate_hdr *h,
     else
         snprintf(out->algorithm, sizeof(out->algorithm), "MD5");
     out->qop_auth = qop_has_auth(&d->qop);
+    out->qop_present = d->qop.slen > 0;
     out->stale = d->stale != 0;
     out->aka_keys_present = pjsip_param_find(&d->other_param, &ck) ||
                             pjsip_param_find(&d->other_param, &ik);

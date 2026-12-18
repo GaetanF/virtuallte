@@ -344,6 +344,7 @@ int ims_digest_response(const struct ims_digest_in *in, char *out, size_t cap)
 
     switch (in->alg) {
     case IMS_DIGEST_AKAV1_MD5:
+    case IMS_DIGEST_LEGACY_MD5:
         if (cap < 33)
             return -ENOSPC;
         rc = ims_digest_md5_response(resp, in->username, in->realm,

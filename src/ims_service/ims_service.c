@@ -206,6 +206,9 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
     if (rsp) {
         r.expires = ims_sip_msg_expires(rsp, 0);
         r.has_challenge = ims_sip_msg_challenge(rsp, &r.challenge) == 0;
+        if (r.has_challenge)
+            r.n_challenges = ims_sip_msg_challenges(rsp, r.challenges,
+                                                    IMS_SIP_MAX_CHALLENGES);
         if (r.challenge.aka_keys_present) {
             /* Observable, never hidden; the values stay in the TRACE dump of
              * the message, not in this line. */
@@ -260,7 +263,7 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
                     "Expires %u", svc->reg.requested_expires);
         else if (status == 401)
             LOG_INF(IMS, "IMS SIP REGISTER challenged (%s)",
-                    r.challenge.algorithm);
+                    svc->reg.challenge.algorithm);
         /* Otherwise the initial registration after a refresh's 403, 408,
          * 500 or 504, logged by the registration. */
         send_register(svc);
@@ -2089,6 +2092,8 @@ static int svc_usim_check(void *u, const uint8_t rand[16], const uint8_t sqn[6],
                           uint8_t sqn_ms[6]);
 static int svc_usim_accept(void *u, const uint8_t rand[16], const uint8_t sqn[6],
                            bool with_sa);
+static int svc_usim_akav2_learned(void *u, const char *impi, const char *realm);
+static int svc_usim_learn_akav2(void *u, const char *impi, const char *realm);
 
 int ims_service_init(struct ims_service **out,
                      const struct ue_instance_config *cfg)
@@ -2113,6 +2118,10 @@ int ims_service_init(struct ims_service **out,
                 "unprotected");
         return -ENOTSUP;
     }
+    if (cfg->ims.enabled && cfg->ims.aka_policy == UE_IMS_AKA_POLICY_LAB_LEGACY)
+        LOG_WRN(IMS, "IMS: [ims] aka_policy=lab-legacy also answers the "
+                "historical Digest MD5 (algorithm MD5 or none), a lab "
+                "tolerance: never on a real network");
     svc = calloc(1, sizeof(*svc));
     if (!svc)
         return -ENOMEM;
@@ -2127,6 +2136,8 @@ int ims_service_init(struct ims_service **out,
     ims_reg_init(&svc->reg, &id);
     svc->usim_thunk.check = svc_usim_check;
     svc->usim_thunk.accept = svc_usim_accept;
+    svc->usim_thunk.akav2_learned = svc_usim_akav2_learned;
+    svc->usim_thunk.learn_akav2 = svc_usim_learn_akav2;
     svc->usim_thunk.u = svc;
     ims_reg_set_usim(&svc->reg, &svc->usim_thunk);
     /* The registration holds its copy: the keys of this one go now (the
@@ -2503,6 +2514,28 @@ static int svc_usim_accept(void *u, const uint8_t rand[16], const uint8_t sqn[6]
     ops = svc->usim_ops;
     pthread_mutex_unlock(&svc->lock);
     return ops.accept ? ops.accept(ops.u, rand, sqn, with_sa) : -ENODEV;
+}
+
+static int svc_usim_akav2_learned(void *u, const char *impi, const char *realm)
+{
+    struct ims_service *svc = u;
+    struct ims_usim_ops ops;
+
+    pthread_mutex_lock(&svc->lock);
+    ops = svc->usim_ops;
+    pthread_mutex_unlock(&svc->lock);
+    return ops.akav2_learned ? ops.akav2_learned(ops.u, impi, realm) : -ENODEV;
+}
+
+static int svc_usim_learn_akav2(void *u, const char *impi, const char *realm)
+{
+    struct ims_service *svc = u;
+    struct ims_usim_ops ops;
+
+    pthread_mutex_lock(&svc->lock);
+    ops = svc->usim_ops;
+    pthread_mutex_unlock(&svc->lock);
+    return ops.learn_akav2 ? ops.learn_akav2(ops.u, impi, realm) : -ENODEV;
 }
 
 void ims_service_set_sms_downlink_callback(struct ims_service *svc,

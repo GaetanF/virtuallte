@@ -62,6 +62,7 @@ struct ims_reg_identity {
     bool keys_set;
     bool opc_from_op;        /* OPc converted from [sim] op= (crypto diag) */
     bool mmtel;              /* advertise MMTel (voice) in Contact */
+    enum ue_ims_aka_policy aka_policy;  /* [ims] aka_policy */
 };
 
 /*
@@ -138,6 +139,13 @@ struct ims_reg_response {
     bool sent;
     bool has_challenge;
     struct ims_sip_challenge challenge;
+    /* Every Digest challenge of a 401, in the network's order; with none
+     * here (n_challenges 0), `challenge` alone is offered. */
+    int n_challenges;
+    struct ims_sip_challenge challenges[IMS_SIP_MAX_CHALLENGES];
+    /* A 2xx that reached the UE over the security associations derived
+     * from the AKA it answers (only then is AKAv2 learned for the realm). */
+    bool sa_protected;
     int n_service_routes;
     char service_routes[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
     int n_paths;                        /* Path (RFC 3327) */
@@ -210,8 +218,33 @@ struct ims_usim_ops {
      * USIM_ST_OK (0) once durable, another enum usim_st_err (> 0), or < 0. */
     int (*accept)(void *u, const uint8_t rand[16], const uint8_t sqn[6],
                   bool with_sa);
+    /* usim_state_akav2_learned(): 1 learned, 0 not, < 0 no state. */
+    int (*akav2_learned)(void *u, const char *impi, const char *realm);
+    /* usim_state_learn_akav2(): USIM_ST_OK once durable; otherwise kept in
+     * the state's memory, pending (> 0), or < 0 no state. */
+    int (*learn_akav2)(void *u, const char *impi, const char *realm);
     void *u;
 };
+
+/* The algorithms of a challenge, weakest first. */
+enum ims_reg_aka_alg {
+    IMS_REG_ALG_NONE = 0,
+    IMS_REG_ALG_DIGEST_MD5,     /* historical Digest: MD5, or no algorithm */
+    IMS_REG_ALG_AKAV1,          /* AKAv1-MD5 (RFC 3310) */
+    IMS_REG_ALG_AKAV2,          /* AKAv2-SHA-256 (RFC 4169) */
+};
+
+/*
+ * The challenge answered among `n`, under `pol`: the first one in the
+ * network's order whose algorithm the policy supports (TS 24.229
+ * §5.1.1.5.1), none weaker than `floor` (IMS_REG_ALG_AKAV2 once AKAv2 was
+ * learned for the realm). A challenge whose qop offers "auth-int" only is
+ * not supported. Returns its index, or -1 with *why (a static text).
+ */
+int ims_reg_select_challenge(const struct ims_sip_challenge *ch, int n,
+                             enum ue_ims_aka_policy pol, bool akav2_learned,
+                             const char **why);
+enum ims_reg_aka_alg ims_reg_challenge_alg(const struct ims_sip_challenge *c);
 
 /* Why the last challenge was not answered with a response (OK: it was). */
 enum ims_reg_auth_fail {
@@ -254,6 +287,20 @@ struct ims_registration {
     struct ims_aka_vec aka;
     /* The USIM state (ims_reg_set_usim; NULL: none, no AKA answered). */
     const struct ims_usim_ops *usim;
+    /* The stored challenge's algorithm, and the strongest one answered in
+     * this attempt: no later challenge of the attempt is answered with a
+     * weaker one. */
+    enum ims_reg_aka_alg challenge_alg;
+    enum ims_reg_aka_alg attempt_alg;
+    /* The stored challenge was judged valid on its 401 and its 2xx not
+     * received yet: that 2xx, protected, may teach AKAv2 for the realm. */
+    bool challenge_fresh;
+    /* Realms learned here whose durable write failed: enforced all the
+     * same (pending in the USIM state's memory too). */
+    char learned_pending[4][128];
+    unsigned n_learned_pending;
+    unsigned akav1_selected;            /* AKAv1-MD5 answers, each a WARN */
+    unsigned learn_failures;            /* learned, not durable (ERROR) */
     enum ims_reg_auth_fail auth_fail;   /* the last challenge's verdict */
     /* The stored challenge was recorded durably in the USIM state: only
      * then is a response computed from it (refreshes included). */

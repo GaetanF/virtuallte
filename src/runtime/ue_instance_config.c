@@ -232,6 +232,12 @@ const char *ue_ims_ipsec_policy_name(enum ue_ims_ipsec_policy p)
     return p == UE_IMS_IPSEC_POLICY_LAB_COMPAT ? "lab-compat" : "standard";
 }
 
+const char *ue_ims_aka_policy_name(enum ue_ims_aka_policy p)
+{
+    return p == UE_IMS_AKA_POLICY_STRICT ? "strict" :
+           p == UE_IMS_AKA_POLICY_LAB_LEGACY ? "lab-legacy" : "standard";
+}
+
 static void set_err(char *err, size_t cap, const char *fmt, ...)
 {
     va_list ap;
@@ -729,6 +735,19 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
                             "lab-compat", value);
                     goto fail;
                 }
+            } else if (!strcasecmp(key, "aka_policy")) {
+                if (!strcasecmp(value, "standard"))
+                    cfg->ims.aka_policy = UE_IMS_AKA_POLICY_STANDARD;
+                else if (!strcasecmp(value, "strict"))
+                    cfg->ims.aka_policy = UE_IMS_AKA_POLICY_STRICT;
+                else if (!strcasecmp(value, "lab-legacy"))
+                    cfg->ims.aka_policy = UE_IMS_AKA_POLICY_LAB_LEGACY;
+                else {
+                    set_err(err, err_cap,
+                            "[ims] aka_policy=%s: expected standard, strict or "
+                            "lab-legacy", value);
+                    goto fail;
+                }
             } else if (!strcasecmp(key, "ipsec_port_range")) {
                 unsigned usable;
 
@@ -922,6 +941,14 @@ close:
     secure_zero(buf, cap);
     if (rc < 0)
         return rc;
+    /* No policy answers the historical Digest where IPsec is required:
+     * nothing would protect the registration it authenticates. */
+    if (cfg->ims.aka_policy == UE_IMS_AKA_POLICY_LAB_LEGACY &&
+        cfg->ims.ipsec == UE_IMS_IPSEC_REQUIRED) {
+        set_err(err, err_cap, "[ims] aka_policy=lab-legacy with ipsec=required: "
+                "the historical Digest is never answered with IPsec required");
+        return -1;
+    }
     if (resolve_sim_opc(&cfg->sim, sc->sim.op ? sc->sim.op_hex : NULL,
                         sc->sim.opc, sc->sim.key, err, err_cap) < 0)
         return -1;
@@ -1031,6 +1058,9 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
 int ue_instance_config_validate(const struct ue_instance_config *cfg)
 {
     if (!cfg)
+        return -1;
+    if (cfg->ims.aka_policy == UE_IMS_AKA_POLICY_LAB_LEGACY &&
+        cfg->ims.ipsec == UE_IMS_IPSEC_REQUIRED)
         return -1;
 
     if (is_empty(cfg->device.manufacturer) ||

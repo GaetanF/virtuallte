@@ -1071,9 +1071,13 @@ static void test_challenges_qop_token_list(void)
             printf("  %s: qop_auth %d\n", cases[i].qop, o.ch[0].qop_auth);
         assert(o.ch[0].qop_auth == cases[i].auth);
         assert(o.first.qop_auth == cases[i].auth);
+        /* A qop parameter, even one without "auth", is told from none
+         * (an empty one counts as none). */
+        assert(o.ch[0].qop_present == (strcmp(cases[i].qop, "qop=\"\"") != 0));
+        assert(o.first.qop_present == o.ch[0].qop_present);
     }
     challenged(&o, WWW("realm=\"r\", nonce=\"n\", algorithm=AKAv1-MD5"));
-    assert(o.n_challenges == 1 && !o.ch[0].qop_auth);
+    assert(o.n_challenges == 1 && !o.ch[0].qop_auth && !o.ch[0].qop_present);
     printf("test_challenges_qop_token_list: ok\n");
 }
 

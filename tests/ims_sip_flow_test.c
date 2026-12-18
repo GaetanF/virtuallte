@@ -282,29 +282,31 @@ static void test_two_engines_distinct_branches(void)
     printf("test_two_engines_distinct_branches: ok\n");
 }
 
-static int attempt_failed(void *ud)
-{
-    struct ims_service_reg_info info;
-
-    ims_service_registration_info(ud, &info);
-    return info.failures >= 1;
-}
+/* TS 35.208 test set 1: CK and IK of make_nonce()'s vector. */
+static const uint8_t TS1_CK[16] = {0xb4,0x0b,0xa9,0xa3,0xc5,0x8b,0x2a,0x05,
+                                   0xbb,0xf0,0xd9,0x87,0xb2,0x1b,0xf8,0xcb};
+static const uint8_t TS1_IK[16] = {0xf7,0x69,0xbc,0xd7,0x51,0x04,0x46,0x04,
+                                   0x12,0x76,0x72,0x71,0x1c,0x6d,0x34,0x41};
 
 /*
- * Every challenge of a 401 is read, but the registration still answers
- * from the first one only: a 401 offering AKAv2-SHA-256 then AKAv1-MD5
- * ends the attempt as an unanswerable challenge, never answered with
- * AKAv1 (the choice between them is the AKA policy's, not the parser's).
+ * Every challenge of the 401 is read, in the network's order: AKAv2-SHA-256
+ * listed first is the one answered (TS 24.229 §5.1.1.5.1, 24229a.txt:5460;
+ * TS 33.203 §6.1, 33203.txt:1124), with the RFC 4169 §2.1 password, and
+ * the registration completes.
  */
-static void test_challenges_parse_only_first_used(void)
+static void test_challenges_akav2_first_answered(void)
 {
     static const char REALM[] = "ims.mnc001.mcc208.3gppnetwork.org";
+    static const char IMPI[] = "208010123456789@ims.mnc001.mcc208.3gppnetwork.org";
     struct ue_instance_config cfg;
     struct ims_service *svc;
     struct ims_service_reg_info info;
     struct sip_peer peer;
-    struct peer_msg reg1, m;
-    char nonce[64], www[512];
+    struct peer_msg reg1, reg2;
+    char nonce[64], www[512], v[1024], uri[128], got[80], nc[16], cnonce[64];
+    char expect[65];
+    struct ims_digest_in in;
+    int k;
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
@@ -323,17 +325,40 @@ static void test_challenges_parse_only_first_used(void)
              "algorithm=AKAv1-MD5, qop=\"auth\"\r\n", REALM, nonce, REALM, nonce);
     peer_respond(&peer, &reg1, 401, "Unauthorized", www, NULL, NULL, 0);
 
-    /* The attempt ends (the log says "unsupported algorithm AKAv2-SHA-256",
-     * authentication class) and the next one is the back-off's, far away:
-     * no REGISTER answers the 401, none carries its nonce. */
-    assert(wait_until(attempt_failed, svc, 3000) == 0);
-    ims_service_registration_info(svc, &info);
-    assert(!info.registered && info.failures == 1);
-    assert(info.next_attempt_ms > ims_service_now_ms() + 10000);
-    while (peer_wait(&peer, "REGISTER ", 500, &m) == 0)
-        assert(!strstr(m.text, nonce) && !strstr(m.text, "algorithm=AKAv1-MD5"));
+    assert(peer_wait(&peer, "REGISTER ", 3000, &reg2) == 0);
+    assert(sip_hdr(reg2.text, "Authorization", v, sizeof(v)) == 0);
+    assert(strstr(v, "algorithm=AKAv2-SHA-256"));
+    assert(sip_param(v, "nonce", got, sizeof(got)) == 0 && !strcmp(got, nonce));
+    assert(sip_param(v, "uri", uri, sizeof(uri)) == 0);
+    assert(sip_param(v, "nc", nc, sizeof(nc)) == 0);
+    assert(sip_param(v, "cnonce", cnonce, sizeof(cnonce)) == 0);
+    assert(sip_param(v, "response", got, sizeof(got)) == 0 && strlen(got) == 64);
+    memset(&in, 0, sizeof(in));
+    in.alg = IMS_DIGEST_AKAV2_SHA256;
+    in.res = RES;
+    in.res_len = sizeof(RES);
+    in.ik = TS1_IK;
+    in.ck = TS1_CK;
+    in.username = IMPI;
+    in.realm = REALM;
+    in.nonce = nonce;
+    in.method = "REGISTER";
+    in.uri = uri;
+    in.qop_auth = true;
+    in.nc = nc;
+    in.cnonce = cnonce;
+    assert(ims_digest_response(&in, expect, sizeof(expect)) == 64);
+    assert(!strcmp(got, expect));
+    peer_respond(&peer, &reg2, 200, "OK", "Expires: 3600\r\n", NULL, NULL, 0);
+    for (k = 0; k < 60; k++) {
+        ims_service_registration_info(svc, &info);
+        if (info.registered)
+            break;
+        usleep(50 * 1000);
+    }
+    assert(info.registered);
     ims_service_destroy(svc);
-    printf("test_challenges_parse_only_first_used: ok\n");
+    printf("test_challenges_akav2_first_answered: ok\n");
 }
 
 /* What the peer had received when the USIM state recorded the challenge. */
@@ -413,7 +438,7 @@ int main(void)
     /* First: the processes forked there start pjlib themselves. */
     test_two_processes_distinct_branches();
     test_two_engines_distinct_branches();
-    test_challenges_parse_only_first_used();
+    test_challenges_akav2_first_answered();
     test_accept_before_response();
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);

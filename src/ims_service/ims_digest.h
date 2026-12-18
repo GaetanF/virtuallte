@@ -28,10 +28,15 @@ int ims_digest_md5_response(char out_hex[33],
  * res_len 0 is the empty password of a resynchronisation answer
  * (RFC 3310 §3.4, unchanged by RFC 4169 §2): no HMAC, ik and ck unused.
  * Otherwise AKAv2 needs ik and ck, 16 bytes each.
+ *   LEGACY_MD5     the historical password Digest (algorithm MD5, or none:
+ *                  RFC 2617), answered with RES as the password: computed
+ *                  as AKAv1-MD5 but never the same algorithm (it is
+ *                  answered only under aka_policy lab-legacy).
  * With qop_auth: response = H(HA1:nonce:nc:cnonce:auth:HA2), cnonce and nc
  * required; without: H(HA1:nonce:HA2).
  */
-enum ims_digest_alg { IMS_DIGEST_AKAV1_MD5, IMS_DIGEST_AKAV2_SHA256 };
+enum ims_digest_alg { IMS_DIGEST_AKAV1_MD5, IMS_DIGEST_AKAV2_SHA256,
+                      IMS_DIGEST_LEGACY_MD5 };
 struct ims_digest_in {
     enum ims_digest_alg alg;
     const uint8_t *res; size_t res_len;

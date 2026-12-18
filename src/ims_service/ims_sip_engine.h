@@ -308,6 +308,8 @@ struct ims_sip_challenge {
     bool algorithm_present;
     /* "auth" is one of the qop tokens ("auth-int" alone is not). */
     bool qop_auth;
+    /* A qop parameter is present (with qop_auth false: no "auth" in it). */
+    bool qop_present;
     bool stale;
     /* A ck= or ik= parameter in a WWW-Authenticate header: the P-CSCF did not
      * remove CK/IK (TS 33.203 §7.1). Only the presence is recorded: the UE

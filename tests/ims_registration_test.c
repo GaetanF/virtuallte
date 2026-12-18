@@ -5080,7 +5080,9 @@ static void test_no_usim_state_refuses_aka(void)
     f.no_state = true;
     start_on(&reg, &id, &ops);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
-    assert(reg.auth_fail == IMS_REG_AUTH_NO_STATE && !strcmp(f.calls, "c"));
+    /* AKAv1-MD5 offered: the learned query is the first to need it. */
+    assert(reg.auth_fail == IMS_REG_AUTH_NO_STATE && f.n_calls == 0 &&
+           f.learned_queries == 1);
 }
 
 /*
@@ -5153,8 +5155,746 @@ static void test_ims_no_answer_from_invalidated_context(void)
     assert(strstr(req.authorization, "auts=\""));
 }
 
+/* ------------------------------------------------------------------------ */
+/* AKA policies and the selection of a challenge                             */
+/* ------------------------------------------------------------------------ */
+
+static const char AKAV2[] = "AKAv2-SHA-256";
+static const char AKAV1[] = "AKAv1-MD5";
+static const char URI_REG[] = "sip:ims.mnc001.mcc208.3gppnetwork.org";
+
+/* A challenge of test set 1's vector (fresh for the permissive state);
+ * alg NULL: no algorithm parameter. */
+static struct ims_sip_challenge ch_of(const char *alg, const char *realm)
+{
+    struct ims_sip_challenge c;
+
+    memset(&c, 0, sizeof(c));
+    snprintf(c.realm, sizeof(c.realm), "%s", realm ? realm : "ims.test");
+    make_nonce(c.nonce);
+    c.algorithm_present = alg != NULL;
+    snprintf(c.algorithm, sizeof(c.algorithm), "%s", alg ? alg : "MD5");
+    c.qop_auth = true;
+    c.qop_present = true;
+    return c;
+}
+
+/* A 401 carrying the challenges given, in that order. */
+static struct ims_reg_response challenges401(const struct ims_sip_challenge *ch,
+                                             int n)
+{
+    struct ims_reg_response r = response(401, 0);
+
+    r.has_challenge = true;
+    r.challenge = ch[0];
+    r.n_challenges = n;
+    memcpy(r.challenges, ch, (size_t)n * sizeof(ch[0]));
+    return r;
+}
+
+/* A registration under `pol` on the fake `f`, its first REGISTER built. */
+static void start_pol(struct ims_registration *reg, struct ims_usim_fake *f,
+                      struct ims_usim_ops *ops, enum ue_ims_aka_policy pol)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_reg_request req;
+
+    id.aka_policy = pol;
+    ims_reg_init(reg, &id);
+    *ops = fake_ops(f);
+    ims_reg_set_usim(reg, ops);
+    assert(ims_reg_start(reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(reg, &req) == 0);
+}
+
+/* What the authorization's response must be for test set 1 (RES, CK, IK)
+ * and the challenge c, under alg, with the nc and cnonce it carries. */
+static void expected_response(enum ims_digest_alg alg, const char *authz,
+                              const struct ims_sip_challenge *c, bool empty,
+                              char *out)
+{
+    char nc[16], cnonce[64];
+    struct ims_reg_identity id = identity();
+    struct ims_digest_in in;
+
+    memset(&in, 0, sizeof(in));
+    in.alg = alg;
+    in.res = empty ? NULL : RES;
+    in.res_len = empty ? 0 : 8;
+    in.ik = TS1_IK;
+    in.ck = TS1_CK;
+    in.username = id.impi;
+    in.realm = c->realm;
+    in.nonce = c->nonce;
+    in.method = "REGISTER";
+    in.uri = URI_REG;
+    in.qop_auth = c->qop_auth;
+    if (c->qop_auth) {
+        assert(sip_param_get(authz, "nc", nc, sizeof(nc)) == 0);
+        assert(sip_param_get(authz, "cnonce", cnonce, sizeof(cnonce)) == 0);
+        in.nc = nc;
+        in.cnonce = cnonce;
+    }
+    assert(ims_digest_response(&in, out, 65) > 0);
+}
+
+/* TS 33.203 §6.1 (33203.txt:1124): the UE supports AKAv2-SHA-256; offered
+ * first, it is the one answered (RFC 4169 §2.1 password, RFC 7616 SHA-256). */
+static void test_akav2_offered_never_answered_v1(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge ch[2] = { ch_of(AKAV2, NULL), ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(ch, 2);
+    char got[80], expect[65];
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV2 && reg.akav1_selected == 0);
+    assert(f.learned_queries == 0);     /* AKAv2 selected: nothing to ask */
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "algorithm=AKAv2-SHA-256"));
+    assert(sip_param_get(req.authorization, "response", got, sizeof(got)) == 0);
+    expected_response(IMS_DIGEST_AKAV2_SHA256, req.authorization, &ch[0], false,
+                      expect);
+    assert(strlen(got) == 64 && !strcmp(got, expect));
+}
+
+/* TS 24.229 §5.1.1.5.1 (24229a.txt:5460): the first supported challenge in
+ * the network's order, AKAv1-MD5 listed first included (not learned). */
+static void test_network_order_wins(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge ch[2] = { ch_of(AKAV1, NULL), ch_of(AKAV2, NULL) };
+    struct ims_reg_response r = challenges401(ch, 2);
+    char got[80], expect[65];
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV1 && reg.akav1_selected == 1);
+    assert(f.learned_queries == 1);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "algorithm=AKAv1-MD5"));
+    assert(sip_param_get(req.authorization, "response", got, sizeof(got)) == 0);
+    expected_response(IMS_DIGEST_AKAV1_MD5, req.authorization, &ch[0], false,
+                      expect);
+    assert(!strcmp(got, expect));
+}
+
+static void test_learned_realm_skips_v1_listed_first(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge ch[2] = { ch_of(AKAV1, NULL), ch_of(AKAV2, NULL) };
+    struct ims_reg_response r = challenges401(ch, 2);
+
+    fake_init_permissive(&f);
+    assert(fake_learn_akav2(&f, identity().impi, "ims.test") == 0);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV2 && reg.akav1_selected == 0);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "algorithm=AKAv2-SHA-256"));
+}
+
+struct v1_run { struct ims_registration *reg; struct ims_reg_response *r;
+                int ev; };
+
+static void run_on_response(void *ud)
+{
+    struct v1_run *v = ud;
+
+    v->ev = ims_reg_on_response(v->reg, v->r, 0);
+}
+
+static void test_select_v1_only_warns_standard(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_sip_challenge ch[1] = { ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(ch, 1);
+    struct v1_run v = { &reg, &r, -1 };
+    static char out[8192];
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    capture_stderr(run_on_response, &v, out, sizeof(out));
+    assert(v.ev == IMS_REG_EV_SEND);
+    assert(strstr(out, "[WRN][ims] IMS AKA: AKAv1-MD5 only offered by ims.test, "
+                       "answered in AKAv1"));
+    assert(reg.akav1_selected == 1);
+}
+
+/* The WARN of an AKAv1 selection carries no key material: no nonce, RES,
+ * CK, IK, K or OPc. */
+static void test_v1_warn_has_no_key_material(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_sip_challenge ch[1] = { ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(ch, 1);
+    struct v1_run v = { &reg, &r, -1 };
+    static char out[8192];
+    static const char *secret[] = { "a54211d5e3ba50bf", "b40ba9a3c58b2a05",
+                                    "f769bcd751044604", "465b5ce8b199b49f",
+                                    "cd63cb71954a9f4e" };
+    char *line;
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    capture_stderr(run_on_response, &v, out, sizeof(out));
+    line = strstr(out, "AKAv1-MD5 only offered");
+    assert(line);
+    *strchr(line, '\n') = '\0';
+    assert(!strstr(line, ch[0].nonce));
+    for (size_t i = 0; i < sizeof(secret) / sizeof(secret[0]); i++)
+        assert(!strcasestr(line, secret[i]));
+}
+
+static void expect_refused(enum ue_ims_aka_policy pol,
+                           const struct ims_sip_challenge *ch, int n)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenges401(ch, n);
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, pol);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.state == IMS_REG_BACKOFF);
+    assert(reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION);
+    assert(f.n_calls == 0);             /* never checked, never recorded */
+    assert(ims_reg_build_request(&reg, &req) == -1);
+}
+
+static void test_strict_refuses_v1_only(void)
+{
+    struct ims_sip_challenge ch[1] = { ch_of(AKAV1, NULL) };
+    const char *why = NULL;
+
+    expect_refused(UE_IMS_AKA_POLICY_STRICT, ch, 1);
+    assert(ims_reg_select_challenge(ch, 1, UE_IMS_AKA_POLICY_STRICT, false,
+                                    &why) == -1);
+    assert(why && strstr(why, "strict"));
+}
+
+static void test_absent_algorithm_refused_outside_lab_legacy(void)
+{
+    struct ims_sip_challenge ch[1] = { ch_of(NULL, NULL) };
+
+    expect_refused(UE_IMS_AKA_POLICY_STANDARD, ch, 1);
+    expect_refused(UE_IMS_AKA_POLICY_STRICT, ch, 1);
+}
+
+static void test_digest_md5_refused_outside_lab_legacy(void)
+{
+    struct ims_sip_challenge ch[1] = { ch_of("MD5", NULL) };
+
+    expect_refused(UE_IMS_AKA_POLICY_STANDARD, ch, 1);
+    expect_refused(UE_IMS_AKA_POLICY_STRICT, ch, 1);
+}
+
+static void test_unknown_algorithm_refused(void)
+{
+    struct ims_sip_challenge ch[1] = { ch_of("AKAv3-FOO", NULL) };
+    const char *why = NULL;
+
+    expect_refused(UE_IMS_AKA_POLICY_LAB_LEGACY, ch, 1);
+    assert(ims_reg_challenge_alg(&ch[0]) == IMS_REG_ALG_NONE);
+    assert(ims_reg_select_challenge(ch, 1, UE_IMS_AKA_POLICY_LAB_LEGACY, false,
+                                    &why) == -1);
+    assert(why && strstr(why, "unsupported algorithm"));
+}
+
+/* RFC 2617 §3.2.1: algorithm values are case-insensitive tokens. */
+static void test_algorithm_case_insensitive(void)
+{
+    struct ims_sip_challenge v2 = ch_of("akav2-sha-256", NULL);
+    struct ims_sip_challenge v1 = ch_of("AKAV1-md5", NULL);
+    struct ims_sip_challenge md5 = ch_of("md5", NULL);
+
+    assert(ims_reg_challenge_alg(&v2) == IMS_REG_ALG_AKAV2);
+    assert(ims_reg_challenge_alg(&v1) == IMS_REG_ALG_AKAV1);
+    assert(ims_reg_challenge_alg(&md5) == IMS_REG_ALG_DIGEST_MD5);
+}
+
+/* Digest MD5 is the historical password Digest, never AKAv1-MD5: not
+ * answered as AKAv1 under standard, and under lab-legacy it is answered
+ * as itself (algorithm=MD5), never selected as AKAv1. */
+static void test_digest_md5_not_mapped_to_akav1(void)
+{
+    struct ims_sip_challenge ch[1] = { ch_of("MD5", NULL) };
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenges401(ch, 1);
+
+    assert(ims_reg_challenge_alg(&ch[0]) == IMS_REG_ALG_DIGEST_MD5);
+    assert(ims_reg_select_challenge(ch, 1, UE_IMS_AKA_POLICY_STANDARD, false,
+                                    NULL) == -1);
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_LAB_LEGACY);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_DIGEST_MD5 && reg.akav1_selected == 0);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "algorithm=MD5") &&
+           !strstr(req.authorization, "AKAv1"));
+}
+
+static void test_lab_legacy_accepts_digest_md5_with_warn(void)
+{
+    struct ims_sip_challenge ch[1] = { ch_of(NULL, NULL) };
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenges401(ch, 1);
+    struct v1_run v = { &reg, &r, -1 };
+    static char out[8192];
+    char got[80], expect[65];
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_LAB_LEGACY);
+    capture_stderr(run_on_response, &v, out, sizeof(out));
+    assert(v.ev == IMS_REG_EV_SEND);
+    assert(strstr(out, "[WRN][ims] IMS AKA: historical Digest MD5 answered for "
+                       "ims.test (aka_policy lab-legacy)"));
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(sip_param_get(req.authorization, "response", got, sizeof(got)) == 0);
+    expected_response(IMS_DIGEST_LEGACY_MD5, req.authorization, &ch[0], false,
+                      expect);
+    assert(!strcmp(got, expect));
+}
+
+/* akav2-audit.md §4.4 item 10: a challenge whose qop offers "auth-int"
+ * alone is not answered; the next one in the network's order may be. */
+static void test_qop_auth_int_only_refused(void)
+{
+    struct ims_sip_challenge ch[2] = { ch_of(AKAV2, NULL), ch_of(AKAV1, NULL) };
+    struct ims_sip_challenge noqop = ch_of(AKAV2, NULL);
+    const char *why = NULL;
+
+    ch[0].qop_auth = false;             /* qop="auth-int" */
+    assert(ims_reg_select_challenge(ch, 1, UE_IMS_AKA_POLICY_STANDARD, false,
+                                    &why) == -1);
+    assert(why && strstr(why, "auth-int"));
+    assert(ims_reg_select_challenge(ch, 2, UE_IMS_AKA_POLICY_STANDARD, false,
+                                    NULL) == 1);
+    expect_refused(UE_IMS_AKA_POLICY_STRICT, ch, 1);
+    /* No qop at all is RFC 2069 compatibility: answered. */
+    noqop.qop_auth = false;
+    noqop.qop_present = false;
+    assert(ims_reg_select_challenge(&noqop, 1, UE_IMS_AKA_POLICY_STRICT, false,
+                                    NULL) == 0);
+}
+
+/* ------------------------------------------------------------------------ */
+/* the learned anti-downgrade                                                */
+/* ------------------------------------------------------------------------ */
+
+/* An AKAv2 registration of the realm on `f`, its 2xx `protected_200`. */
+static void register_akav2(struct ims_registration *reg, struct ims_usim_fake *f,
+                           struct ims_usim_ops *ops, bool protected_200)
+{
+    struct ims_sip_challenge ch[2] = { ch_of(AKAV2, NULL), ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(ch, 2), ok = response(200, 3600);
+    struct ims_reg_request req;
+
+    start_pol(reg, f, ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg->challenge_alg == IMS_REG_ALG_AKAV2);
+    assert(ims_reg_build_request(reg, &req) == 0);
+    ok.sa_protected = protected_200;
+    assert(ims_reg_on_response(reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+}
+
+static void test_learned_only_on_200_over_sa(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+
+    fake_init_permissive(&f);
+    register_akav2(&reg, &f, &ops, true);
+    assert(!strcmp(f.calls, "caL") && f.results[2] == 0);
+    assert(fake_learned_find(&f, identity().impi, "ims.test") == 0);
+}
+
+static void test_plain_200_not_learned_in_disabled(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+
+    fake_init_permissive(&f);
+    register_akav2(&reg, &f, &ops, false);
+    assert(!strcmp(f.calls, "ca") && f.n_learned == 0);
+}
+
+static void test_downgrade_refused_after_akav2(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_sip_challenge v1[1] = { ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(v1, 1);
+    struct v1_run v = { &reg, &r, -1 };
+    static char out[8192];
+
+    fake_init_permissive(&f);
+    register_akav2(&reg, &f, &ops, true);
+    /* A later registration (here a restart: a new one on the same USIM
+     * state), offered AKAv1-MD5 only by the learned realm. */
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    f.n_calls = 0;
+    f.calls[0] = '\0';
+    capture_stderr(run_on_response, &v, out, sizeof(out));
+    assert(v.ev == IMS_REG_EV_FAILED && f.n_calls == 0);
+    assert(strstr(out, "downgrade refused"));
+    assert(reg.akav1_selected == 0);
+}
+
+static void test_learned_scope_other_realm_unaffected(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_sip_challenge v1[1] = { ch_of(AKAV1, "other.test") };
+    struct ims_reg_response r = challenges401(v1, 1);
+
+    fake_init_permissive(&f);
+    register_akav2(&reg, &f, &ops, true);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV1 && reg.akav1_selected == 1);
+}
+
+static void test_not_learned_without_200(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge ch[1] = { ch_of(AKAV2, NULL) };
+    struct ims_reg_response r = challenges401(ch, 1), no = response(403, 0);
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    no.sa_protected = true;
+    assert(ims_reg_on_response(&reg, &no, 0) == IMS_REG_EV_FAILED);
+    assert(f.n_learned == 0 && !strchr(f.calls, 'L'));
+}
+
+/* A protected 2xx of another transaction (a refresh sent with no new
+ * challenge, after a plaintext 2xx) teaches nothing. */
+static void test_not_learned_from_other_transaction_200(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response ok = response(200, 3600);
+
+    fake_init_permissive(&f);
+    register_akav2(&reg, &f, &ops, false);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    ok.sa_protected = true;
+    assert(ims_reg_on_response(&reg, &ok, reg.refresh_at_ms) ==
+           IMS_REG_EV_REGISTERED);
+    assert(f.n_learned == 0 && !strchr(f.calls, 'L'));
+}
+
+/* An AKAv2 challenge whose AUTN does not verify authenticated nothing: a
+ * 2xx after its refusal, protected or not, teaches nothing. */
+static void test_not_learned_on_mac_failure(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge ch[1] = { ch_of(AKAV2, NULL) };
+    struct ims_reg_response r, ok = response(200, 3600);
+
+    make_nonce_vector(0, true, ch[0].nonce);
+    r = challenges401(ch, 1);
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.auth_fail == IMS_REG_AUTH_MAC);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    ok.sa_protected = true;
+    (void)ims_reg_on_response(&reg, &ok, 0);
+    assert(f.n_learned == 0 && f.n_calls == 0);
+}
+
+/* A challenge the USIM state did not record was not answered: a 2xx that
+ * comes all the same teaches nothing. */
+static void test_not_learned_from_unauthenticated_challenge(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_sip_challenge ch[1] = { ch_of(AKAV2, NULL) };
+    struct ims_reg_response r = challenges401(ch, 1), ok = response(200, 3600);
+
+    fake_init_permissive(&f);
+    f.accept_fails = USIM_ST_IO;
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    ok.sa_protected = true;
+    (void)ims_reg_on_response(&reg, &ok, 0);
+    assert(f.n_learned == 0 && !strchr(f.calls, 'L'));
+}
+
+static void test_learned_never_weakened_by_reselection(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge ch[2] = { ch_of(AKAV1, NULL), ch_of(AKAV2, NULL) };
+    struct ims_reg_response r = challenges401(ch, 2), ok = response(200, 3600);
+
+    fake_init_permissive(&f);
+    register_akav2(&reg, &f, &ops, true);
+    for (int k = 0; k < 2; k++) {
+        start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+        assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+        assert(reg.challenge_alg == IMS_REG_ALG_AKAV2);
+        assert(ims_reg_build_request(&reg, &req) == 0);
+        ok.sa_protected = k == 0;       /* protected or not */
+        assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+        assert(f.n_learned == 1 &&
+               fake_learned_find(&f, identity().impi, "ims.test") == 0);
+    }
+}
+
+/* Within an attempt, a second 401 to an answered AKAv2 challenge is never
+ * answered with a weaker algorithm. */
+static void test_no_weaker_retry_after_auth_failure(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge v2[1] = { ch_of(AKAV2, NULL) };
+    struct ims_sip_challenge v1[1] = { ch_of(AKAV1, NULL) };
+    struct ims_reg_response r2 = challenges401(v2, 1), r1 = challenges401(v1, 1);
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r2, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r1, 0) == IMS_REG_EV_FAILED);
+    assert(!strcmp(f.calls, "ca") && reg.akav1_selected == 0);
+    /* The next attempt selects again (not learned: AKAv1 with a WARN). */
+    assert(ims_reg_tick(&reg, reg.retry_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r1, reg.retry_at_ms) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV1 && reg.akav1_selected == 1);
+}
+
+static void test_aka_reset_clears_learned(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_sip_challenge v1[1] = { ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(v1, 1);
+
+    fake_init_permissive(&f);
+    register_akav2(&reg, &f, &ops, true);
+    fake_forget_aka(&f, "ims.test");    /* vlte usim aka-reset ims.test */
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV1 && reg.akav1_selected == 1);
+}
+
+struct learn_run { struct ims_registration *reg; struct ims_usim_fake *f;
+                   struct ims_usim_ops *ops; };
+
+static void run_register_akav2_protected(void *ud)
+{
+    struct learn_run *l = ud;
+
+    register_akav2(l->reg, l->f, l->ops, true);
+}
+
+static void test_learn_write_failure_error_event_and_carried(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct learn_run l = { &reg, &f, &ops };
+    static char out[16384];
+
+    fake_init_permissive(&f);
+    f.learn_fails = USIM_ST_IO;
+    capture_stderr(run_register_akav2_protected, &l, out, sizeof(out));
+    assert(strstr(out, "[ERR][ims] IMS AKA: usim_state_io: AKAv2 learned for "
+                       "ims.test but not durable (pending, enforced in memory)"));
+    assert(reg.learn_failures == 1 && reg.n_learned_pending == 1);
+    /* Kept by the USIM state, pending: written with its next write. */
+    assert(f.learn_pending && f.n_learned == 1);
+    assert(reg.state == IMS_REG_REGISTERED);
+}
+
+/* The state lost the entry too (its table full, say): the registration's
+ * own memory refuses the downgrade. */
+static void test_learn_write_failure_ram_blocks_downgrade(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge v1[1] = { ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(v1, 1);
+
+    fake_init_permissive(&f);
+    f.learn_fails = USIM_ST_EXHAUSTED;
+    register_akav2(&reg, &f, &ops, true);
+    fake_forget_aka(&f, NULL);
+    /* The binding is lost; the next registration is offered AKAv1 only. */
+    ims_reg_reset(&reg);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.akav1_selected == 0);
+}
+
+/* A failed write forces nothing: no re-authentication, the binding stays
+ * and the next REGISTER is the refresh at its time. */
+static void test_learn_write_failure_no_reauth_loop(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    uint64_t at;
+
+    fake_init_permissive(&f);
+    f.learn_fails = USIM_ST_IO;
+    register_akav2(&reg, &f, &ops, true);
+    at = reg.refresh_at_ms;
+    assert(at > 1000);
+    assert(ims_reg_tick(&reg, 1) == IMS_REG_EV_NONE);
+    assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
+    assert(reg.state == IMS_REG_REGISTERED && !strcmp(f.calls, "caL"));
+}
+
+/* Nothing durable after a failed write and a restart: an AKAv1 selection
+ * is never silent (a WARN, counted). */
+static void test_crash_after_failed_learn_write_conservative(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f, after;
+    struct ims_usim_ops ops;
+    struct ims_sip_challenge v1[1] = { ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(v1, 1);
+    struct v1_run v = { &reg, &r, -1 };
+    static char out[8192];
+
+    fake_init_permissive(&f);
+    f.learn_fails = USIM_ST_IO;
+    register_akav2(&reg, &f, &ops, true);
+    /* Restart: the pending entry was never written. */
+    fake_init_permissive(&after);
+    start_pol(&reg, &after, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    capture_stderr(run_on_response, &v, out, sizeof(out));
+    assert(v.ev == IMS_REG_EV_SEND);
+    assert(strstr(out, "[WRN][ims] IMS AKA: AKAv1-MD5 only offered by ims.test"));
+    assert(reg.akav1_selected == 1);
+}
+
+/* The learned query needs the USIM state: none, no answer. */
+static void test_learned_query_without_state_refuses(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_sip_challenge v1[1] = { ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(v1, 1);
+
+    fake_init_permissive(&f);
+    f.learned_query_fails = true;
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.auth_fail == IMS_REG_AUTH_NO_STATE && f.n_calls == 0);
+}
+
+/* RFC 3310 §3.4 as RFC 4169 §2 keeps it: with auts, an AKAv2 response is
+ * computed with the empty password (no HMAC of RES, IK, CK). */
+static void test_auts_response_akav2_empty_password(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge ch[1] = { ch_of(AKAV2, NULL) };
+    struct ims_reg_response r = challenges401(ch, 1);
+    char got[80], expect[65];
+
+    fake_init_seq(&f, SQN);             /* behind: AUTS */
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.auth_fail == IMS_REG_AUTH_SQN);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "auts=\"") &&
+           strstr(req.authorization, "algorithm=AKAv2-SHA-256"));
+    assert(sip_param_get(req.authorization, "response", got, sizeof(got)) == 0);
+    expected_response(IMS_DIGEST_AKAV2_SHA256, req.authorization, &ch[0], true,
+                      expect);
+    assert(strlen(got) == 64 && !strcmp(got, expect));
+}
+
 int main(void)
 {
+    test_akav2_offered_never_answered_v1();
+    test_network_order_wins();
+    test_learned_realm_skips_v1_listed_first();
+    test_select_v1_only_warns_standard();
+    test_v1_warn_has_no_key_material();
+    test_strict_refuses_v1_only();
+    test_absent_algorithm_refused_outside_lab_legacy();
+    test_digest_md5_refused_outside_lab_legacy();
+    test_unknown_algorithm_refused();
+    test_algorithm_case_insensitive();
+    test_digest_md5_not_mapped_to_akav1();
+    test_lab_legacy_accepts_digest_md5_with_warn();
+    test_qop_auth_int_only_refused();
+    test_learned_only_on_200_over_sa();
+    test_plain_200_not_learned_in_disabled();
+    test_downgrade_refused_after_akav2();
+    test_learned_scope_other_realm_unaffected();
+    test_not_learned_without_200();
+    test_not_learned_from_other_transaction_200();
+    test_not_learned_on_mac_failure();
+    test_not_learned_from_unauthenticated_challenge();
+    test_learned_never_weakened_by_reselection();
+    test_no_weaker_retry_after_auth_failure();
+    test_aka_reset_clears_learned();
+    test_learn_write_failure_error_event_and_carried();
+    test_learn_write_failure_ram_blocks_downgrade();
+    test_learn_write_failure_no_reauth_loop();
+    test_crash_after_failed_learn_write_conservative();
+    test_learned_query_without_state_refuses();
+    test_auts_response_akav2_empty_password();
     test_fresh_sqn_still_registers();
     test_same_autn_twice_sends_auts();
     test_auts_response_uses_empty_password();

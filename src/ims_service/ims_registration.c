@@ -718,6 +718,8 @@ static int new_binding(struct ims_registration *reg)
     reg->nc = 0;
     reg->auth_rounds = 0;
     reg->invalid_challenges = 0;
+    reg->attempt_alg = IMS_REG_ALG_NONE;
+    reg->challenge_fresh = false;
     reg->last_min_expires = 0;
     reg->n_423 = 0;
     return 0;
@@ -952,6 +954,7 @@ void ims_reg_identity_from_config(struct ims_reg_identity *id,
     }
     id->opc_from_op = cfg->sim.opc_source == UE_SIM_OPC_FROM_OP;
     id->mmtel = cfg->voice.enabled;
+    id->aka_policy = cfg->ims.aka_policy;
 }
 
 void ims_reg_identity_wipe(struct ims_reg_identity *id)
@@ -1057,6 +1060,12 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->random_ud = keep.random_ud;
     reg->usim = keep.usim;
     reg->rand_seen_refused = keep.rand_seen_refused;
+    /* A learning not yet durable stays enforced; the counters go on. */
+    memcpy(reg->learned_pending, keep.learned_pending,
+           sizeof(reg->learned_pending));
+    reg->n_learned_pending = keep.n_learned_pending;
+    reg->akav1_selected = keep.akav1_selected;
+    reg->learn_failures = keep.learn_failures;
     /* The access is the radio's, not the session's. */
     reg->access = keep.access;
     /* The copy held the identity and the AKA keys: none of it outlives
@@ -1228,6 +1237,7 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
         reg->state = IMS_REG_DEREGISTERING;
         reg->requested_expires = 0;
         reg->auth_rounds = 0;
+        reg->attempt_alg = IMS_REG_ALG_NONE;
         return IMS_REG_EV_SEND;
     default:
         reg->state = IMS_REG_IDLE;
@@ -1239,6 +1249,135 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
         forget_public_ids(reg);
         return IMS_REG_EV_NONE;
     }
+}
+
+enum ims_reg_aka_alg ims_reg_challenge_alg(const struct ims_sip_challenge *c)
+{
+    if (!c)
+        return IMS_REG_ALG_NONE;
+    if (!strcasecmp(c->algorithm, "AKAv2-SHA-256"))
+        return IMS_REG_ALG_AKAV2;
+    if (!strcasecmp(c->algorithm, "AKAv1-MD5"))
+        return IMS_REG_ALG_AKAV1;
+    /* No algorithm, or MD5: the historical password Digest (RFC 2617
+     * §3.2.1), never AKAv1-MD5. */
+    if (!c->algorithm_present || !strcasecmp(c->algorithm, "MD5"))
+        return IMS_REG_ALG_DIGEST_MD5;
+    return IMS_REG_ALG_NONE;
+}
+
+static bool policy_supports(enum ue_ims_aka_policy pol, enum ims_reg_aka_alg a)
+{
+    switch (a) {
+    case IMS_REG_ALG_AKAV2:
+        return true;
+    case IMS_REG_ALG_AKAV1:
+        return pol != UE_IMS_AKA_POLICY_STRICT;
+    case IMS_REG_ALG_DIGEST_MD5:
+        return pol == UE_IMS_AKA_POLICY_LAB_LEGACY;
+    default:
+        return false;
+    }
+}
+
+/* Why challenge c is not answered (NULL: it may be). */
+static const char *not_answered(const struct ims_sip_challenge *c,
+                                enum ue_ims_aka_policy pol,
+                                enum ims_reg_aka_alg floor)
+{
+    enum ims_reg_aka_alg a = ims_reg_challenge_alg(c);
+
+    if (a == IMS_REG_ALG_NONE)
+        return "unsupported algorithm";
+    /* RFC 2617 §3.2.1: a qop the UE cannot use ("auth-int" alone). */
+    if (c->qop_present && !c->qop_auth)
+        return "qop auth-int only, not supported";
+    if (!policy_supports(pol, a)) {
+        if (a == IMS_REG_ALG_AKAV1)
+            return "AKAv1-MD5 not answered under aka_policy strict";
+        return c->algorithm_present
+               ? "historical Digest MD5 not answered outside aka_policy lab-legacy"
+               : "no algorithm (historical Digest) not answered outside "
+                 "aka_policy lab-legacy";
+    }
+    if (a < floor)
+        return floor == IMS_REG_ALG_AKAV2
+               ? "AKAv2 learned or answered already: downgrade refused"
+               : "weaker than the algorithm already answered: refused";
+    return NULL;
+}
+
+static int select_challenge(const struct ims_sip_challenge *ch, int n,
+                            enum ue_ims_aka_policy pol,
+                            enum ims_reg_aka_alg floor, const char **why)
+{
+    const char *first_why = NULL;
+    int i;
+
+    /* TS 24.229 §5.1.1.5.1 (24229a.txt:5460): the first challenge, in the
+     * network's order, whose algorithm the UE supports. */
+    for (i = 0; i < n; i++) {
+        const char *w = not_answered(&ch[i], pol, floor);
+
+        if (!w)
+            return i;
+        if (!first_why)
+            first_why = w;
+    }
+    if (why)
+        *why = first_why ? first_why : "no challenge";
+    return -1;
+}
+
+int ims_reg_select_challenge(const struct ims_sip_challenge *ch, int n,
+                             enum ue_ims_aka_policy pol, bool akav2_learned,
+                             const char **why)
+{
+    if (!ch || n <= 0) {
+        if (why)
+            *why = "no challenge";
+        return -1;
+    }
+    return select_challenge(ch, n, pol,
+                            akav2_learned ? IMS_REG_ALG_AKAV2 : IMS_REG_ALG_NONE,
+                            why);
+}
+
+static bool learned_pending(const struct ims_registration *reg, const char *realm)
+{
+    for (unsigned i = 0; i < reg->n_learned_pending &&
+                         i < sizeof(reg->learned_pending) /
+                             sizeof(reg->learned_pending[0]); i++)
+        if (!strcasecmp(reg->learned_pending[i], realm))
+            return true;
+    return false;
+}
+
+/* 1 when AKAv2 was learned for (IMPI, realm) of any challenge offered
+ * (the USIM state's table, or a learning still pending here), 0 when
+ * not, < 0 when the USIM state cannot say. */
+static int akav2_learned_any(struct ims_registration *reg,
+                             const struct ims_sip_challenge *ch, int n)
+{
+    int i, j, r;
+
+    for (i = 0; i < n; i++) {
+        bool seen = false;
+
+        for (j = 0; j < i; j++)
+            if (!strcasecmp(ch[j].realm, ch[i].realm))
+                seen = true;
+        if (seen)
+            continue;
+        if (learned_pending(reg, ch[i].realm))
+            return 1;
+        if (!reg->usim || !reg->usim->akav2_learned)
+            return -1;
+        r = reg->usim->akav2_learned(reg->usim->u, reg->id.impi, ch[i].realm);
+        if (r != 0)
+            return r < 0 ? -1 : 1;
+    }
+    return 0;
 }
 
 enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE };
@@ -1258,19 +1397,45 @@ enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE };
  * AUTS (SQN). UNANSWERABLE: no REGISTER answers it, the attempt ends.
  */
 static int challenge_verdict(struct ims_registration *reg,
-                             const struct ims_sip_challenge *c)
+                             const struct ims_sip_challenge *ch, int n,
+                             const struct ims_sip_challenge **chosen)
 {
+    const struct ims_sip_challenge *c;
+    enum ims_reg_aka_alg alg;
+    const char *why = NULL;
     struct aka_out a;
     uint8_t sqn_ms[6];
-    int rc, chal, st;
+    int rc, chal, st, idx, learned;
 
     memset(sqn_ms, 0, sizeof(sqn_ms));
     reg->auth_fail = IMS_REG_AUTH_OK;
-    /* 1. An algorithm the UE supports (24229a.txt:5460). */
-    if (strcasecmp(c->algorithm, "AKAv1-MD5") && strcasecmp(c->algorithm, "MD5")) {
-        LOG_WRN(IMS, "IMS REGISTER: unsupported algorithm %s", c->algorithm);
+    *chosen = NULL;
+    /* 1. The challenge answered: the first the UE supports, in the
+     *    network's order (24229a.txt:5460), under [ims] aka_policy, none
+     *    weaker than one already answered in this attempt. Once AKAv2 was
+     *    learned for the realm, AKAv2 only: a 401 without it is refused,
+     *    never answered in AKAv1. */
+    idx = select_challenge(ch, n, reg->id.aka_policy, reg->attempt_alg, &why);
+    if (idx >= 0 && ims_reg_challenge_alg(&ch[idx]) != IMS_REG_ALG_AKAV2) {
+        learned = akav2_learned_any(reg, ch, n);
+        if (learned < 0) {
+            reg->auth_fail = IMS_REG_AUTH_NO_STATE;
+            LOG_ERR(IMS, "IMS AKA: no USIM state, challenge not answered");
+            return CHALLENGE_UNANSWERABLE;
+        }
+        if (learned)
+            idx = select_challenge(ch, n, reg->id.aka_policy,
+                                   IMS_REG_ALG_AKAV2, &why);
+    }
+    if (idx < 0) {
+        LOG_WRN(IMS, "IMS REGISTER: challenge not answered (algorithm %s%s): %s",
+                n > 0 && ch[0].algorithm_present ? ch[0].algorithm : "none",
+                n > 1 ? ", the first offered" : "", why);
         return CHALLENGE_UNANSWERABLE;
     }
+    c = &ch[idx];
+    *chosen = c;
+    alg = ims_reg_challenge_alg(c);
     /* 2. RAND and AUTN extracted, XMAC against MAC (24229a.txt:5462-5463;
      *    TS 33.102 6.3.3). A MAC failure records nothing and asks nothing
      *    of the USIM state: an empty response (24229a.txt:5493-5494). */
@@ -1359,6 +1524,21 @@ static int challenge_verdict(struct ims_registration *reg,
         goto out;
     }
     /* 6. Recorded: the keys of this challenge, and the answer may go. */
+    if (alg == IMS_REG_ALG_AKAV1) {
+        bool v2_offered = false;
+
+        for (int i = 0; i < n; i++)
+            if (ims_reg_challenge_alg(&ch[i]) == IMS_REG_ALG_AKAV2)
+                v2_offered = true;
+        reg->akav1_selected++;
+        LOG_WRN(IMS, "IMS AKA: AKAv1-MD5 %s by %s, answered in AKAv1 "
+                "(no AKAv2 learned for it; %u so far)",
+                v2_offered ? "listed before AKAv2" : "only offered", c->realm,
+                reg->akav1_selected);
+    } else if (alg == IMS_REG_ALG_DIGEST_MD5) {
+        LOG_WRN(IMS, "IMS AKA: historical Digest MD5 answered for %s "
+                "(aka_policy lab-legacy)", c->realm);
+    }
     reg->aka.valid = true;
     memcpy(reg->aka.rand, a.rand, sizeof(reg->aka.rand));
     memcpy(reg->aka.ck, a.ck, sizeof(reg->aka.ck));
@@ -1376,6 +1556,13 @@ out:
  * asks once auts is present (rfc3310.txt:404-409). The AUTS is wiped with
  * the keys once the REGISTER is built.
  */
+static enum ims_digest_alg digest_alg(enum ims_reg_aka_alg a)
+{
+    return a == IMS_REG_ALG_AKAV2 ? IMS_DIGEST_AKAV2_SHA256 :
+           a == IMS_REG_ALG_DIGEST_MD5 ? IMS_DIGEST_LEGACY_MD5 :
+           IMS_DIGEST_AKAV1_MD5;
+}
+
 static int build_resync(struct ims_registration *reg, char *out, size_t cap,
                         const char *uri)
 {
@@ -1393,7 +1580,7 @@ static int build_resync(struct ims_registration *reg, char *out, size_t cap,
     reg->nc++;
     snprintf(nc, sizeof(nc), "%08x", reg->nc);
     memset(&in, 0, sizeof(in));
-    in.alg = IMS_DIGEST_AKAV1_MD5;
+    in.alg = digest_alg(reg->challenge_alg);
     in.res = NULL;
     in.res_len = 0;                     /* the empty password */
     in.username = reg->id.impi;
@@ -1429,7 +1616,7 @@ static int build_authorization(struct ims_registration *reg, char *out,
                                size_t cap, const char *uri)
 {
     const struct ims_sip_challenge *c = &reg->challenge;
-    char response[33], cnonce[17], qop_part[96], opaque_part[160];
+    char response[65], cnonce[17], qop_part[96], opaque_part[160];
     struct aka_out a;
     const char *password;
     size_t password_len;
@@ -1464,12 +1651,11 @@ static int build_authorization(struct ims_registration *reg, char *out,
                 "not answered");
         return -1;
     }
-    if (strcasecmp(c->algorithm, "AKAv1-MD5") && strcasecmp(c->algorithm, "MD5")) {
-        LOG_WRN(IMS, "IMS REGISTER: unsupported algorithm %s", c->algorithm);
+    /* The algorithm the judgement selected (an AKAv1-MD5, AKAv2-SHA-256,
+     * or under lab-legacy historical Digest MD5 challenge): formatted
+     * only, nothing decided again here. */
+    if (reg->challenge_alg == IMS_REG_ALG_NONE)
         return -1;
-    }
-    /* AKAv1-MD5 is MD5 digest with RES as the password. Plain "MD5" from lab
-     * cores is answered the same way, as the L0 engine did. */
     memset(&a, 0, sizeof(a));
     rc = aka_compute(&reg->id, c->nonce, &a);
     if (rc == -2) {
@@ -1492,6 +1678,33 @@ static int build_authorization(struct ims_registration *reg, char *out,
     }
     reg->nc++;
     snprintf(nc, sizeof(nc), "%08x", reg->nc);
+    if (reg->challenge_alg == IMS_REG_ALG_AKAV2) {
+        /* RFC 4169 §2.1: password from RES, IK and CK; RFC 7616 SHA-256
+         * (the digest module writes its crypto lines). */
+        struct ims_digest_in in;
+
+        memset(&in, 0, sizeof(in));
+        in.alg = IMS_DIGEST_AKAV2_SHA256;
+        in.res = a.res;
+        in.res_len = sizeof(a.res);
+        in.ik = a.ik;
+        in.ck = a.ck;
+        in.username = reg->id.impi;
+        in.realm = c->realm;
+        in.nonce = c->nonce;
+        in.method = "REGISTER";
+        in.uri = uri;
+        in.qop_auth = c->qop_auth;
+        in.nc = c->qop_auth ? nc : NULL;
+        in.cnonce = c->qop_auth ? cnonce : NULL;
+        rc = ims_digest_response(&in, response, sizeof(response)) < 0 ? -1 : 0;
+        secure_zero(&in, sizeof(in));
+        if (rc < 0)
+            goto out;
+        goto format;
+    }
+    /* AKAv1-MD5 is MD5 digest with RES as the password (RFC 3310 §3.3);
+     * the historical Digest (lab-legacy) is computed the same way. */
     rc = ims_digest_md5_response(response, reg->id.impi, c->realm,
                                  (const uint8_t *)password, password_len,
                                  "REGISTER", uri, c->nonce,
@@ -1508,6 +1721,7 @@ static int build_authorization(struct ims_registration *reg, char *out,
                c->qop_auth ? ":nc:cnonce:qop" : "", uri, c->nonce,
                c->qop_auth ? nc : "-", c->qop_auth ? cnonce : "-",
                c->qop_auth ? "auth" : "-", response);
+format:
     if (c->qop_auth)
         snprintf(qop_part, sizeof(qop_part),
                  ", qop=auth, nc=%s, cnonce=\"%s\"", nc, cnonce);
@@ -1578,6 +1792,45 @@ int ims_reg_build_request(struct ims_registration *reg,
     return 0;
 }
 
+/*
+ * AKAv2 learned for (IMPI, realm): only from the 2xx answering the
+ * REGISTER that answered a challenge judged valid on its 401, in AKAv2,
+ * and only when that 2xx came over the security associations derived from
+ * that AKA (the algorithm= of a challenge is not covered by its AUTN, and
+ * a plaintext 2xx can be forged). Durable before it counts; when the
+ * write fails, it is enforced all the same (here, and pending in the USIM
+ * state's memory, written with its next write), and an ERROR says so.
+ */
+static void learn_from_success(struct ims_registration *reg,
+                               const struct ims_reg_response *rsp)
+{
+    const char *realm = reg->challenge.realm;
+    int rc;
+
+    if (!reg->challenge_fresh)
+        return;
+    reg->challenge_fresh = false;
+    if (!rsp->sa_protected || reg->challenge_alg != IMS_REG_ALG_AKAV2 ||
+        !reg->have_challenge || !reg->challenge_accepted || !realm[0])
+        return;
+    rc = reg->usim && reg->usim->learn_akav2
+         ? reg->usim->learn_akav2(reg->usim->u, reg->id.impi, realm) : -1;
+    if (rc == 0) {
+        LOG_INF(IMS, "IMS AKA: AKAv2 learned for %s", realm);
+        return;
+    }
+    reg->learn_failures++;
+    if (!learned_pending(reg, realm) &&
+        reg->n_learned_pending < sizeof(reg->learned_pending) /
+                                 sizeof(reg->learned_pending[0])) {
+        snprintf(reg->learned_pending[reg->n_learned_pending],
+                 sizeof(reg->learned_pending[0]), "%s", realm);
+        reg->n_learned_pending++;
+    }
+    LOG_ERR(IMS, "IMS AKA: usim_state_io: AKAv2 learned for %s but not "
+            "durable (pending, enforced in memory)", realm);
+}
+
 static enum ims_reg_event on_success(struct ims_registration *reg,
                                      const struct ims_reg_response *rsp,
                                      uint64_t now_ms)
@@ -1589,6 +1842,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     /* A final answer: the keys of a challenge never outlive it (taken, or
      * wiped when its REGISTER was built). */
     ims_reg_wipe_aka(reg);
+    learn_from_success(reg, rsp);
     /* A refreshed binding ends a run of network deactivations. */
     if (reg->state == IMS_REG_REFRESHING)
         reg->net_rereg_streak = 0;
@@ -1792,14 +2046,23 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     /* Whatever this answer is, the keys of an earlier challenge are no
      * longer the ones to use: a new challenge replaces them. */
     ims_reg_wipe_aka(reg);
+    reg->challenge_fresh = false;
     if (rsp->status == 401 && rsp->has_challenge) {
-        int v = challenge_verdict(reg, &rsp->challenge);
+        const struct ims_sip_challenge *list = rsp->n_challenges > 0
+                                               ? rsp->challenges : &rsp->challenge;
+        int n = rsp->n_challenges > 0 ? rsp->n_challenges : 1;
+        const struct ims_sip_challenge *chosen;
+        int v;
 
+        if (n > IMS_SIP_MAX_CHALLENGES)
+            n = IMS_SIP_MAX_CHALLENGES;
+        v = challenge_verdict(reg, list, n, &chosen);
         if (v == CHALLENGE_INVALID &&
             ++reg->invalid_challenges <= IMS_REG_MAX_INVALID_CHALLENGES) {
             LOG_WRN(IMS, "IMS REGISTER: challenge refused (%d in a row), "
                     "said with an empty response", reg->invalid_challenges);
-            reg->challenge = rsp->challenge;
+            reg->challenge = *chosen;
+            reg->challenge_alg = ims_reg_challenge_alg(chosen);
             reg->have_challenge = true;
             reg->challenge_refused = true;
             reg->challenge_accepted = false;
@@ -1809,10 +2072,14 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         if (v == CHALLENGE_VALID &&
             ++reg->auth_rounds <= IMS_REG_MAX_AUTH_ROUNDS) {
             reg->invalid_challenges = 0;
-            reg->challenge = rsp->challenge;
+            reg->challenge = *chosen;
+            reg->challenge_alg = ims_reg_challenge_alg(chosen);
+            if (reg->challenge_alg > reg->attempt_alg)
+                reg->attempt_alg = reg->challenge_alg;
             reg->have_challenge = true;
             reg->challenge_refused = false;
             reg->challenge_accepted = true;     /* recorded by the verdict */
+            reg->challenge_fresh = true;
             reg->nc = 0;
             return resend(reg, rereg);
         }
@@ -2213,6 +2480,7 @@ static enum ims_reg_event start_refresh(struct ims_registration *reg)
     reg->due = false;
     reg->requested_expires = reg->expires_floor;
     reg->auth_rounds = 0;
+    reg->attempt_alg = IMS_REG_ALG_NONE;
     reg->last_min_expires = 0;
     reg->n_423 = 0;
     return IMS_REG_EV_SEND;

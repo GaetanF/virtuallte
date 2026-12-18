@@ -692,6 +692,40 @@ static void test_corrupt_state_refuses_ims_aka(void)
     expect_ims_aka_refused(SC_OK, true);
 }
 
+/* The learned AKAv2 table through the bridge: asked and written on the
+ * engine thread, the learning durable when it returns. */
+static void test_ims_akav2_learning_through_bridge(void)
+{
+    struct ims_usim_ops ops;
+    static uint8_t before[8192], after[8192];
+    size_t nb, na;
+    bool on_engine = false;
+    const char *impi = "001010000000001@ims.test";
+
+    prepare(SC_OK);
+    (void)start_bridge();
+    CHECK(state_bridge_set_radio(true) == 0);
+    CHECK_STR(state_bridge_usim_state(), "ok");
+    state_bridge_test_ims_usim_ops(&ops);
+    CHECK(ops.akav2_learned && ops.learn_akav2);
+    CHECK(ops.akav2_learned(ops.u, impi, "ims.test") == 0);
+    nb = state_bytes(before, sizeof(before));
+    CHECK(ops.learn_akav2(ops.u, impi, "ims.test") == USIM_ST_OK);
+    na = state_bytes(after, sizeof(after));
+    CHECK(nb > 0 && na == nb && memcmp(before, after, nb) != 0);
+    CHECK(ops.akav2_learned(ops.u, impi, "ims.test") == 1);
+    CHECK(ops.akav2_learned(ops.u, impi, "other.test") == 0);
+    CHECK(state_bridge_test_usim_cmds(&on_engine) == 4);
+    CHECK(on_engine);
+    stop_bridge();
+    prepare(SC_NEVER_PROVISIONED);
+    (void)start_bridge();
+    state_bridge_test_ims_usim_ops(&ops);
+    CHECK(ops.akav2_learned(ops.u, impi, "ims.test") == -ENODEV);
+    CHECK(ops.learn_akav2(ops.u, impi, "ims.test") == -ENODEV);
+    stop_bridge();
+}
+
 static void test_attach_needs_usim_state(void)
 {
     struct wire w;
@@ -865,6 +899,7 @@ int main(void)
     RUN(test_missing_state_refuses_ims_aka_never_provisioned);
     RUN(test_missing_state_refuses_ims_aka_lost);
     RUN(test_corrupt_state_refuses_ims_aka);
+    RUN(test_ims_akav2_learning_through_bridge);
     if (failures) {
         fprintf(stderr, "usim_state_bridge_test: %d failure(s)\n", failures);
         return 1;

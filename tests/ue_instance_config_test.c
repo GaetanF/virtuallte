@@ -305,6 +305,46 @@ static void test_ims_ipsec_keys(void)
     assert(strstr(g_err, "[ims] ipsec_foo: unknown key"));
 }
 
+/* [ims] aka_policy: standard (default), strict, lab-legacy; lab-legacy
+ * with ipsec=required is refused, in either order. */
+static void test_ims_aka_policy_keys(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.ims.aka_policy == UE_IMS_AKA_POLICY_STANDARD);
+    assert(!strcmp(ue_ims_aka_policy_name(UE_IMS_AKA_POLICY_STANDARD), "standard"));
+    assert(!strcmp(ue_ims_aka_policy_name(UE_IMS_AKA_POLICY_STRICT), "strict"));
+    assert(!strcmp(ue_ims_aka_policy_name(UE_IMS_AKA_POLICY_LAB_LEGACY),
+                   "lab-legacy"));
+    assert(load_snippet(&cfg, "[ims]\naka_policy=strict\n") == 0);
+    assert(cfg.ims.aka_policy == UE_IMS_AKA_POLICY_STRICT);
+    assert(load_snippet(&cfg, "[ims]\naka_policy=Lab-Legacy\n") == 0);
+    assert(cfg.ims.aka_policy == UE_IMS_AKA_POLICY_LAB_LEGACY);
+    assert(ue_instance_config_validate(&cfg) == 0);
+    assert(load_snippet(&cfg, "[ims]\naka_policy=standard\n") == 0);
+    assert(cfg.ims.aka_policy == UE_IMS_AKA_POLICY_STANDARD);
+    assert(load_snippet(&cfg, "[ims]\naka_policy=legacy\n") != 0);
+    assert(strstr(g_err, "[ims] aka_policy=legacy: expected standard, strict or "
+                         "lab-legacy"));
+    assert(load_snippet(&cfg, "[ims]\naka_policy=\n") != 0);
+}
+
+static void test_lab_legacy_with_required_is_config_error(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[ims]\naka_policy=lab-legacy\nipsec=required\n") != 0);
+    assert(strstr(g_err, "[ims] aka_policy=lab-legacy with ipsec=required"));
+    assert(load_snippet(&cfg, "[ims]\nipsec=required\naka_policy=lab-legacy\n") != 0);
+    assert(strstr(g_err, "[ims] aka_policy=lab-legacy with ipsec=required"));
+    assert(load_snippet(&cfg, "[ims]\naka_policy=strict\nipsec=required\n") == 0);
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.ims.aka_policy = UE_IMS_AKA_POLICY_LAB_LEGACY;
+    cfg.ims.ipsec = UE_IMS_IPSEC_REQUIRED;
+    assert(ue_instance_config_validate(&cfg) != 0);
+}
+
 /* [ims] ipsec_port_range: the UE's protected ports (design §5.2). */
 /* reg-await-auth is derived from the SIP stack's Timer F: no key sets it. */
 static void test_reg_await_auth_no_config_key(void)
@@ -1103,6 +1143,8 @@ int main(void)
     test_pdu_type_line();
     test_voice();
     test_ims_ipsec_keys();
+    test_ims_aka_policy_keys();
+    test_lab_legacy_with_required_is_config_error();
     test_port_range_default();
     test_reg_await_auth_no_config_key();
     test_port_range_too_small();
