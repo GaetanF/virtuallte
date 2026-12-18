@@ -95,12 +95,23 @@ void ims_ipsec_reset_ports(struct ims_ipsec_alloc *a);
  *         sends on it, deleted once a message has been received on the new
  *         set and none of its transactions is pending, or at its expiry
  *         (24229a.txt:5487, 33203.txt:1575).
- * next and old never coexist: a challenge while old retires deletes old
- * first (one registration procedure at a time, 33203.txt:1561); its pending
- * transactions then get IMS_ESP_E_NO_SA, counted in no_sa.
+ * next and old never coexist: at most two sets are held, so a challenge
+ * while old retires deletes old first.
  *
  * Set ids grow and are never reused within a process: a transaction holding
  * the id of a deleted set gets IMS_ESP_E_NO_SA, never another set.
+ *
+ * A set removed while transactions are pending on it (txn_ref): each of
+ * them has failed with IMS_ESP_E_NO_SA, counted once in txn_lost when the
+ * set goes. The calls that can remove such a set are ims_ipsec_tick,
+ * ims_ipsec_on_challenge, ims_ipsec_on_reauth_failed, ims_ipsec_fail and
+ * ims_ipsec_wipe_all (old retiring on its own needs no pending transaction).
+ * After each, the caller checks the set of every transaction it tracks
+ * with ims_ipsec_set_alive and stops those whose set is gone: no
+ * retransmission, no response awaited, the whole flow ended, whether the
+ * transaction was about to send or only waiting. Their txn_ref(-1) is then
+ * ignored. A message still sent on such a set is refused with
+ * IMS_ESP_E_NO_SA and counted in no_sa, apart from txn_lost.
  *
  * Lifetimes are only ever extended (33203.txt:1581), never shortened.
  * Secrets: no key, salt or CK/IK is kept outside the sets' struct ims_esp,
@@ -174,8 +185,9 @@ struct ims_ipsec_verdict { enum ims_sec_suite suite; char alg[24], ealg[24]; boo
  *  6. ims_secagree_select (highest q, then server order): R_NO_COMMON;
  *     the Security-Verify value (the server's values verbatim) into verify:
  *     R_BAD_SERVER if it does not fit;
- *  7. a previous temporary set (an incomplete authentication) and a
- *     retiring old set are deleted (33203.txt:1561);
+ *  7. a previous temporary set (an incomplete authentication,
+ *     33203.txt:1561) and a retiring old set (at most two sets held) are
+ *     deleted;
  *  8. the temporary set is installed from ck, ik with lifetime
  *     reg_await_auth_ms (24229a.txt:5470, :14132): R_CRYPTO if refused.
  * R_NONE on success. Returns 1 to 6 leave every set as it was. The copies of
@@ -265,6 +277,8 @@ void ims_ipsec_count_wrong_set(struct ims_ipsec *ip);
  * +1 when one starts on the set, -1 when it ends. An unknown set is
  * ignored; the count never goes below 0. */
 void ims_ipsec_txn_ref(struct ims_ipsec *ip, ims_ipsec_set_id set, int delta);
+/* True while the set with this id is held; false for 0 or a removed set. */
+bool ims_ipsec_set_alive(const struct ims_ipsec *ip, ims_ipsec_set_id set);
 uint64_t ims_ipsec_next_deadline(const struct ims_ipsec *ip); /* UINT64_MAX: none */
 /* At or after a set's expiry: the temporary set goes (reason
  * R_TEMP_EXPIRED, cur kept), old goes, cur goes (with no other set: state
@@ -286,6 +300,7 @@ struct ims_ipsec_status {
     uint32_t rekeys, via_mismatch, wrong_set_dropped;
     uint32_t no_sa;           /* messages refused: their set is not held */
     uint32_t unknown_spi;     /* inbound ESP whose SPI no set has */
+    uint32_t txn_lost;        /* transactions pending on a set when it was removed */
     struct ims_esp_counters totals;             /* every set, deleted ones included */
 };
 void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *out);

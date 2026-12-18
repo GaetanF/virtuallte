@@ -203,7 +203,7 @@ struct ims_ipsec {
     bool failed;
     enum ims_ipsec_reason reason;
     ims_ipsec_set_id last_id;
-    uint32_t rekeys, via_mismatch, wrong_set, no_sa, unknown_spi;
+    uint32_t rekeys, via_mismatch, wrong_set, no_sa, unknown_spi, txn_lost;
     struct ims_esp_counters retired;   /* the deleted sets' counters */
     uint8_t scratch[PKT_MAX];     /* the packet whose ports protect rewrites */
 };
@@ -256,7 +256,8 @@ static void set_counters(const struct ipsec_set *s, struct ims_esp_counters *out
         counters_add(out, &s->esp.sa[k].c);
 }
 
-/* Deletes set i: its counters kept in the totals, everything else wiped. */
+/* Deletes set i: its counters kept in the totals, its pending
+ * transactions counted as failed, everything else wiped. */
 static void drop_set(struct ims_ipsec *ip, int i)
 {
     struct ipsec_set *s;
@@ -265,6 +266,7 @@ static void drop_set(struct ims_ipsec *ip, int i)
         return;
     s = &ip->s[i];
     set_counters(s, &ip->retired);
+    ip->txn_lost += s->pending;
     ims_esp_destroy(&s->esp);
     vlte_crypto_cleanse(s, sizeof(*s));
     if (ip->cur == i)
@@ -505,8 +507,8 @@ enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
         return refuse(ip, IMS_IPSEC_R_NO_COMMON);
     if (ims_secagree_verify_value(&list, verify, cap) < 0)
         return refuse(ip, IMS_IPSEC_R_BAD_SERVER);
-    /* 7. One registration procedure at a time (33203.txt:1561), at most
-     * two sets. */
+    /* 7. An earlier temporary set: one registration procedure at a time
+     * (33203.txt:1561). A retiring old set: at most two sets are held. */
     drop_set(ip, ip->next);
     drop_set(ip, ip->old);
     i = ip->s[0].used ? 1 : 0;
@@ -784,6 +786,11 @@ void ims_ipsec_txn_ref(struct ims_ipsec *ip, ims_ipsec_set_id set, int delta)
         maybe_retire_old(ip);
 }
 
+bool ims_ipsec_set_alive(const struct ims_ipsec *ip, ims_ipsec_set_id set)
+{
+    return ip && find_set(ip, set) >= 0;
+}
+
 uint64_t ims_ipsec_next_deadline(const struct ims_ipsec *ip)
 {
     uint64_t min = UINT64_MAX;
@@ -871,4 +878,5 @@ void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *o
     out->wrong_set_dropped = ip->wrong_set;
     out->no_sa = ip->no_sa;
     out->unknown_spi = ip->unknown_spi;
+    out->txn_lost = ip->txn_lost;
 }

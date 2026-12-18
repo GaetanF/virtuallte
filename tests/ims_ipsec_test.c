@@ -1271,6 +1271,67 @@ static void test_second_reauth_deletes_retiring_set(void)
     printf("test_second_reauth_deletes_retiring_set: ok\n");
 }
 
+/*
+ * A transaction waiting on a set (a client INVITE past its 180: nothing to
+ * send) when the set is removed: it has failed, counted in txn_lost at the
+ * removal, and ims_ipsec_set_alive tells the caller, with no send attempt
+ * (no_sa unchanged). By a second 401 while old retires, by old's expiry, by
+ * cur's expiry, by a failed re-authentication, and by a wipe.
+ */
+static void test_removed_set_fails_waiting_transactions(void)
+{
+    struct reauth r;
+    struct ims_ipsec_status st;
+    uint64_t at;
+
+    /* A second 401 while old retires. */
+    reauth_setup(&r, 1);
+    reauth_200(&r);
+    assert(ims_ipsec_set_alive(r.ip, r.old.id) && ims_ipsec_set_alive(r.ip, r.cur.id));
+    assert(!ims_ipsec_set_alive(r.ip, 0) && !ims_ipsec_set_alive(NULL, r.cur.id));
+    offer(r.ip);
+    assert(challenge(r.ip, CBC, 3, CK1, IK2, NOW0 + 5000) == IMS_IPSEC_R_NONE);
+    assert(!ims_ipsec_set_alive(r.ip, r.old.id) && ims_ipsec_set_alive(r.ip, r.cur.id));
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.txn_lost == 1 && st.no_sa == 0);
+    ims_ipsec_txn_ref(r.ip, r.old.id, -1);          /* its end: ignored */
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.txn_lost == 1 && st.n_sets == 2);
+    reauth_done(&r);
+
+    /* Old's expiry, two transactions waiting on it. */
+    reauth_setup(&r, 2);
+    reauth_200(&r);
+    at = set_of(r.ip, IMS_IPSEC_ROLE_OLD).expires_at_ms;
+    ims_ipsec_tick(r.ip, at);
+    assert(!ims_ipsec_set_alive(r.ip, r.old.id) && ims_ipsec_set_alive(r.ip, r.cur.id));
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.txn_lost == 2 && st.no_sa == 0);
+    /* Then cur's, one waiting on it. */
+    ims_ipsec_txn_ref(r.ip, r.cur.id, +1);
+    ims_ipsec_tick(r.ip, set_of(r.ip, IMS_IPSEC_ROLE_CUR).expires_at_ms);
+    assert(!ims_ipsec_set_alive(r.ip, r.cur.id));
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.txn_lost == 3 && st.no_sa == 0 && st.n_sets == 0);
+    reauth_done(&r);
+
+    /* A failed re-authentication: the transaction waiting on the temporary
+     * set (the authentication REGISTER) goes with it; cur's stays. */
+    reauth_setup(&r, 1);
+    ims_ipsec_txn_ref(r.ip, r.cur.id, +1);
+    ims_ipsec_on_reauth_failed(r.ip);
+    assert(!ims_ipsec_set_alive(r.ip, r.cur.id) && ims_ipsec_set_alive(r.ip, r.old.id));
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.txn_lost == 1 && st.sets[0].pending_txn == 1);
+    /* A wipe: what was pending on the remaining set. */
+    ims_ipsec_wipe_all(r.ip);
+    assert(!ims_ipsec_set_alive(r.ip, r.old.id));
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.txn_lost == 2 && st.no_sa == 0);
+    reauth_done(&r);
+    printf("test_removed_set_fails_waiting_transactions: ok\n");
+}
+
 /* --- re-authentication outcomes -------------------------------------------- */
 
 static void test_reauth_two_sets_coexist(void)
@@ -1675,6 +1736,7 @@ int main(void)
     test_ringing_invite_keeps_old_set();
     test_old_set_deleted_at_expiry();
     test_second_reauth_deletes_retiring_set();
+    test_removed_set_fails_waiting_transactions();
     test_reauth_two_sets_coexist();
     test_temporary_set_message_flagged();
     test_reauth_failed_keeps_old();
