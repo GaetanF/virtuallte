@@ -8,7 +8,10 @@
  */
 
 #include <errno.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include <pjlib.h>
 
 #include "aka_test_vectors.h"
 #include "sip_test_peer.h"
@@ -120,6 +123,103 @@ static void mt_round(struct sip_peer *peer, const uint8_t *rp, size_t rp_len,
     peer_respond(peer, &m, 200, "OK", NULL, NULL, NULL, 0);
 }
 
+/*
+ * PJSIP's own random values: pj_rand(), which is the C library's rand()
+ * (pjlib's compat/rand.h), and the unique strings of Via branches, tags and
+ * Call-IDs (pj_generate_unique_string; pj_rand() itself where pjlib is
+ * built without a UUID source). pj_init() does not seed rand(). The samples
+ * are taken on a fresh engine.
+ */
+#define RAND_SAMPLES 8
+struct pj_sample {
+    int r[RAND_SAMPLES];
+    char guid[RAND_SAMPLES][64];
+};
+
+static void take_sample(struct pj_sample *out)
+{
+    struct ims_sip_engine *eng = NULL;
+
+    memset(out, 0, sizeof(*out));
+    assert(ims_sip_engine_create(&eng) == 0);
+    for (int i = 0; i < RAND_SAMPLES; i++) {
+        pj_str_t g = { out->guid[i], 0 };
+
+        out->r[i] = pj_rand();
+        assert(pj_GUID_STRING_LENGTH() < sizeof(out->guid[i]));
+        pj_generate_unique_string(&g);
+        out->guid[i][g.slen] = '\0';
+    }
+    ims_sip_engine_destroy(eng);
+}
+
+/* A sample from a new process that starts pjlib itself, as each daemon
+ * instance does. Must run before this process starts pjlib. */
+static void sample_in_child(struct pj_sample *out)
+{
+    int fds[2], st;
+    pid_t pid;
+    ssize_t got = 0;
+
+    assert(pipe(fds) == 0);
+    pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        struct pj_sample s;
+
+        close(fds[0]);
+        take_sample(&s);
+        _exit(write(fds[1], &s, sizeof(s)) == (ssize_t)sizeof(s) ? 0 : 1);
+    }
+    close(fds[1]);
+    while ((size_t)got < sizeof(*out)) {
+        ssize_t n = read(fds[0], (char *)out + got, sizeof(*out) - (size_t)got);
+
+        assert(n > 0);
+        got += n;
+    }
+    close(fds[0]);
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+static void print_sample(const char *who, const struct pj_sample *s)
+{
+    printf("  %s: pj_rand %d %d %d, unique strings %s %s\n", who, s->r[0],
+           s->r[1], s->r[2], s->guid[0], s->guid[1]);
+}
+
+/* Two daemons started side by side must not draw the same values: the
+ * seed comes from the system's CSPRNG. */
+static void test_two_processes_distinct_branches(void)
+{
+    struct pj_sample a, b;
+
+    sample_in_child(&a);
+    sample_in_child(&b);
+    print_sample("process 1", &a);
+    print_sample("process 2", &b);
+    assert(memcmp(a.r, b.r, sizeof(a.r)) != 0);
+    for (int i = 0; i < RAND_SAMPLES; i++)
+        for (int j = 0; j < RAND_SAMPLES; j++)
+            assert(strcmp(a.guid[i], b.guid[j]) != 0);
+    printf("test_two_processes_distinct_branches: ok\n");
+}
+
+/* Two engines of one process, one after the other. */
+static void test_two_engines_distinct_branches(void)
+{
+    struct pj_sample a, b;
+
+    take_sample(&a);
+    take_sample(&b);
+    print_sample("engine 1", &a);
+    print_sample("engine 2", &b);
+    for (int i = 0; i < RAND_SAMPLES; i++)
+        for (int j = 0; j < RAND_SAMPLES; j++)
+            assert(strcmp(a.guid[i], b.guid[j]) != 0);
+    printf("test_two_engines_distinct_branches: ok\n");
+}
+
 static int attempt_failed(void *ud)
 {
     struct ims_service_reg_info info;
@@ -187,6 +287,9 @@ int main(void)
     size_t blen;
     int cseq;
 
+    /* First: the processes forked there start pjlib themselves. */
+    test_two_processes_distinct_branches();
+    test_two_engines_distinct_branches();
     test_challenges_parse_only_first_used();
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);

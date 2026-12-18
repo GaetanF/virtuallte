@@ -23,6 +23,8 @@
 #include <strings.h>
 
 #include "../common/log.h"
+#include "../common/secure_zero.h"
+#include "../common/vlte_crypto.h"
 #include "ims_ip.h"
 #include "ims_sip_engine.h"
 #include "ims_sip_engine_internal.h"
@@ -65,6 +67,24 @@ static void pj_runtime_init(void)
     g_pj_status = pj_init();
     if (g_pj_status != PJ_SUCCESS)
         return;
+    /* pjlib never seeds pj_rand(), the C library's rand(): unseeded, every
+     * process draws the same dialog CSeqs, RSeqs and, where pjlib has no
+     * UUID source, the same Via branches, tags and Call-IDs. Seeded from
+     * the system's CSPRNG, or pjlib is not used at all. */
+    {
+        uint8_t b[sizeof(unsigned)];
+        unsigned seed;
+
+        if (vlte_crypto_random(b, sizeof(b)) != 0) {
+            LOG_ERR(IMS, "IMS SIP: no random seed for PJSIP");
+            g_pj_status = PJ_EUNKNOWN;
+            return;
+        }
+        memcpy(&seed, b, sizeof(seed));
+        pj_srand(seed);
+        secure_zero(b, sizeof(b));
+        secure_zero(&seed, sizeof(seed));
+    }
     g_pj_status = pjlib_util_init();
 }
 
