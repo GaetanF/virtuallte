@@ -17470,14 +17470,35 @@ static void back_update_accept(struct engine_rig *r, struct rig_sec *s,
     send_protected_settle(r, s, b, (size_t)n);
 }
 
+/* The Accept of an update whose request carried an Uplink data status: the
+ * PDU session reactivation result comes with it (§8.2.7.10, 24501.txt:15720),
+ * `failed` the PSIs whose user plane could not be set up. */
+static void back_update_accept_ra(struct engine_rig *r, struct rig_sec *s,
+                                  uint16_t status, uint16_t failed)
+{
+    uint8_t b[32];
+    struct nb_accept a;
+    int n;
+
+    memset(&a, 0, sizeof(a));
+    a.has_pdu_status = true;
+    a.pdu_status = status;
+    a.has_reactivation_result = true;
+    a.reactivation_result = failed;
+    n = nb_registration_accept(b, sizeof(b), &a);
+    assert(n > 0);
+    send_protected_settle(r, s, b, (size_t)n);
+}
+
 /*
  * The connection failed while RRC was CONNECTED and nothing is pending: the
  * mobility update (§5.5.1.3.2 f), once the new link identity is acknowledged
  * twice (one RRCSetupRequest, after those acknowledgements), protected, with
- * the PDU session status of the session and no Uplink data status, no
- * follow-on request. Its Accept ends it; the session stays active and its
- * user plane, for which nothing was asked, stays released like after any
- * release of N1.
+ * the PDU session status of the session, no follow-on request, and the
+ * Uplink data status naming the session: its user plane was active before
+ * the failure (24501.txt:8037). Its Accept ends it and sets that user plane
+ * up again (the reactivation result, §5.5.1.3.4): the session stays active,
+ * its data path is ACTIVE, and T3540 does not run (§5.3.1.3 b 3).
  */
 static void test_back_after_connected_loss_runs_update_f(void)
 {
@@ -17514,14 +17535,17 @@ static void test_back_after_connected_loss_runs_update_f(void)
            back_ie_u16(val, vlen, 0x40));
     assert((val[3] & 7) == 2 && !(val[3] & 8));
     assert(back_ie_u16(val, vlen, 0x50) == (1 << psi));
-    assert(back_ie_u16(val, vlen, 0x40) < 0);
+    assert(back_ie_u16(val, vlen, 0x40) == (1 << psi));
 
-    back_update_accept(&r, &s, (uint16_t)(1u << psi));
+    back_update_accept_ra(&r, &s, (uint16_t)(1u << psi), 0);
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
            r.e.ctx.mm.update_status == UE_5U1_UPDATED);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE && r.e.ctx.up.has_session);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == gen0);
-    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_ACTIVE);
+    assert(!up_released(&r.e.ctx.up, psi));
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.up_active_at_ll_failure == 0);       /* consumed */
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -17793,10 +17817,11 @@ static bool back_update_running(struct engine_rig *r)
 /*
  * Both sessions up, the connection fails with nothing pending: the update's
  * PDU session status is built from one source and names the host session and
- * the IMS one (NAS existence). User data of the IMS session only, latched
- * after the update was decided and before it leaves, asks a user plane for
- * that session alone (Uplink data status, user path): the Accept resumes it
- * and not the host's.
+ * the IMS one (NAS existence). Its Uplink data status names both too: their
+ * user planes were active before the failure (24501.txt:8037), and user data
+ * of the IMS session latched after the update was decided adds nothing. The
+ * Accept resumes both. (A session whose user plane was not active at the
+ * failure is not named: test_update_f_names_the_user_planes_active_at_failure.)
  */
 static void test_back_update_status_covers_host_and_ims(void)
 {
@@ -17828,18 +17853,427 @@ static void test_back_update_status_covers_host_and_ims(void)
            (unsigned)back_ie_u16(val, vlen, 0x40));
     assert((val[3] & 7) == 2 && (val[3] & 8));
     assert(back_ie_u16(val, vlen, 0x50) == ((1 << host) | (1 << ims)));
-    assert(back_ie_u16(val, vlen, 0x40) == (1 << ims));
+    assert(back_ie_u16(val, vlen, 0x40) == ((1 << host) | (1 << ims)));
 
-    back_update_accept(&r, &s, (uint16_t)((1u << host) | (1u << ims)));
+    back_update_accept_ra(&r, &s, (uint16_t)((1u << host) | (1u << ims)), 0);
     assert(!up_released(&r.e.ctx.up, ims) &&
-           up_released(&r.e.ctx.up, host));
+           !up_released(&r.e.ctx.up, host));
     assert(!ue_up_ul_pending(&r.e.ctx.up));
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE && (r.e.ctx.sm_ims.state == UE_SM_ACTIVE));
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  one status source for host and IMS, user data of one: its "
-           "user plane alone resumes ok\n");
+    printf("  one status source for host and IMS, both user planes active "
+           "at the failure: both named, both resume ok\n");
+}
+
+/*
+ * NR-F10: the sessions update f names are those whose user plane was active
+ * before the "RRC Connection failure" (24501.txt:8037), not every session
+ * NAS-established. Both sessions established; the connection released; IMS
+ * data alone brings it back (a service request whose Uplink data status
+ * names the IMS session): the IMS user plane is set up again, the host's
+ * stays released. The connection fails then: update f names the IMS session
+ * only, its PDU session status both.
+ */
+/* Both sessions established, the connection released, IMS data alone
+ * brings it back (a service request whose Uplink data status names the IMS
+ * session): connected, the IMS user plane active, the host's released. */
+static void rig_ims_up_only(struct engine_rig *r, struct rig_sec *s,
+                            uint8_t *host, uint8_t *ims)
+{
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+    uint8_t acc[16];
+    int an;
+
+    rig_init(r, "208010123456789");
+    *ims = rig_both_sessions_up(r, s);
+    *host = r->e.ctx.up.host_psi;
+    r->e.ctx.cfg.data.auto_reconnect = false;
+    rig_send_rrc_release(r);
+    assert(rig_pump(r, 3000, rrc_idle));
+    assert(up_released(&r->e.ctx.up, *host) &&
+           up_released(&r->e.ctx.up, *ims));
+    setups_wanted = r->setup_completes + 1;
+    assert(ue_engine_inject_ims_ip(&r->e, pkt, sizeof(pkt)) ==
+           UE_UP_UL_LATCHED);
+    (void)rig_settle(r);
+    assert(rig_pump(r, 5000, setups_reached));
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           r->e.ctx.sr_ul_data_psis == (1u << *ims));
+    an = nb_service_accept(acc, sizeof(acc), true,
+                           (uint16_t)((1u << *host) | (1u << *ims)));
+    assert(an > 0);
+    send_protected_settle(r, s, acc, (size_t)an);
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_IDLE && r->e.ctx.n1_connected);
+    assert(!up_released(&r->e.ctx.up, *ims) &&
+           up_released(&r->e.ctx.up, *host));
+}
+
+static void test_update_f_names_the_user_planes_active_at_failure(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256], host, ims;
+    size_t vlen;
+
+    rig_ims_up_only(&r, &s, &host, &ims);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.ll_failure_while_connected);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << ims));
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  update f, IMS user plane active, host's not: pdu_status 0x%04x "
+           "ul_status 0x%04x\n", (unsigned)back_ie_u16(val, vlen, 0x50),
+           (unsigned)back_ie_u16(val, vlen, 0x40));
+    assert((val[3] & 7) == 2 && !(val[3] & 8));
+    assert(back_ie_u16(val, vlen, 0x50) == ((1 << host) | (1 << ims)));
+    assert(back_ie_u16(val, vlen, 0x40) == (1 << ims));
+    back_update_accept_ra(&r, &s, (uint16_t)((1u << host) | (1u << ims)), 0);
+    assert(!up_released(&r.e.ctx.up, ims) && up_released(&r.e.ctx.up, host));
+    assert(r.e.ctx.up_active_at_ll_failure == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  update f names the session whose user plane was active, not "
+           "the one only NAS-established ok\n");
+}
+
+/*
+ * The Accept of update f sets up the user planes it could and reports the
+ * others in its PDU session reactivation result (§5.5.1.3.4,
+ * 24501.txt:8514): the host's set up, the IMS one's not. The host's data
+ * path is ACTIVE; the IMS session stays released and its data asks for no
+ * request on this connection (the engine's reading of §5.6.1.4:
+ * not asked again until 5GMM-IDLE); a user plane was set up, so T3540 does
+ * not run (§5.3.1.3 b 3).
+ */
+static void test_update_f_accept_reactivation_fails_for_one(void)
+{
+    static struct engine_rig r;
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+    struct rig_sec s;
+    uint8_t val[256], host, ims;
+    size_t vlen;
+    int req0, ul0;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    host = r.e.ctx.up.host_psi;
+    r.e.ctx.cfg.data.auto_reconnect = false;
+    rls_lose_cell(&r);
+    assert(r.e.ctx.up_active_at_ll_failure == ((1u << host) | (1u << ims)));
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    assert(back_ie_u16(val, vlen, 0x40) == ((1 << host) | (1 << ims)));
+    back_update_accept_ra(&r, &s, (uint16_t)((1u << host) | (1u << ims)),
+                          (uint16_t)(1u << ims));
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.mm.update_status == UE_5U1_UPDATED);
+    assert(!up_released(&r.e.ctx.up, host) && up_released(&r.e.ctx.up, ims));
+    assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_ACTIVE);
+    assert(!ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE &&
+           r.e.ctx.sm_ims.state == UE_SM_ACTIVE);
+    /* IMS data: dropped, nothing asked on this connection. */
+    req0 = r.setup_requests;
+    ul0 = r.ul_nas;
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) < 0);
+    assert(!ue_up_ul_pending(&r.e.ctx.up));
+    (void)rig_pump(&r, 500, NULL);
+    assert(r.ul_nas == ul0 && r.setup_requests == req0 &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  update f Accept: the user plane set up resumes, the one "
+           "refused stays released and is not asked again ok\n");
+}
+
+/*
+ * A session that no longer exists when update f leaves is not named, though
+ * its user plane was active at the failure: the Uplink data status is read
+ * against the sessions there are (the user plane's bindings). The engine has
+ * no path that ends a session during NO-CELL-AVAILABLE and still recovers by
+ * update f (a release asked for is signalling pending: a service request
+ * recovers), so the local release is made on the user plane by hand.
+ */
+static void test_update_f_does_not_name_a_session_gone_in_loss(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256], host, ims;
+    size_t vlen;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    host = r.e.ctx.up.host_psi;
+    r.e.ctx.cfg.data.auto_reconnect = false;
+    rls_lose_cell(&r);
+    assert(r.e.ctx.up_active_at_ll_failure == ((1u << host) | (1u << ims)));
+    ue_up_unbind_session_psi(&r.e.ctx.up, ims);
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  update f, IMS session gone in the loss: ul_status 0x%04x\n",
+           (unsigned)back_ie_u16(val, vlen, 0x40));
+    assert((val[3] & 7) == 2);
+    assert(back_ie_u16(val, vlen, 0x40) == (1 << host));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a session gone during the loss is not named by update f ok\n");
+}
+
+/*
+ * What the failure had active is spent by the Accept of its update: the
+ * next failure, with the user plane not active then (the connection came
+ * back by a service request for signalling), has an update f with no Uplink
+ * data status. A failure that interrupts the update before its Accept adds
+ * to it rather than replace it (the retry is the same update): the user
+ * plane was released by the first one, and the retry still names it.
+ */
+static void test_update_f_names_once_and_survives_its_interruption(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256], psi;
+    size_t vlen;
+    int regs;
+
+    psi = back_connected_ue(&r, &s);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << psi));
+    /* The update leaves, and the connection fails again before its Accept:
+     * the user plane is released then, and what the first failure read is
+     * kept. */
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    assert(back_ie_u16(val, vlen, 0x40) == (1 << psi));
+    assert(r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+    rls_lose_cell(&r);
+    assert(up_released(&r.e.ctx.up, psi));
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << psi));
+    /* Its retry, once the cell is back and the attempt's timer ran out. */
+    regs = r.setup_completes;
+    setups_wanted = regs + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 30000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  update f retried after a second failure: type %u ul_status "
+           "0x%04x\n", (unsigned)(val[3] & 7),
+           (unsigned)back_ie_u16(val, vlen, 0x40));
+    assert((val[3] & 7) == 2 && back_ie_u16(val, vlen, 0x40) == (1 << psi));
+    back_update_accept_ra(&r, &s, (uint16_t)(1u << psi), 0);
+    assert(!up_released(&r.e.ctx.up, psi));
+    assert(r.e.ctx.up_active_at_ll_failure == 0);
+
+    /* The network releases; signalling brings the connection back with no
+     * user plane; the next failure names nothing. */
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    sr_start(&r, UE_SR_SIGNALLING, false, false, 0);
+    sr_accept(&r, &s, psi);
+    assert(up_released(&r.e.ctx.up, psi));
+    rls_lose_cell(&r);
+    assert(r.e.ctx.ll_failure_while_connected &&
+           r.e.ctx.up_active_at_ll_failure == 0);
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    assert((val[3] & 7) == 2 && back_ie_u16(val, vlen, 0x40) < 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  update f names the user planes of its failure, through a "
+           "second failure, and not for the next one ok\n");
+}
+
+/*
+ * Update f names the sessions with uplink user data pending as well as those
+ * whose user plane was active at the failure (24501.txt:8037, both halves).
+ * The IMS user plane active at the failure, the host's not (only
+ * NAS-established); host data latched once the update is decided, before
+ * its request leaves: the Uplink data status names both, and the Accept sets
+ * both up.
+ */
+static void test_update_f_names_the_latched_with_the_active(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256], host, ims;
+    size_t vlen;
+
+    rig_ims_up_only(&r, &s, &host, &ims);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << ims));
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_update_running));
+    assert(r.setup_requests == back_req0);
+    assert(host_ul_packet(&r) < 0);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << host));
+    assert(rig_pump(&r, 8000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  update f, host data latched, IMS user plane active: ul_status "
+           "0x%04x\n", (unsigned)back_ie_u16(val, vlen, 0x40));
+    assert((val[3] & 7) == 2);
+    assert(back_ie_u16(val, vlen, 0x40) == ((1 << host) | (1 << ims)));
+    back_update_accept_ra(&r, &s, (uint16_t)((1u << host) | (1u << ims)), 0);
+    assert(!up_released(&r.e.ctx.up, host) && !up_released(&r.e.ctx.up, ims));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  update f names the latched session with the active one ok\n");
+}
+
+/*
+ * A Reject of update f whose retry is the same update keeps what the failure
+ * had active: the user planes were not set up in between, and the retry is
+ * still the registration procedure for mobility after the "RRC Connection
+ * failure" (§5.5.1.3.2 f, 24501.txt:8037). #22 with T3346: the update waits
+ * in 5GMM-REGISTERED.ATTEMPTING-REGISTRATION-UPDATE for T3346 (§5.5.1.3.5);
+ * #111, a cause of no row: the abnormal case d, the attempt counter set to
+ * 5 (§5.5.1.3.7, 24501.txt:9122-9123), the retry at T3502's expiry. The
+ * network releases the connection after the Reject. The retry names the
+ * session; its Accept sets the user plane up and spends what
+ * the failure read.
+ */
+static void update_f_rejected_retry_keeps_the_sessions(uint8_t cause)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256], rej[16], psi;
+    size_t vlen;
+    int rl;
+
+    psi = back_connected_ue(&r, &s);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << psi));
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    assert((val[3] & 7) == 2 && back_ie_u16(val, vlen, 0x40) == (1 << psi));
+    rl = nb_registration_reject(rej, sizeof(rej), cause,
+                                cause == 22 ? 0x21 : -1, -1);
+    assert(rl > 0);
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << psi));
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_run_until(&r, 800000, 500, back_update_running));
+    assert(rig_pump(&r, 5000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  update f rejected #%u, its retry: type %u ul_status 0x%04x\n",
+           (unsigned)cause, (unsigned)(val[3] & 7),
+           (unsigned)back_ie_u16(val, vlen, 0x40));
+    assert((val[3] & 7) == 2 && back_ie_u16(val, vlen, 0x40) == (1 << psi));
+    back_update_accept_ra(&r, &s, (uint16_t)(1u << psi), 0);
+    assert(!up_released(&r.e.ctx.up, psi));
+    assert(r.e.ctx.up_active_at_ll_failure == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  update f rejected #%u: the retry names the session ok\n",
+           (unsigned)cause);
+}
+
+static void test_update_f_rejected_22_retry_keeps_the_sessions(void)
+{
+    update_f_rejected_retry_keeps_the_sessions(22);
+}
+
+static void test_update_f_rejected_111_retry_keeps_the_sessions(void)
+{
+    update_f_rejected_retry_keeps_the_sessions(111);
+}
+
+/* Radio off ends what a failure had active: the next registration after
+ * radio on is an initial one, and nothing is held for it. */
+static void test_radio_off_forgets_the_failure_sessions(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+
+    psi = back_connected_ue(&r, &s);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << psi));
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    printf("  radio off after a failure: held 0x%04x\n",
+           (unsigned)r.e.ctx.up_active_at_ll_failure);
+    assert(r.e.ctx.up_active_at_ll_failure == 0);
+    rig_deinit(&r);
+    printf("  radio off forgets the user planes a failure read ok\n");
+}
+
+/*
+ * A periodic update (§5.5.1.3.2 b) carries no Uplink data status ("For all
+ * cases except case b", 24501.txt:7941), whatever a failure left: the user
+ * planes read at a failure are for its update f alone. A T3512 owed through
+ * a loss in 5GMM-CONNECTED is taken by the update f that recovers it, so no
+ * engine path sends a periodic update while they are held: they are left
+ * held by hand (the failure seen as one in 5GMM-IDLE, so that nothing starts
+ * at the return) and the periodic update is asked for.
+ */
+static void test_periodic_update_never_names_the_failure_sessions(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256], psi;
+    size_t vlen;
+
+    psi = back_connected_ue(&r, &s);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << psi));
+    r.e.ctx.ll_failure_while_connected = false;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, ran_connected));
+    (void)rig_run_until(&r, 3000, 100, NULL);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
+           r.e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << psi));
+    setups_wanted = r.setup_completes + 1;
+    assert(ue_engine_request_periodic_update(&r.e) == 0);
+    (void)rig_settle(&r);
+    assert(rig_pump(&r, 8000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  periodic update with a failure's user planes held: type %u "
+           "ul_status %d\n", (unsigned)(val[3] & 7),
+           back_ie_u16(val, vlen, 0x40));
+    assert((val[3] & 7) == 3);
+    assert(back_ie_u16(val, vlen, 0x40) < 0);
+    back_update_accept(&r, &s, (uint16_t)(1u << psi));
+    assert(r.e.ctx.up_active_at_ll_failure == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  a periodic update names no session ok\n");
 }
 
 /*
@@ -18287,11 +18721,16 @@ static uint8_t sti_connected_ue(struct engine_rig *r, struct rig_sec *s,
  * The cell is back after a loss in 5GMM-CONNECTED with nothing pending: the
  * RRCSetupRequest follows the acknowledgements of the new link identity and
  * is the only one (not discarded, not repeated), the update f carries the
- * PDU session status and no Uplink data status, and its Accept ends it.
+ * PDU session status and the Uplink data status of the session, whose user
+ * plane was active before the failure (24501.txt:8037), and its Accept ends
+ * it, setting that user plane up, or, with `refused`, reporting it as not
+ * set up (the PDU session reactivation result, §5.5.1.3.4): then T3540
+ * supervises the release of N1 (§5.3.1.3 b 3).
  * settle_ms: virtual time to run afterwards looking for a second request.
  */
 static void sti_recover_update_f(struct engine_rig *r, struct rig_sec *s,
-                                 uint8_t psi, uint64_t settle_ms)
+                                 uint8_t psi, uint64_t settle_ms,
+                                 bool refused)
 {
     uint8_t val[256];
     size_t vlen;
@@ -18309,8 +18748,11 @@ static void sti_recover_update_f(struct engine_rig *r, struct rig_sec *s,
     vlen = back_reg_request(r, s, val, sizeof(val));
     assert((val[3] & 7) == 2 && !(val[3] & 8));
     assert(back_ie_u16(val, vlen, 0x50) == (1 << psi));
-    assert(back_ie_u16(val, vlen, 0x40) < 0);
-    back_update_accept(r, s, (uint16_t)(1u << psi));
+    assert(back_ie_u16(val, vlen, 0x40) == (1 << psi));
+    back_update_accept_ra(r, s, (uint16_t)(1u << psi),
+                          refused ? (uint16_t)(1u << psi) : 0);
+    assert(up_released(&r->e.ctx.up, psi) == refused);
+    assert(ue_nas_timer_running(&r->e.ctx.mm.timers.t3540) == refused);
     assert(r->e.ctx.mm.procedure == UE_MM_PROC_IDLE &&
            r->e.ctx.mm.update_status == UE_5U1_UPDATED);
     assert(r->e.ctx.mm.substate == UE_MM_SUB_NORMAL_SERVICE);
@@ -18508,7 +18950,7 @@ static void test_rlf_outage_2500ms_renews_once(void)
     assert(r.e.ctx.ll_failure_while_connected);   /* lost while CONNECTED */
     assert(r.e.ctx.rrc_gen == rrc_gen0 + 1);      /* the renewal */
 
-    sti_recover_update_f(&r, &s, psi, 4000);
+    sti_recover_update_f(&r, &s, psi, 4000, false);
     printf("  2500 ms outage: STI changes %d, discarded %d, setups %d\n",
            r.ue_sti_changes, r.fb_discarded, r.setup_requests);
     assert(r.ue_sti_changes == 1 && r.ue_sti_seen != sti0);
@@ -18552,7 +18994,7 @@ static void test_rlf_outage_30s_renews_once(void)
     assert(r.settle_capped == 0);
     rig_assert_no_spin(&r);
 
-    sti_recover_update_f(&r, &s, psi, 0);
+    sti_recover_update_f(&r, &s, psi, 0, false);
     assert(r.ue_sti_changes == 1);
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -18614,7 +19056,7 @@ static void test_one_way_loss_renews_and_old_context_expires(void)
     assert(mono_now_ms() - t_ren < 3200);      /* no orphan after the renewal */
     assert(r.fb_live_n == 0);
 
-    sti_recover_update_f(&r, &s, psi, 4000);
+    sti_recover_update_f(&r, &s, psi, 4000, false);
     assert(r.ue_sti_changes == 1 && r.fb_discarded == 0);
     assert(r.fb_live_n == 1 && r.fb_live[0].sti == r.ue_sti_seen);
 
@@ -18625,7 +19067,9 @@ static void test_one_way_loss_renews_and_old_context_expires(void)
 
 /*
  * T3540 runs after the update f's Accept (§5.3.1.3 b) with nobody to
- * release N1: its expiry is a local release, which takes a new identity.
+ * release N1 (the Accept set up none of the user planes the update asked
+ * for, 24501.txt:3602): its expiry is a local release, which takes a new
+ * identity.
  * The user data the host then sends asks for the connection, and its
  * RRCSetupRequest is not discarded by the gNB that still holds the old
  * identity's context.
@@ -18642,7 +19086,7 @@ static void test_t3540_local_release_renews_sti(void)
     psi = sti_connected_ue(&r, &s, true, 0);
     rls_lose_cell(&r);
     ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 30000);
-    sti_recover_update_f(&r, &s, psi, 0);
+    sti_recover_update_f(&r, &s, psi, 0, true);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
     t3540 = r.e.ctx.mm.timers.t3540.expires_ms;
     changes0 = r.ue_sti_changes;
@@ -18740,7 +19184,7 @@ static void test_cell_change_keeps_sti_return_to_live_cell_discarded(void)
     r.fb_ctx_sti = 0;
     r.fb_live_n = 0;
     cell_change_to_b(&r);
-    sti_recover_update_f(&r, &s, psi, 0);
+    sti_recover_update_f(&r, &s, psi, 0, false);
     assert(serving_sti2(&r));
     assert(r.ue_sti_seen == sti0 && r.ue_sti_changes == 0);   /* kept */
     assert(r.fb_discarded == 0);
@@ -18830,7 +19274,7 @@ static void test_rlf_50_cycles_renew_50_times_no_growth(void)
         ue_ran_transport_test_set_hb_timeout(&r.e.ctx.ran, 30000);
         (void)rig_settle(&r);
         assert(r.e.ctx.ll_failure_while_connected);
-        sti_recover_update_f(&r, &s, psi, 0);
+        sti_recover_update_f(&r, &s, psi, 0, false);
         assert(r.ue_sti_changes == c);
         assert(r.fb_live_max <= 2);
         if (c == 10)
@@ -19381,26 +19825,42 @@ static void test_owed_periodic_after_sr_rejected(void)
 }
 
 /*
- * Update f carries no Uplink data status: the user plane stays released
- * after its Accept (§5.5.1.3.2 f, 24501.txt:7950). T3540 runs after the
- * Accept (§5.3.1.3 b): the data the host sends meanwhile waits, no NAS
- * message leaves; when T3540 has released N1 locally the data's service
- * request (type data, §5.6.1.1) goes out on a new connection.
+ * The session is established but its user plane was not active when the
+ * connection failed: the UE was in 5GMM-CONNECTED by a service request for
+ * signalling, which set no user plane up. Update f names in its Uplink data
+ * status only the sessions whose user plane was active before the failure
+ * (24501.txt:8037), none here, and no uplink data is pending: it carries no
+ * Uplink data status, and the user plane stays released after its Accept.
+ * T3540 runs after the Accept (§5.3.1.3 b): the data the host sends
+ * meanwhile waits, no NAS message leaves; when T3540 has released N1
+ * locally the data's service request (type data, §5.6.1.1) goes out on a
+ * new connection.
  */
 static void test_ul_data_after_update_f_sends_sr(void)
 {
     static struct engine_rig r;
     struct rig_sec s;
-    uint8_t psi;
+    uint8_t val[256], psi;
+    size_t vlen;
     int before, setups;
 
-    psi = back_connected_ue(&r, &s);
+    psi = sr_idle_ue(&r, &s);
+    r.e.ctx.cfg.data.auto_reconnect = false;
+    sr_start(&r, UE_SR_SIGNALLING, false, false, 0);
+    sr_accept(&r, &s, psi);
+    assert(r.e.ctx.n1_connected && r.e.ctx.rrc_state == UE_RRC_CONNECTED);
+    assert(up_released(&r.e.ctx.up, psi));      /* NAS-established, no UP */
     rls_lose_cell(&r);
+    assert(r.e.ctx.ll_failure_while_connected);
+    assert(r.e.ctx.up_active_at_ll_failure == 0);
     back_req0 = r.setup_requests;
     setups_wanted = r.setup_completes + 1;
     r.answer_hb = true;
     assert(rig_pump(&r, 8000, back_setup_left));
     assert(rig_pump(&r, 3000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    assert((val[3] & 7) == 2 && back_ie_u16(val, vlen, 0x50) == (1 << psi));
+    assert(back_ie_u16(val, vlen, 0x40) < 0);   /* not named */
     back_update_accept(&r, &s, (uint16_t)(1u << psi));
     assert(ue_up_get_state(&r.e.ctx.up) == UE_UP_SUSPENDED);
     assert(ue_nas_timer_running(&r.e.ctx.mm.timers.t3540));
@@ -19422,7 +19882,8 @@ static void test_ul_data_after_update_f_sends_sr(void)
     assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
-    printf("  UL data after update f: waits for T3540, then a service "
+    printf("  a session without user plane at the failure is not named by "
+           "update f; UL data after it waits for T3540, then a service "
            "request on a new connection ok\n");
 }
 
@@ -19560,6 +20021,67 @@ static int sr_ie_u16(const uint8_t *m, size_t n, uint8_t iei)
         p += 2 + m[p + 1];
     }
     return -1;
+}
+
+/*
+ * Service request case j (§5.6.1.1 j, 24501.txt:9843): the UE in
+ * 5GMM-CONNECTED "receives a "RRC Connection failure" indication from the
+ * lower layers and the UE has pending uplink user data for PDU session(s)
+ * with user-plane resources already established but no pending NAS
+ * procedure". Its Uplink data status names "the PDU session(s) for which the
+ * UE has uplink user data pending and the PDU session(s) for which
+ * user-plane resources were active prior to receiving the fallback
+ * indication or "RRC Connection failure" indication from the lower layers"
+ * (§5.6.1.2.1, 24501.txt:9913). Both user planes active, the connection
+ * fails, IMS data latched in the loss: the recovery service request names
+ * the IMS session and the host's, and spends what the failure read; its
+ * Service Accept sets both up again.
+ */
+static void test_recover_sr_names_the_user_planes_active_at_failure(void)
+{
+    static struct engine_rig r;
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+    struct rig_sec s;
+    uint8_t val[256], acc[16], type, host, ims;
+    size_t vlen;
+    int an;
+
+    rig_init(&r, "208010123456789");
+    ims = rig_both_sessions_up(&r, &s);
+    host = r.e.ctx.up.host_psi;
+    r.e.ctx.cfg.data.auto_reconnect = false;
+    rls_lose_cell(&r);
+    assert(r.e.ctx.ll_failure_while_connected);
+    assert(r.e.ctx.up_active_at_ll_failure == ((1u << host) | (1u << ims)));
+    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == UE_UP_UL_LATCHED);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << ims));
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    vlen = sr_setup_message(&r, &s, val, sizeof(val), &type);
+    printf("  recovery service request (j): type %u ul_status 0x%04x "
+           "pdu_status 0x%04x\n", (unsigned)type,
+           (unsigned)sr_ie_u16(val, vlen, 0x40),
+           (unsigned)sr_ie_u16(val, vlen, 0x50));
+    assert(type == UE_SR_DATA);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST);
+    assert(sr_ie_u16(val, vlen, 0x40) == ((1 << host) | (1 << ims)));
+    assert(r.e.ctx.sr_ul_data_psis == ((1u << host) | (1u << ims)));
+    assert(r.e.ctx.up_active_at_ll_failure == 0);
+    an = nb_service_accept(acc, sizeof(acc), true,
+                           (uint16_t)((1u << host) | (1u << ims)));
+    assert(an > 0);
+    send_protected_settle(&r, &s, acc, (size_t)an);
+    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(!up_released(&r.e.ctx.up, host) && !up_released(&r.e.ctx.up, ims));
+    assert(!ue_up_ul_pending(&r.e.ctx.up));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the recovery service request names the latched session and "
+           "the one active at the failure ok\n");
 }
 
 struct paging_dl_count {
@@ -27257,6 +27779,16 @@ static void run_early_tests(void)
     test_rlf_with_t3582_running_sr();
     test_back_with_t3511_running_one_update_at_expiry();
     test_back_update_status_covers_host_and_ims();
+    test_update_f_names_the_user_planes_active_at_failure();
+    test_update_f_accept_reactivation_fails_for_one();
+    test_update_f_does_not_name_a_session_gone_in_loss();
+    test_update_f_names_once_and_survives_its_interruption();
+    test_periodic_update_never_names_the_failure_sessions();
+    test_update_f_names_the_latched_with_the_active();
+    test_update_f_rejected_22_retry_keeps_the_sessions();
+    test_update_f_rejected_111_retry_keeps_the_sessions();
+    test_radio_off_forgets_the_failure_sessions();
+    test_recover_sr_names_the_user_planes_active_at_failure();
     test_trigger_m_update_carries_pdu_status();
     test_trigger_m_held_by_t3346_starts_on_paging();
     test_trigger_m_t3510_releases_n1_and_renews_sti();
@@ -28098,6 +28630,29 @@ static void test_held_request_waits_for_a_registration_without_t3512(void)
            "leaves once ok\n");
 }
 
+/* The update f tests of NR-F10 and the ones it changed (also in the early
+ * run). */
+static void run_f10_tests(void)
+{
+    test_back_after_connected_loss_runs_update_f();
+    test_ul_data_after_update_f_sends_sr();
+    test_back_update_status_covers_host_and_ims();
+    test_update_f_names_the_user_planes_active_at_failure();
+    test_update_f_accept_reactivation_fails_for_one();
+    test_update_f_does_not_name_a_session_gone_in_loss();
+    test_update_f_names_once_and_survives_its_interruption();
+    test_periodic_update_never_names_the_failure_sessions();
+    test_update_f_names_the_latched_with_the_active();
+    test_update_f_rejected_22_retry_keeps_the_sessions();
+    test_update_f_rejected_111_retry_keeps_the_sessions();
+    test_radio_off_forgets_the_failure_sessions();
+    test_recover_sr_names_the_user_planes_active_at_failure();
+    test_reactivation_failure_does_not_loop();
+    test_t3540_local_release_renews_sti();
+    test_back_with_pending_ul_runs_sr();
+    test_recover_sr_refused_by_t3346_runs_at_its_expiry();
+}
+
 static void run_held_tests(void)
 {
     test_held_establishment_leaves_once_with_the_context();
@@ -28184,6 +28739,12 @@ int main(void)
     if (getenv("RAN_TEST_ONLY_RADIO_CYCLE")) {
         run_radio_cycle_tests();
         printf("ue_engine_ran_test: radio cycle contexts passed\n");
+        return 0;
+    }
+    /* RAN_TEST_ONLY_F10=1: the user planes update f names (NR-F10), alone. */
+    if (getenv("RAN_TEST_ONLY_F10")) {
+        run_f10_tests();
+        printf("ue_engine_ran_test: update f user planes passed\n");
         return 0;
     }
     /* RAN_TEST_ONLY_HELD=1: the held 5GSM requests alone. */

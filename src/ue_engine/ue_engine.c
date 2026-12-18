@@ -508,16 +508,29 @@ static int engine_build_initial_registration(struct ue_context *ctx,
      * PDU sessions that have user data pending (the IE is allowed in it,
      * not in the periodic update alone, case b): those whose uplink was
      * latched while their user plane was released and that still exist.
-     * The existence of a session is the PDU session status; this is its
-     * user path. */
+     * The update f also names "the PDU session(s) for which user-plane
+     * resources were active prior to receiving "RRC Connection failure""
+     * (24501.txt:8037): those read at the failure, that still exist. Read
+     * as the rule of its own case, which the general sentence leaving out
+     * an active session with no uplink data pending (24501.txt:7949) does
+     * not take back: the update after a fallback indication (5.3.1.2,
+     * 24501.txt:3563) and the service request of 5.6.1.1 j (24501.txt:9913,
+     * engine_start_service_request_for_uplink) name the sessions active
+     * before the indication the same way. A
+     * session established whose user plane was not active at the failure
+     * is not named for it. The existence of a session is the PDU session
+     * status; this is its user path. */
     /* None in NON-ALLOWED-SERVICE (§5.3.5.2 b 1 i). */
     if (o.reg_type == 2 &&
         ctx->mm.substate != UE_MM_SUB_NON_ALLOWED_SERVICE &&
         (ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE ||
          ctx->mm.pending_reg_trigger ==
              UE_MM_REG_TRIGGER_PAGED_WHILE_ATTEMPTING)) {
-        uint16_t psis = (uint16_t)(ue_up_ul_pending_psis(&ctx->up) &
-                                   ue_up_session_psis(&ctx->up));
+        uint16_t psis = ue_up_ul_pending_psis(&ctx->up);
+
+        if (ctx->mm.pending_reg_trigger == UE_MM_REG_TRIGGER_LL_FAILURE)
+            psis |= ctx->up_active_at_ll_failure;
+        psis &= ue_up_session_psis(&ctx->up);
 
         if (psis) {
             o.has_ul_data_status = true;
@@ -3307,6 +3320,7 @@ static void engine_forget_network_context(struct ue_context *ctx,
     ctx->ran_had_serving_cell = false;
     ctx->ran_lost_seen = false;
     ctx->ll_failure_while_connected = false;
+    ctx->up_active_at_ll_failure = 0;
     ctx->sr_recover_pending = false;
     /* A paging update in flight goes with the context: the registration
      * that follows radio on is no answer to it. */
@@ -3992,13 +4006,24 @@ static void engine_process_nas_event(struct ue_context *ctx,
             /*
              * §5.3.1.3 b: the request left from
              * 5GMM-IDLE (in the RRCSetupComplete) with "No follow-on request
-             * pending" and no Uplink data status, the Accept carries no
-             * Pending NSSAI nor UE radio capability ID deletion indication,
-             * and no user plane is set up: the network is expected to
-             * release N1, and T3540 supervises that.
+             * pending" and no Uplink data status, or with one but "the
+             * REGISTRATION ACCEPT message indicates that no user-plane
+             * resources of any PDU sessions are to be re-established"
+             * (b 3, 24501.txt:3602): its PDU session reactivation result
+             * gives every session the request named as not set up
+             * (§9.11.3.42). The Accept carries no Pending NSSAI nor UE
+             * radio capability ID deletion indication, and no user plane is
+             * set up: the network is expected to release N1, and T3540
+             * supervises that.
              */
+            bool none_set_up =
+                !ctx->initial_reg_opts.has_ul_data_status ||
+                (event->has_reactivation_result &&
+                 !(ctx->initial_reg_opts.ul_data_status &
+                   (uint16_t)~event->reactivation_result));
+
             if (ctx->initial_reg_valid && !ctx->initial_reg_opts.follow_on &&
-                !ctx->initial_reg_opts.has_ul_data_status &&
+                none_set_up &&
                 !event->has_pending_nssai &&
                 !event->has_ue_radio_cap_id_deletion &&
                 !ue_up_user_plane_set_up(&ctx->up) &&
@@ -4106,6 +4131,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
         }
         ctx->reg_answers_paging = false;
         ctx->reg_ul_data_psis = 0;
+        /* The update the failure asked for is done. */
+        ctx->up_active_at_ll_failure = 0;
         break;
 
     case UE_NAS_EVENT_REGISTRATION_REJECT: {
@@ -4120,6 +4147,15 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /* MM handles the Reject: 24501.txt:5080 deletes the stored RAND
          * and RES*. */
         engine_auth_stored_forget(ctx);
+        /* What the failure before an update f had active is kept: a Reject
+         * whose retry is that same update (#22 and T3346, the abnormal
+         * cases and T3511 or T3502, §5.5.1.3.5, §5.5.1.3.7) has not set
+         * those user planes up, and the retry still names them
+         * (24501.txt:8037). A Reject that ends the registration (the
+         * cause rows that deregister or release the sessions locally)
+         * leaves an initial registration next, which names none, and its
+         * Accept clears them; a session gone is not named
+         * (engine_build_initial_registration). */
         /* A plain one reaches here only before secure exchange
          * (engine_dl_processed), and not with #76, #78, #81 or #82: MM
          * handles it as §5.3.20.2 says. */
@@ -5994,6 +6030,10 @@ static bool engine_start_service_request(struct ue_context *ctx,
         return false;
     ctx->sr_has_ul_data = ul_data_psis != 0;
     ctx->sr_ul_data_psis = ul_data_psis;
+    /* A service request recovers the connection instead of the update f:
+     * what the failure had active is spent by it (named in its Uplink data
+     * status for case j, engine_start_service_request_for_uplink). */
+    ctx->up_active_at_ll_failure = 0;
     ctx->sr_from_connected = ctx->mm.sr_from_connected;
     ctx->reg_accept_taken.valid = false;
     return true;
@@ -6093,11 +6133,14 @@ static bool engine_sm_wants_n1(const struct ue_context *ctx, uint64_t now_ms)
  * 5G-GUTI, which turns the request into a registration (that request
  * leaves the registration wanted: the case is not evaluated again).
  */
+static bool engine_nas_procedure_pending(const struct ue_context *ctx,
+                                         uint64_t now_ms);
+
 static void engine_start_service_request_for_uplink(struct ue_context *ctx,
                                                     uint64_t now_ms,
                                                     bool recover)
 {
-    uint16_t psis;
+    uint16_t psis, named;
     bool ims;
     enum ue_mm_sr_refusal why;
     bool connected;
@@ -6142,6 +6185,21 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     if (why != UE_MM_SR_ALLOWED)
         return;
     /*
+     * The service request that recovers an "RRC Connection failure" in
+     * 5GMM-CONNECTED with uplink user data pending and no NAS procedure
+     * pending (§5.6.1.1 j, 24501.txt:9843) names "the PDU session(s) for
+     * which the UE has uplink user data pending and the PDU session(s) for
+     * which user-plane resources were active prior to receiving [...]
+     * "RRC Connection failure"" (§5.6.1.2.1, 24501.txt:9913): those read at
+     * the failure, that still exist. With a NAS procedure pending (case i)
+     * only the data pending is named (24501.txt:9905).
+     */
+    named = psis;
+    if (recover && !connected && psis &&
+        !engine_nas_procedure_pending(ctx, now_ms))
+        named |= (uint16_t)(ctx->up_active_at_ll_failure &
+                            ue_up_session_psis(&ctx->up));
+    /*
      * The SERVICE REQUEST carries a valid 5G-S-TMSI (24501.txt:9925), taken
      * from the 5G-GUTI the AMF assigns at registration (24501.txt:3856).
      * A UE holding none cannot make one: deciding it here, before the
@@ -6172,7 +6230,7 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     }
     (void)engine_start_service_request(ctx, now_ms,
                                        psis ? UE_SR_DATA : UE_SR_SIGNALLING,
-                                       false, ims, psis);
+                                       false, ims, named);
 }
 
 /*
@@ -6202,8 +6260,15 @@ static void engine_on_effective_rlf(struct ue_context *ctx, uint64_t now_ms,
                 "context kept");
     env = engine_mm_env(ctx);
     actions = ue_mm_on_lower_layer_failure(&ctx->mm, now_ms, &env);
-    if (ctx->rrc_state == UE_RRC_CONNECTED)
+    if (ctx->rrc_state == UE_RRC_CONNECTED) {
         ctx->ll_failure_while_connected = true;
+        /* The sessions whose user plane is active now, before the failure
+         * releases them (engine_enter_rrc_idle): the update f names them
+         * (24501.txt:8037). Added to those of a failure whose update has not
+         * completed yet: its retry is the same update, for the same user
+         * planes. */
+        ctx->up_active_at_ll_failure |= ue_up_active_psis(&ctx->up);
+    }
     engine_enter_rrc_idle(ctx, now_ms);
     ue_mm_on_no_cell(&ctx->mm, now_ms);
     ue_up_suspend_idle(&ctx->up);
