@@ -3008,12 +3008,105 @@ static void test_two_contexts_threads(void)
         assert(t[i].rc == 0);
 }
 
+/* The SPI of an ESP packet, read before any set is chosen: the
+ * demultiplexer between coexisting sets. */
+static void test_peek_spi_ipv4(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256];
+    size_t ip_len, out_len = 0;
+    uint32_t spi = 0;
+
+    install_1(&e);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(ims_esp_peek_spi(out, out_len, &spi) == 0);
+    assert(spi == 2000002);
+    /* Read only: the packet still opens on the peer's side, and the set's
+     * counters did not move. */
+    assert(e.g.unknown_spi == 0 && e.g.malformed == 0);
+    ims_esp_destroy(&e);
+    printf("test_peek_spi_ipv4: ok\n");
+}
+
+static void test_peek_spi_ipv6(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256];
+    size_t ip_len, out_len = 0;
+    uint32_t spi = 0;
+
+    install_1(&e);
+    ip_len = build_v6(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN, 17);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    assert(ims_esp_peek_spi(out, out_len, &spi) == 0);
+    assert(spi == 2000002);
+    ims_esp_destroy(&e);
+    printf("test_peek_spi_ipv6: ok\n");
+}
+
+static void test_peek_spi_not_esp(void)
+{
+    uint8_t ip[128];
+    size_t ip_len;
+    uint32_t spi = 7;
+
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_peek_spi(ip, ip_len, &spi) == -1);
+    ip_len = build_v6(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN, 17);
+    assert(ims_esp_peek_spi(ip, ip_len, &spi) == -1);
+    /* IPv6 with an extension header before ESP: not read. */
+    ip_len = build_v6(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN, 0);
+    assert(ims_esp_peek_spi(ip, ip_len, &spi) == -1);
+    /* Neither version 4 nor 6. */
+    ip[0] = 0x50;
+    assert(ims_esp_peek_spi(ip, ip_len, &spi) == -1);
+    assert(spi == 7);
+    assert(ims_esp_peek_spi(NULL, 0, &spi) == -1);
+    printf("test_peek_spi_not_esp: ok\n");
+}
+
+static void test_peek_spi_short(void)
+{
+    struct ims_esp e;
+    uint8_t ip[128], out[256], cut[256];
+    size_t ip_len, out_len = 0;
+    uint32_t spi = 7;
+
+    install_1(&e);
+    ip_len = build_v4(ip, sizeof(ip), 5100, 6101, SIP_PAYLOAD, SIP_LEN);
+    assert(ims_esp_encap(&e, ip, ip_len, out, sizeof(out), &out_len, 2000) == IMS_ESP_OK);
+    ims_esp_destroy(&e);
+    /* Shorter than its own IP length. */
+    assert(ims_esp_peek_spi(out, out_len - 1, &spi) == -1);
+    /* An IP header and fewer than SPI + Seq (8 bytes), lengths consistent. */
+    for (size_t n = 20; n < 28; n++) {
+        memcpy(cut, out, n);
+        put16(cut + 2, (uint16_t)n);
+        v4_fix_csum(cut);
+        assert(ims_esp_peek_spi(cut, n, &spi) == -1);
+    }
+    memcpy(cut, out, 28);
+    put16(cut + 2, 28);
+    v4_fix_csum(cut);
+    assert(ims_esp_peek_spi(cut, 28, &spi) == 0 && spi == 2000002);
+    spi = 7;
+    for (size_t n = 0; n < 20; n++)
+        assert(ims_esp_peek_spi(out, n, &spi) == -1);
+    assert(spi == 7);
+    printf("test_peek_spi_short: ok\n");
+}
+
 int main(void)
 {
     unhex(V_CK_IM, ck_im, sizeof(ck_im));
     unhex(V_IK_IM, ik_im, sizeof(ik_im));
 
     test_install_fills_slots();
+    test_peek_spi_ipv4();
+    test_peek_spi_ipv6();
+    test_peek_spi_not_esp();
+    test_peek_spi_short();
     test_install_on_active_set_refused();
     test_install_args();
     test_lifetime_deadline();

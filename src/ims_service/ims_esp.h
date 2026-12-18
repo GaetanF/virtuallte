@@ -163,6 +163,17 @@ const struct ims_esp_sa *ims_esp_sa_get(const struct ims_esp *e, enum ims_esp_sl
 bool ims_esp_has_spi(const struct ims_esp *e, uint32_t spi);
 
 /*
+ * The SPI of an ESP packet, read without decapsulating it: which of the
+ * coexisting sets the packet is for (ims_esp_has_spi). ip, len: exactly one
+ * unfragmented IPv4 or IPv6 packet, the IP length fields equal to len, whose
+ * protocol / next header is ESP (50; IPv6: no extension header), with at
+ * least the SPI and Seq fields after the IP header. 0 with *spi set; -1 for
+ * anything else (NULL arguments included), *spi then untouched. Nothing is
+ * checked beyond the header, nothing is counted.
+ */
+int  ims_esp_peek_spi(const uint8_t *ip, size_t len, uint32_t *spi);
+
+/*
  * Encapsulates one outbound packet in ESP, transport mode (RFC 4303 §3.1.1),
  * with the set's suite (TS 33.203 Annex I).
  *

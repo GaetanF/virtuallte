@@ -176,7 +176,7 @@ endif
 # OpenSSL's EVP for IMS IPsec (HMAC, AES-GCM/CBC). macOS: Homebrew's openssl
 # keg, the one pjproject already links; Linux: libssl-dev.
 HAVE_LIBCRYPTO := $(shell $(PKG_CONFIG_CMD) --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
-CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ue_usim_state_test usim_state_bridge_prod_test
+CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ims_ipsec_test ue_usim_state_test usim_state_bridge_prod_test
 # Engine tests listed above that link the USIM state module, so the crypto
 # facade too.
 CRYPTO_ENGINE_TESTS := ue_engine_ran_test ue_mm_test ue_radio_initial_test
@@ -452,6 +452,9 @@ tests/ims_ipsec_kdf_test: tests/ims_ipsec_kdf_test.c src/ims_service/ims_ipsec_k
 
 tests/ims_esp_test: tests/ims_esp_test.c src/ims_service/ims_esp.c src/ims_service/ims_esp.h src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_ipsec_kdf.h src/ims_service/ims_secagree.c src/ims_service/ims_secagree.h src/ims_service/ims_ip.c src/ims_service/ims_ip.h src/common/vlte_crypto.c src/common/log.c
 	$(CC) $(CPPFLAGS) -DIMS_ESP_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ims_ipsec_test: tests/ims_ipsec_test.c src/ims_service/ims_ipsec.c src/ims_service/ims_ipsec.h src/ims_service/ims_esp.c src/ims_service/ims_esp.h src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_ipsec_kdf.h src/ims_service/ims_secagree.c src/ims_service/ims_secagree.h src/common/vlte_crypto.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_secagree_test: tests/ims_secagree_test.c src/ims_service/ims_secagree.c src/ims_service/ims_secagree.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)

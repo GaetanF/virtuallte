@@ -341,6 +341,20 @@ static size_t parse_udp_packet(const uint8_t *ip, size_t ip_len, unsigned *versi
     return hdr;
 }
 
+int ims_esp_peek_spi(const uint8_t *ip, size_t len, uint32_t *spi)
+{
+    unsigned version;
+    size_t hdr;
+
+    if (!ip || !spi)
+        return -1;
+    hdr = parse_ip_packet(ip, len, IPPROTO_ESP_, &version);
+    if (hdr == 0 || len - hdr < ESP_HDR_LEN)
+        return -1;
+    *spi = rd32(ip + hdr);
+    return 0;
+}
+
 /* Sets protocol / next header and the length fields of the IP header h
  * (hdr bytes, IP version version) for a packet of total bytes; IPv4 gets
  * its header checksum recomputed. total fits the 16-bit fields. */
