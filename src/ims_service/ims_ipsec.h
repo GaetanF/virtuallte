@@ -31,7 +31,8 @@ enum ims_esp_suite ims_ipsec_suite_of(enum ims_sec_suite s);
  * - SPIs: drawn in [256, 2^31 - 1] (the top bit of 32 random bits dropped;
  *   1..255 are reserved, RFC 4303 §2.1, and a P-CSCF that prints SPIs as
  *   signed numbers is never handed a negative one), drawn again while equal
- *   to an SPI of a live set or to each other: at most 16 draws per SPI.
+ *   to an SPI of a live set, to an SPI of an existing SA or to each other:
+ *   at most 16 draws per SPI.
  * - port_uc: from a random offset in [lo, hi], stepping up with wrap-around
  *   to the first port that is not excluded (ims_ipsec_ports.h), not port_us
  *   and not a port of a live set. The offset is 32 random bits modulo the
@@ -53,13 +54,18 @@ void ims_ipsec_alloc_init(struct ims_ipsec_alloc *a, uint16_t lo, uint16_t hi);
 /*
  * The local parameters of a new offer into *out. live, n_live: the local
  * parameters of every set still alive or offered (old, new, offered); none
- * of their SPIs or ports is handed out again. 0 on success, out passing
- * ims_sec_local_valid(). -1 with *out zeroed and a left unchanged when an
- * argument is NULL (live may be NULL when n_live is 0), a draw fails, an SPI
- * keeps colliding, or no port is left.
+ * of their SPIs or ports is handed out again. spis_in_use, n_spis: the SPIs
+ * of every existing SA, inbound and outbound, the P-CSCF's spi_pc and spi_ps
+ * included; none is drawn ("different from any SPIs that might be used in
+ * any existing SAs (i.e. inbound and outbound SAs)", TS 33.203 §7.1,
+ * 33203.txt:1318). 0 on success, out passing ims_sec_local_valid(). -1 with
+ * *out zeroed and a left unchanged when an argument is NULL (live and
+ * spis_in_use may be NULL with a count of 0), a draw fails, an SPI keeps
+ * colliding, or no port is left.
  */
 int ims_ipsec_alloc_local(struct ims_ipsec_alloc *a, ims_ipsec_rnd_fn rnd, void *ctx,
                           const struct ims_sec_local *live, size_t n_live,
+                          const uint32_t *spis_in_use, size_t n_spis,
                           struct ims_sec_local *out);
 
 /* port_us is chosen again at the next offer. */

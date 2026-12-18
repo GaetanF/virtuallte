@@ -49,19 +49,30 @@ static int draw32(ims_ipsec_rnd_fn rnd, void *ctx, uint32_t *v)
     return 0;
 }
 
-static bool spi_taken(uint32_t spi, const struct ims_sec_local *live, size_t n,
-                      uint32_t other)
+/* SPIs not to hand out: every local SPI of a live set, every SPI of an
+ * existing SA (outbound ones included) and the other SPI of this offer. */
+struct spi_avoid {
+    const struct ims_sec_local *live;
+    size_t n_live;
+    const uint32_t *in_use;
+    size_t n_in_use;
+};
+
+static bool spi_taken(uint32_t spi, const struct spi_avoid *av, uint32_t other)
 {
     if (spi == other)
         return true;
-    for (size_t i = 0; i < n; i++)
-        if (live[i].spi_uc == spi || live[i].spi_us == spi)
+    for (size_t i = 0; i < av->n_live; i++)
+        if (av->live[i].spi_uc == spi || av->live[i].spi_us == spi)
+            return true;
+    for (size_t i = 0; i < av->n_in_use; i++)
+        if (av->in_use[i] == spi)
             return true;
     return false;
 }
 
-static int draw_spi(ims_ipsec_rnd_fn rnd, void *ctx, const struct ims_sec_local *live,
-                    size_t n, uint32_t other, uint32_t *spi)
+static int draw_spi(ims_ipsec_rnd_fn rnd, void *ctx, const struct spi_avoid *av,
+                    uint32_t other, uint32_t *spi)
 {
     for (int i = 0; i < SPI_MAX_DRAWS; i++) {
         uint32_t v;
@@ -69,7 +80,7 @@ static int draw_spi(ims_ipsec_rnd_fn rnd, void *ctx, const struct ims_sec_local 
         if (draw32(rnd, ctx, &v) != 0)
             return -1;
         v &= SPI_MASK;
-        if (v >= SPI_MIN && !spi_taken(v, live, n, other)) {
+        if (v >= SPI_MIN && !spi_taken(v, av, other)) {
             *spi = v;
             return 0;
         }
@@ -126,19 +137,22 @@ void ims_ipsec_reset_ports(struct ims_ipsec_alloc *a)
 
 int ims_ipsec_alloc_local(struct ims_ipsec_alloc *a, ims_ipsec_rnd_fn rnd, void *ctx,
                           const struct ims_sec_local *live, size_t n_live,
+                          const uint32_t *spis_in_use, size_t n_spis,
                           struct ims_sec_local *out)
 {
+    const struct spi_avoid av = { live, n_live, spis_in_use, n_spis };
     struct ims_sec_local l = {0};
 
     if (out)
         memset(out, 0, sizeof(*out));
-    if (!a || !out || (n_live && !live) || a->lo == 0 || a->lo > a->hi)
+    if (!a || !out || (n_live && !live) || (n_spis && !spis_in_use) ||
+        a->lo == 0 || a->lo > a->hi)
         return -1;
     if (!rnd)
         rnd = crypto_rnd;
 
-    if (draw_spi(rnd, ctx, live, n_live, 0, &l.spi_uc) != 0 ||
-        draw_spi(rnd, ctx, live, n_live, l.spi_uc, &l.spi_us) != 0)
+    if (draw_spi(rnd, ctx, &av, 0, &l.spi_uc) != 0 ||
+        draw_spi(rnd, ctx, &av, l.spi_uc, &l.spi_us) != 0)
         return -1;
     l.port_us = a->port_us;
     if (l.port_us == 0 &&

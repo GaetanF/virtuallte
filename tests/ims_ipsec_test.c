@@ -58,7 +58,7 @@ static void alloc_ok(struct ims_ipsec_alloc *a, struct rng *r,
                      const struct ims_sec_local *live, size_t n_live,
                      struct ims_sec_local *out)
 {
-    assert(ims_ipsec_alloc_local(a, rng_draw, r, live, n_live, out) == 0);
+    assert(ims_ipsec_alloc_local(a, rng_draw, r, live, n_live, NULL, 0, out) == 0);
     assert(ims_sec_local_valid(out));
     assert(out->port_uc >= a->lo && out->port_uc <= a->hi);
     assert(out->port_us >= a->lo && out->port_us <= a->hi);
@@ -110,6 +110,40 @@ static void test_spi_unique_across_sets(void)
     printf("test_spi_unique_across_sets: ok\n");
 }
 
+/* No SPI of any existing SA is drawn, outbound ones included: the
+ * P-CSCF's spi_pc and spi_ps (TS 33.203 §7.1, 33203.txt:1318, a guard
+ * against reflection attacks). */
+static void test_spi_avoids_peer_spis(void)
+{
+    static const struct ims_sec_local live[1] = { { 1000, 1001, 5110, 5150 } };
+    /* The P-CSCF's spi_pc, spi_ps of the live set. */
+    static const uint32_t in_use[2] = { 7000, 7001 };
+    /* spi_uc: the peer's 7000, then 3000. spi_us: the peer's 7001, then
+     * 4000. */
+    static const uint32_t script[] = { 7000, 3000, 7001, 4000 };
+    struct rng r = { script, 4, 0, 0, 0, 0 };
+    struct ims_ipsec_alloc a;
+    struct ims_sec_local out;
+
+    ims_ipsec_alloc_init(&a, 5100, 5199);
+    a.port_us = 5150;
+    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, live, 1, in_use, 2, &out) == 0);
+    assert(out.spi_uc == 3000 && out.spi_us == 4000);
+
+    /* The list is read in full, and a NULL list with a count is refused. */
+    {
+        static const uint32_t many[3] = { 1, 2, 3000 };
+        static const uint32_t s2[] = { 3000, 3001, 4000 };
+        struct rng q = { s2, 3, 0, 0, 0, 0 };
+
+        assert(ims_ipsec_alloc_local(&a, rng_draw, &q, NULL, 0, many, 3, &out) == 0);
+        assert(out.spi_uc == 3001 && out.spi_us == 4000);
+        assert(ims_ipsec_alloc_local(&a, rng_draw, &q, NULL, 0, NULL, 1, &out) == -1);
+        assert(out.spi_uc == 0);
+    }
+    printf("test_spi_avoids_peer_spis: ok\n");
+}
+
 /* An SPI that keeps colliding: 16 draws, then a refusal. */
 static void test_spi_draws_bounded(void)
 {
@@ -125,7 +159,7 @@ static void test_spi_draws_bounded(void)
     ims_ipsec_alloc_init(&a, 5100, 5199);
     a.port_us = 5150;
     memset(&out, 0xA5, sizeof(out));
-    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, live, 1, &out) == -1);
+    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, live, 1, NULL, 0, &out) == -1);
     assert(r.draws == 16);
     assert(out.spi_uc == 0 && out.spi_us == 0 && out.port_uc == 0 && out.port_us == 0);
     printf("test_spi_draws_bounded: ok\n");
@@ -206,7 +240,7 @@ static void test_excluded_ports_skipped(void)
         assert(out.port_us < 40000 || out.port_us > 40007);
         live[n] = out;
     }
-    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, live, n, &out) == -1);
+    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, live, n, NULL, 0, &out) == -1);
     /* Every offset lands on a usable port: 40000..40007 are stepped over. */
     for (uint32_t off = 0; off < 21; off++) {
         uint32_t script[] = { 3000, 4000, off, off };
@@ -243,7 +277,7 @@ static void test_rng_failure_fails_closed(void)
 
         ims_ipsec_alloc_init(&a, 5100, 5199);
         memset(&out, 0xA5, sizeof(out));
-        assert(ims_ipsec_alloc_local(&a, rng_draw, &r, NULL, 0, &out) == -1);
+        assert(ims_ipsec_alloc_local(&a, rng_draw, &r, NULL, 0, NULL, 0, &out) == -1);
         assert(out.spi_uc == 0 && out.spi_us == 0 && out.port_uc == 0 && out.port_us == 0);
         assert(a.port_us == 0);
     }
@@ -253,7 +287,7 @@ static void test_rng_failure_fails_closed(void)
 
         ims_ipsec_alloc_init(&a, 5100, 5199);
         a.port_us = 5120;
-        assert(ims_ipsec_alloc_local(&a, rng_draw, &r, NULL, 0, &out) == -1);
+        assert(ims_ipsec_alloc_local(&a, rng_draw, &r, NULL, 0, NULL, 0, &out) == -1);
         assert(a.port_us == 5120);
     }
     printf("test_rng_failure_fails_closed: ok\n");
@@ -273,15 +307,15 @@ static void test_exhaustion_returns_error(void)
     ims_ipsec_alloc_init(&a, 5100, 5103);
     a.port_us = 5100;
     memset(&out, 0xA5, sizeof(out));
-    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, live, 3, &out) == -1);
+    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, live, 3, NULL, 0, &out) == -1);
     assert(out.port_uc == 0 && out.spi_uc == 0);
     /* Two live sets: the last port. */
     alloc_ok(&a, &r, live, 2, &out);
     assert(out.port_uc == 5103 && out.port_us == 5100);
     /* Bad arguments. */
-    assert(ims_ipsec_alloc_local(NULL, rng_draw, &r, NULL, 0, &out) == -1);
-    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, NULL, 0, NULL) == -1);
-    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, NULL, 1, &out) == -1);
+    assert(ims_ipsec_alloc_local(NULL, rng_draw, &r, NULL, 0, NULL, 0, &out) == -1);
+    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, NULL, 0, NULL, 0, NULL) == -1);
+    assert(ims_ipsec_alloc_local(&a, rng_draw, &r, NULL, 1, NULL, 0, &out) == -1);
     printf("test_exhaustion_returns_error: ok\n");
 }
 
@@ -292,9 +326,9 @@ static void test_default_random_source(void)
     struct ims_sec_local one, two;
 
     ims_ipsec_alloc_init(&a, 5100, 5199);
-    assert(ims_ipsec_alloc_local(&a, NULL, NULL, NULL, 0, &one) == 0);
+    assert(ims_ipsec_alloc_local(&a, NULL, NULL, NULL, 0, NULL, 0, &one) == 0);
     assert(ims_sec_local_valid(&one));
-    assert(ims_ipsec_alloc_local(&a, NULL, NULL, &one, 1, &two) == 0);
+    assert(ims_ipsec_alloc_local(&a, NULL, NULL, &one, 1, NULL, 0, &two) == 0);
     assert(ims_sec_local_valid(&two) && two.port_us == one.port_us &&
            two.port_uc != one.port_uc);
     printf("test_default_random_source: ok\n");
@@ -305,6 +339,7 @@ int main(void)
     test_suite_mapping_identity();
     test_spi_ge_256_and_lt_2p31();
     test_spi_unique_across_sets();
+    test_spi_avoids_peer_spis();
     test_spi_draws_bounded();
     test_port_uc_unique_across_sets();
     test_port_us_kept_across_offers();
