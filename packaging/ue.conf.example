@@ -79,6 +79,8 @@ enabled=true
 # aes-cbc with hmac-sha2-256-128 or hmac-sha-1-96).
 # ipsec=disabled
 # ipsec_policy=standard
+# Protected ports (LO-HI, at least 4 usable; 5060-5062 and 40000-40007 skipped).
+# ipsec_port_range=5100-5199
 
 [sms]
 enabled=true

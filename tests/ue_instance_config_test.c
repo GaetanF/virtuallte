@@ -1,4 +1,5 @@
 #include "../src/runtime/ue_instance_config.h"
+#include "../src/ims_service/ims_ipsec_ports.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -300,8 +301,93 @@ static void test_ims_ipsec_keys(void)
     assert(load_snippet(&cfg, "[ims]\nipsec_policy=\n") != 0);
     assert(load_snippet(&cfg, "[ims]\nipsec_foo=1\n") != 0);
     assert(strstr(g_err, "[ims] ipsec_foo: unknown key"));
-    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=5100-5199\n") != 0);
-    assert(strstr(g_err, "unknown key"));
+}
+
+/* [ims] ipsec_port_range: the UE's protected ports (design §5.2). */
+static void test_port_range_default(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.ims.ipsec_port_lo == 5100 && cfg.ims.ipsec_port_hi == 5199);
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=5100-5199\n") == 0);
+    assert(cfg.ims.ipsec_port_lo == 5100 && cfg.ims.ipsec_port_hi == 5199);
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range = 6000-6003\n") == 0);
+    assert(cfg.ims.ipsec_port_lo == 6000 && cfg.ims.ipsec_port_hi == 6003);
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=65532-65535\n") == 0);
+    assert(cfg.ims.ipsec_port_lo == 65532 && cfg.ims.ipsec_port_hi == 65535);
+    printf("test_port_range_default: ok\n");
+}
+
+/* One port_us plus a port_uc for the old, new and offered sets: 4. */
+static void test_port_range_too_small(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=5100-5102\n") != 0);
+    assert(strstr(g_err, "[ims] ipsec_port_range=5100-5102: 3 usable ports, "
+                         "at least 4 needed"));
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=5100-5100\n") != 0);
+    printf("test_port_range_too_small: ok\n");
+}
+
+/* 0, 5060, 5061 (unprotected SIP), 5062 (the UE's own SIP port) and the
+ * call media ports are never protected ports. */
+static void test_port_range_only_excluded(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=5060-5062\n") != 0);
+    assert(strstr(g_err, "0 usable ports"));
+    assert(strstr(g_err, "5060-5062"));
+    assert(strstr(g_err, "40000-40007"));
+    /* Five ports, three of them excluded: two remain. */
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=5059-5063\n") != 0);
+    assert(strstr(g_err, "2 usable ports"));
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=40000-40007\n") != 0);
+    assert(strstr(g_err, "0 usable ports"));
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=0-3\n") != 0);
+    assert(ims_ipsec_port_excluded(0) && ims_ipsec_port_excluded(5060) &&
+           ims_ipsec_port_excluded(5061) && ims_ipsec_port_excluded(5062) &&
+           ims_ipsec_port_excluded(40000) && ims_ipsec_port_excluded(40007));
+    assert(!ims_ipsec_port_excluded(5059) && !ims_ipsec_port_excluded(5063) &&
+           !ims_ipsec_port_excluded(39999) && !ims_ipsec_port_excluded(40008));
+    printf("test_port_range_only_excluded: ok\n");
+}
+
+/* Excluded ports inside the range are skipped, not refused, while 4 usable
+ * ports remain. */
+static void test_port_range_media_overlap_ok_if_room(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=39990-40010\n") == 0);
+    assert(cfg.ims.ipsec_port_lo == 39990 && cfg.ims.ipsec_port_hi == 40010);
+    assert(ims_ipsec_ports_usable(39990, 40010) == 21 - 8);
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=39998-40009\n") == 0);
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_range=5060-5066\n") == 0);
+    printf("test_port_range_media_overlap_ok_if_room: ok\n");
+}
+
+static void test_port_range_syntax(void)
+{
+    static const char *bad[] = { "5100", "5199-5100", "a-b", "", "-", "5100-",
+                                 "-5199", "5100-5199x", "5100 - 5199x",
+                                 "+5100-5199", "5100--5199", "0x10-0x20",
+                                 "5100-65536", "99999-100000" };
+    struct ue_instance_config cfg;
+    char text[128];
+
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        snprintf(text, sizeof(text), "[ims]\nipsec_port_range=%s\n", bad[i]);
+        assert(load_snippet(&cfg, text) != 0);
+        assert(strstr(g_err, "[ims] ipsec_port_range="));
+        assert(strstr(g_err, "expected LO-HI"));
+    }
+    /* The check stays a whole-key match: other ipsec* keys are unknown. */
+    assert(load_snippet(&cfg, "[ims]\nipsec_port_ranges=5100-5199\n") != 0);
+    assert(strstr(g_err, "[ims] ipsec_port_ranges: unknown key"));
+    printf("test_port_range_syntax: ok\n");
 }
 
 static void test_usb(void)
@@ -910,6 +996,11 @@ int main(void)
     test_pdu_type_line();
     test_voice();
     test_ims_ipsec_keys();
+    test_port_range_default();
+    test_port_range_too_small();
+    test_port_range_only_excluded();
+    test_port_range_media_overlap_ok_if_room();
+    test_port_range_syntax();
     test_bool_keys();
     test_usb();
     test_rls_version();

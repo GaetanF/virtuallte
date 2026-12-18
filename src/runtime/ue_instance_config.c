@@ -2,6 +2,7 @@
 
 #include "../common/log.h"
 #include "../common/secure_zero.h"
+#include "../ims_service/ims_ipsec_ports.h"
 #include "../ue_engine/ue_nas_security.h"
 
 #include <ctype.h>
@@ -64,6 +65,30 @@ static int parse_rls_version(const char *s, uint8_t out[3])
     out[0] = (uint8_t)v[0];
     out[1] = (uint8_t)v[1];
     out[2] = (uint8_t)v[2];
+    return 0;
+}
+
+/* "LO-HI", decimal digits only, 1 <= LO <= HI <= 65535. */
+static int parse_port_range(const char *s, uint16_t *lo, uint16_t *hi)
+{
+    unsigned long v[2];
+    const char *p = s;
+
+    for (int i = 0; i < 2; i++) {
+        size_t n = strspn(p, "0123456789");
+
+        if (n == 0 || n > 5)
+            return -1;
+        v[i] = strtoul(p, NULL, 10);
+        p += n;
+        if (*p != (i == 0 ? '-' : '\0'))
+            return -1;
+        p++;
+    }
+    if (v[0] < 1 || v[0] > v[1] || v[1] > 65535)
+        return -1;
+    *lo = (uint16_t)v[0];
+    *hi = (uint16_t)v[1];
     return 0;
 }
 
@@ -694,6 +719,28 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
                             "lab-compat", value);
                     goto fail;
                 }
+            } else if (!strcasecmp(key, "ipsec_port_range")) {
+                unsigned usable;
+
+                if (parse_port_range(value, &cfg->ims.ipsec_port_lo,
+                                     &cfg->ims.ipsec_port_hi) < 0) {
+                    set_err(err, err_cap,
+                            "[ims] ipsec_port_range=%s: expected LO-HI, "
+                            "1 <= LO <= HI <= 65535", value);
+                    goto fail;
+                }
+                usable = ims_ipsec_ports_usable(cfg->ims.ipsec_port_lo,
+                                                cfg->ims.ipsec_port_hi);
+                if (usable < IMS_IPSEC_PORTS_MIN) {
+                    set_err(err, err_cap,
+                            "[ims] ipsec_port_range=%s: %u usable ports, at "
+                            "least %u needed (never used: 0, 5060-%u, "
+                            "%u-%u)", value, usable, IMS_IPSEC_PORTS_MIN,
+                            (unsigned)IMS_SIP_UE_PLAIN_PORT,
+                            (unsigned)IMS_CALL_RTP_BASE,
+                            (unsigned)(IMS_CALL_RTP_BASE + 2u * IMS_CALL_MAX - 1u));
+                    goto fail;
+                }
             } else if (!strncasecmp(key, "ipsec", 5)) {
                 set_err(err, err_cap, "[ims] %s: unknown key", key);
                 goto fail;
@@ -911,6 +958,8 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     /* SMS over IMS only: enable IMS + SMS. */
     cfg->ims.enabled = true;
     cfg->sms.enabled = true;
+    cfg->ims.ipsec_port_lo = IMS_IPSEC_PORT_LO_DEFAULT;
+    cfg->ims.ipsec_port_hi = IMS_IPSEC_PORT_HI_DEFAULT;
 
     /* Voice is opt-in: hosts that only know data/SMS see no change. */
     cfg->voice.enabled = false;

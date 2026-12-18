@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "ims_call.h"
+#include "ims_ipsec_ports.h"
 #include "ims_levels.h"
 #include "ims_registration.h"
 #include "ims_regsub.h"
@@ -29,7 +30,7 @@ struct voice_audio_server;
 #define IMS_IP_PACKET_MAX    2048
 /* At most one rx-drop warning per interval; the others are counted. */
 #define IMS_RX_DROP_LOG_MS   1000u
-#define IMS_SIP_LOCAL_PORT   5062
+#define IMS_SIP_LOCAL_PORT   IMS_SIP_UE_PLAIN_PORT
 #define IMS_SIP_REMOTE_PORT  5060
 /* Wait for the network's RP-ACK/RP-ERROR before completing SMS_SEND. */
 #define IMS_SMS_RP_TIMEOUT_MS 40000u

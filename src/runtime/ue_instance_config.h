@@ -99,6 +99,10 @@ struct ue_ims_config {
     bool enabled;
     enum ue_ims_ipsec_mode ipsec;          /* default DISABLED */
     enum ue_ims_ipsec_policy ipsec_policy; /* default STANDARD */
+    /* [ims] ipsec_port_range: the UE's protected ports port_uc and port_us
+     * are taken in [lo, hi], excluded ports skipped (ims_ipsec_ports.h).
+     * Default 5100-5199. */
+    uint16_t ipsec_port_lo, ipsec_port_hi;
     /* Empty values retain the IMSI/PLMN-derived identities. */
     char realm[96];
     char impi[160];
