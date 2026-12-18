@@ -1336,42 +1336,93 @@ static void copy_pjstr(char *dst, size_t cap, const pj_str_t *src)
     dst[n] = '\0';
 }
 
+/* RFC 2617 §3.2.1: qop-options is a list of tokens; true when "auth" is
+ * one of them ("auth-int" is another token). */
+static bool qop_has_auth(const pj_str_t *qop)
+{
+    const char *p = qop->ptr, *end = qop->ptr + (qop->slen > 0 ? qop->slen : 0);
+
+    while (p < end) {
+        const char *t, *e;
+
+        while (p < end && (*p == ',' || *p == ' ' || *p == '\t'))
+            p++;
+        t = p;
+        while (p < end && *p != ',')
+            p++;
+        e = p;
+        while (e > t && (e[-1] == ' ' || e[-1] == '\t'))
+            e--;
+        if (e - t == 4 && strncasecmp(t, "auth", 4) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void read_challenge(const pjsip_www_authenticate_hdr *h,
+                           struct ims_sip_challenge *out)
+{
+    const pjsip_digest_challenge *d = &h->challenge.digest;
+    static const pj_str_t ck = {"ck", 2}, ik = {"ik", 2};
+
+    memset(out, 0, sizeof(*out));
+    copy_pjstr(out->realm, sizeof(out->realm), &d->realm);
+    copy_pjstr(out->nonce, sizeof(out->nonce), &d->nonce);
+    copy_pjstr(out->opaque, sizeof(out->opaque), &d->opaque);
+    out->algorithm_present = d->algorithm.slen > 0;
+    if (out->algorithm_present)
+        copy_pjstr(out->algorithm, sizeof(out->algorithm), &d->algorithm);
+    else
+        snprintf(out->algorithm, sizeof(out->algorithm), "MD5");
+    out->qop_auth = qop_has_auth(&d->qop);
+    out->stale = d->stale != 0;
+    out->aka_keys_present = pjsip_param_find(&d->other_param, &ck) ||
+                            pjsip_param_find(&d->other_param, &ik);
+}
+
+int ims_sip_msg_challenges(const struct ims_sip_msg *m,
+                           struct ims_sip_challenge *out, int max)
+{
+    const pjsip_www_authenticate_hdr *h;
+    static const pj_str_t digest = {"Digest", 6};
+    int n = 0;
+
+    if (!m || !m->msg || !out || max <= 0)
+        return 0;
+    for (h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, NULL);
+         h && n < max;
+         h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, h->next)) {
+        if (pj_stricmp(&h->scheme, &digest) == 0)
+            read_challenge(h, &out[n++]);
+    }
+    return n;
+}
+
 int ims_sip_msg_challenge(const struct ims_sip_msg *m,
                           struct ims_sip_challenge *out)
 {
-    const pjsip_www_authenticate_hdr *h;
-    const pjsip_digest_challenge *d;
-    static const pj_str_t digest = {"Digest", 6};
-    static const pj_str_t auth = {"auth", 4};
-    static const pj_str_t ck = {"ck", 2}, ik = {"ik", 2};
+    struct ims_sip_challenge all[IMS_SIP_MAX_CHALLENGES];
+    int n;
 
     if (!m || !m->msg || !out)
         return -1;
     memset(out, 0, sizeof(*out));
-    for (h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, NULL); h;
-         h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, h->next)) {
+    n = ims_sip_msg_challenges(m, all, IMS_SIP_MAX_CHALLENGES);
+    if (n == 0)
+        return -1;
+    memcpy(out, &all[0], sizeof(*out));
+    /* A ck= or ik= in any of the challenges, beyond the room above too. */
+    out->aka_keys_present = false;
+    for (const pjsip_www_authenticate_hdr *h =
+             pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, NULL);
+         h; h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, h->next)) {
+        static const pj_str_t digest = {"Digest", 6};
+        static const pj_str_t ck = {"ck", 2}, ik = {"ik", 2};
         const pjsip_param *p = &h->challenge.digest.other_param;
 
         if (pj_stricmp(&h->scheme, &digest) == 0 &&
             (pjsip_param_find(p, &ck) || pjsip_param_find(p, &ik)))
             out->aka_keys_present = true;
     }
-    for (h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, NULL); h;
-         h = pjsip_msg_find_hdr(m->msg, PJSIP_H_WWW_AUTHENTICATE, h->next)) {
-        if (pj_stricmp(&h->scheme, &digest) == 0)
-            break;
-    }
-    if (!h)
-        return -1;
-    d = &h->challenge.digest;
-    copy_pjstr(out->realm, sizeof(out->realm), &d->realm);
-    copy_pjstr(out->nonce, sizeof(out->nonce), &d->nonce);
-    copy_pjstr(out->opaque, sizeof(out->opaque), &d->opaque);
-    if (d->algorithm.slen)
-        copy_pjstr(out->algorithm, sizeof(out->algorithm), &d->algorithm);
-    else
-        snprintf(out->algorithm, sizeof(out->algorithm), "MD5");
-    out->qop_auth = d->qop.slen > 0 && pj_strstr(&d->qop, &auth) != NULL;
-    out->stale = d->stale != 0;
     return out->nonce[0] ? 0 : -1;
 }

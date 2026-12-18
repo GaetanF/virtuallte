@@ -41,8 +41,16 @@ struct eng_obs {
     struct ims_sip_result res;
     uint64_t done_ms;
     int send_rc;             /* ims_sip_engine_send() */
-    /* > 0: once this many transmissions left, a 200 answers the request. */
+    /* > 0: once this many transmissions left, a 200 answers the request
+     * (answer_code instead when set, with the answer_extra headers). */
     unsigned answer_after;
+    int answer_code;
+    const char *answer_extra;
+    /* The response's Digest challenges, read in the callback when set. */
+    bool read_challenges;
+    int n_challenges, first_rc;
+    struct ims_sip_challenge ch[IMS_SIP_MAX_CHALLENGES + 1];
+    struct ims_sip_challenge first;
     bool answered;
     char last[2048];         /* SIP text of the last transmission that left */
     /* The engine's own delay to its next timer (ims_sip_engine_poll()),
@@ -89,6 +97,11 @@ static void eng_rsp(void *ud, const struct ims_sip_result *res,
     o->status = res->status;
     o->res = *res;
     o->done_ms = test_now_ms();
+    if (rsp && o->read_challenges) {
+        memset(o->ch, 0x5a, sizeof(o->ch));
+        o->n_challenges = ims_sip_msg_challenges(rsp, o->ch, IMS_SIP_MAX_CHALLENGES);
+        o->first_rc = ims_sip_msg_challenge(rsp, &o->first);
+    }
 }
 
 /* pjsip_cfg()->tsx as the engine left it. */
@@ -117,11 +130,17 @@ static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
 
     unsigned refuse = o->refuse_mask, held = o->held_mask;
     unsigned answer_after = o->answer_after;
+    int answer_code = o->answer_code;
+    const char *answer_extra = o->answer_extra;
+    bool read_challenges = o->read_challenges;
 
     memset(o, 0, sizeof(*o));
     o->refuse_mask = refuse;
     o->held_mask = held;
     o->answer_after = answer_after;
+    o->answer_code = answer_code;
+    o->answer_extra = answer_extra;
+    o->read_challenges = read_challenges;
     assert(ims_sip_engine_create(&eng) == 0);
     v.t1 = pjsip_cfg()->tsx.t1;
     v.t2 = pjsip_cfg()->tsx.t2;
@@ -141,8 +160,11 @@ static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
         if (o->answer_after && !o->answered && o->sends >= o->answer_after) {
             char rsp[2048];
             uint8_t pkt[2200];
-            size_t n = peer_build_response(o->last, 200, "OK", NULL, NULL,
-                                           NULL, 0, rsp, sizeof(rsp));
+            size_t n = peer_build_response(o->last,
+                                           o->answer_code ? o->answer_code : 200,
+                                           o->answer_code ? "Answer" : "OK",
+                                           o->answer_extra, NULL, NULL, 0,
+                                           rsp, sizeof(rsp));
             int plen = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), pcscf, ue,
                                              5060, 5062, (const uint8_t *)rsp,
                                              n);
@@ -872,6 +894,131 @@ static void test_peer_silence_triggers_timer_f(void)
     printf("test_peer_silence_triggers_timer_f: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* the Digest challenges of a 401                                            */
+/* ------------------------------------------------------------------------ */
+
+/* One REGISTER answered at once with a 401 carrying the www headers; the
+ * challenges are read in the response callback. */
+static void challenged(struct eng_obs *o, const char *www)
+{
+    memset(o, 0, sizeof(*o));
+    o->answer_after = 1;
+    o->answer_code = 401;
+    o->answer_extra = www;
+    o->read_challenges = true;
+    (void)run_unanswered(o, 3000, finished);
+    assert(o->done && o->status == 401);
+}
+
+#define WWW(params) "WWW-Authenticate: Digest " params "\r\n"
+
+/* TS 33.203 §6.1.1: a Rel-17+ S-CSCF offers AKAv2-SHA-256 first, then
+ * AKAv1-MD5, in two headers. Both are read, in message order. */
+static void test_challenges_two_in_order(void)
+{
+    struct eng_obs o;
+
+    challenged(&o, WWW("realm=\"ims.test\", nonce=\"bm9uY2Uy\", "
+                       "algorithm=AKAv2-SHA-256, qop=\"auth\"")
+                   WWW("realm=\"ims.test\", nonce=\"bm9uY2Ux\", "
+                       "algorithm=AKAv1-MD5, qop=\"auth\", opaque=\"op1\""));
+    assert(o.n_challenges == 2);
+    assert(!strcmp(o.ch[0].algorithm, "AKAv2-SHA-256") && o.ch[0].algorithm_present);
+    assert(!strcmp(o.ch[0].nonce, "bm9uY2Uy") && !strcmp(o.ch[0].realm, "ims.test"));
+    assert(o.ch[0].qop_auth && !o.ch[0].opaque[0]);
+    assert(!strcmp(o.ch[1].algorithm, "AKAv1-MD5") && o.ch[1].algorithm_present);
+    assert(!strcmp(o.ch[1].nonce, "bm9uY2Ux") && !strcmp(o.ch[1].opaque, "op1"));
+    /* The single-challenge reader still gives the first one. */
+    assert(o.first_rc == 0);
+    assert(!memcmp(&o.first, &o.ch[0], sizeof(o.first)));
+
+    /* More than the caller's room: the first max, in order. */
+    challenged(&o, WWW("realm=\"r\", nonce=\"n1\", algorithm=AKAv1-MD5")
+                   WWW("realm=\"r\", nonce=\"n2\", algorithm=AKAv1-MD5")
+                   WWW("realm=\"r\", nonce=\"n3\", algorithm=AKAv1-MD5")
+                   WWW("realm=\"r\", nonce=\"n4\", algorithm=AKAv1-MD5")
+                   WWW("realm=\"r\", nonce=\"n5\", algorithm=AKAv1-MD5"));
+    assert(o.n_challenges == IMS_SIP_MAX_CHALLENGES);
+    for (int i = 0; i < IMS_SIP_MAX_CHALLENGES; i++) {
+        char want[4];
+
+        snprintf(want, sizeof(want), "n%d", i + 1);
+        assert(!strcmp(o.ch[i].nonce, want));
+    }
+    /* The entry past max is never written. */
+    assert(((unsigned char *)&o.ch[IMS_SIP_MAX_CHALLENGES])[0] == 0x5a);
+
+    /* No challenge: 0, and the single reader fails as before. */
+    challenged(&o, NULL);
+    assert(o.n_challenges == 0 && o.first_rc != 0);
+    printf("test_challenges_two_in_order: ok\n");
+}
+
+/* An absent algorithm reads as "MD5", as before, but is told apart from an
+ * explicit one. */
+static void test_challenges_absent_algorithm_flagged(void)
+{
+    struct eng_obs o;
+
+    challenged(&o, WWW("realm=\"r\", nonce=\"n1\"")
+                   WWW("realm=\"r\", nonce=\"n2\", algorithm=MD5"));
+    assert(o.n_challenges == 2);
+    assert(!strcmp(o.ch[0].algorithm, "MD5") && !o.ch[0].algorithm_present);
+    assert(!strcmp(o.ch[1].algorithm, "MD5") && o.ch[1].algorithm_present);
+    assert(o.first_rc == 0 && !strcmp(o.first.algorithm, "MD5") &&
+           !o.first.algorithm_present);
+    printf("test_challenges_absent_algorithm_flagged: ok\n");
+}
+
+/* qop is a list of tokens (RFC 2617 §3.2.1): "auth" must be one of them,
+ * "auth-int" alone is not "auth". */
+static void test_challenges_qop_token_list(void)
+{
+    static const struct { const char *qop; bool auth; } cases[] = {
+        { "qop=\"auth-int\"", false },
+        { "qop=\"auth,auth-int\"", true },
+        { "qop=\"auth-int, auth\"", true },
+        { "qop=\"auth-int ,auth\"", true },
+        { "qop=\"AUTH\"", true },
+        { "qop=\"authx\"", false },
+        { "qop=\"auth-int,xauth\"", false },
+        { "qop=\"\"", false },
+    };
+    char www[256];
+    struct eng_obs o;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        snprintf(www, sizeof(www),
+                 "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", "
+                 "algorithm=AKAv1-MD5, %s\r\n", cases[i].qop);
+        challenged(&o, www);
+        assert(o.n_challenges == 1);
+        if (o.ch[0].qop_auth != cases[i].auth)
+            printf("  %s: qop_auth %d\n", cases[i].qop, o.ch[0].qop_auth);
+        assert(o.ch[0].qop_auth == cases[i].auth);
+        assert(o.first.qop_auth == cases[i].auth);
+    }
+    challenged(&o, WWW("realm=\"r\", nonce=\"n\", algorithm=AKAv1-MD5"));
+    assert(o.n_challenges == 1 && !o.ch[0].qop_auth);
+    printf("test_challenges_qop_token_list: ok\n");
+}
+
+/* ck=/ik= left in by the P-CSCF (TS 33.203 §7.1): each challenge says
+ * whether it carried them; the single reader keeps its message-wide flag. */
+static void test_challenges_aka_keys_per_challenge(void)
+{
+    struct eng_obs o;
+
+    challenged(&o, WWW("realm=\"r\", nonce=\"n1\", algorithm=AKAv2-SHA-256")
+                   WWW("realm=\"r\", nonce=\"n2\", algorithm=AKAv1-MD5, "
+                       "ck=\"00112233445566778899aabbccddeeff\""));
+    assert(o.n_challenges == 2);
+    assert(!o.ch[0].aka_keys_present && o.ch[1].aka_keys_present);
+    assert(o.first_rc == 0 && o.first.aka_keys_present);
+    printf("test_challenges_aka_keys_per_challenge: ok\n");
+}
+
 int main(void)
 {
     test_t1_override_test_only();
@@ -882,6 +1029,10 @@ int main(void)
     test_peer_forget_binding();
     test_peer_new_vector();
     test_peer_silence_triggers_timer_f();
+    test_challenges_two_in_order();
+    test_challenges_absent_algorithm_flagged();
+    test_challenges_qop_token_list();
+    test_challenges_aka_keys_per_challenge();
     printf("ims_sip_tools_test: OK\n");
     return 0;
 }

@@ -283,6 +283,10 @@ struct ims_sip_challenge {
     char nonce[512];
     char algorithm[32];
     char opaque[128];
+    /* algorithm as received; "MD5" when absent, algorithm_present then
+     * false (an absent algorithm and an explicit MD5 are told apart). */
+    bool algorithm_present;
+    /* "auth" is one of the qop tokens ("auth-int" alone is not). */
     bool qop_auth;
     bool stale;
     /* A ck= or ik= parameter in a WWW-Authenticate header: the P-CSCF did not
@@ -290,8 +294,19 @@ struct ims_sip_challenge {
      * computes its own keys and never reads these. */
     bool aka_keys_present;
 };
-/* First Digest WWW-Authenticate challenge. Returns 0 when found. */
+/* The first Digest WWW-Authenticate challenge, its aka_keys_present set
+ * when any challenge of the message carries ck= or ik=. Returns 0 when
+ * found with a nonce. */
 int ims_sip_msg_challenge(const struct ims_sip_msg *m,
                           struct ims_sip_challenge *out);
+/* A 401 may carry several Digest challenges (TS 33.203 §6.1.1: AKAv2-SHA-256
+ * then AKAv1-MD5). */
+#define IMS_SIP_MAX_CHALLENGES 4
+/* Every Digest challenge, in message order, into out[0..max); returns the
+ * count (0..max), the ones past max left out. Each entry's
+ * aka_keys_present is its own. Parsing only: nothing chooses between them
+ * here. */
+int ims_sip_msg_challenges(const struct ims_sip_msg *m,
+                           struct ims_sip_challenge *out, int max);
 
 #endif /* IMS_SIP_ENGINE_H */

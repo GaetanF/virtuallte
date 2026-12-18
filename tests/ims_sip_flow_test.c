@@ -120,6 +120,59 @@ static void mt_round(struct sip_peer *peer, const uint8_t *rp, size_t rp_len,
     peer_respond(peer, &m, 200, "OK", NULL, NULL, NULL, 0);
 }
 
+static int attempt_failed(void *ud)
+{
+    struct ims_service_reg_info info;
+
+    ims_service_registration_info(ud, &info);
+    return info.failures >= 1;
+}
+
+/*
+ * Every challenge of a 401 is read, but the registration still answers
+ * from the first one only: a 401 offering AKAv2-SHA-256 then AKAv1-MD5
+ * ends the attempt as an unanswerable challenge, never answered with
+ * AKAv1 (the choice between them is the AKA policy's, not the parser's).
+ */
+static void test_challenges_parse_only_first_used(void)
+{
+    static const char REALM[] = "ims.mnc001.mcc208.3gppnetwork.org";
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct ims_service_reg_info info;
+    struct sip_peer peer;
+    struct peer_msg reg1, m;
+    char nonce[64], www[512];
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
+    snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
+    assert(ims_service_init(&svc, &cfg) == 0);
+    peer_init(&peer, svc);
+    peer_activate(&peer);
+    make_nonce(nonce);
+
+    assert(peer_wait(&peer, "REGISTER ", 3000, &reg1) == 0);
+    snprintf(www, sizeof(www),
+             "WWW-Authenticate: Digest realm=\"%s\", nonce=\"%s\", "
+             "algorithm=AKAv2-SHA-256, qop=\"auth\"\r\n"
+             "WWW-Authenticate: Digest realm=\"%s\", nonce=\"%s\", "
+             "algorithm=AKAv1-MD5, qop=\"auth\"\r\n", REALM, nonce, REALM, nonce);
+    peer_respond(&peer, &reg1, 401, "Unauthorized", www, NULL, NULL, 0);
+
+    /* The attempt ends (the log says "unsupported algorithm AKAv2-SHA-256",
+     * authentication class) and the next one is the back-off's, far away:
+     * no REGISTER answers the 401, none carries its nonce. */
+    assert(wait_until(attempt_failed, svc, 3000) == 0);
+    ims_service_registration_info(svc, &info);
+    assert(!info.registered && info.failures == 1);
+    assert(info.next_attempt_ms > ims_service_now_ms() + 10000);
+    while (peer_wait(&peer, "REGISTER ", 500, &m) == 0)
+        assert(!strstr(m.text, nonce) && !strstr(m.text, "algorithm=AKAv1-MD5"));
+    ims_service_destroy(svc);
+    printf("test_challenges_parse_only_first_used: ok\n");
+}
+
 int main(void)
 {
     static const char REALM[] = "ims.mnc001.mcc208.3gppnetwork.org";
@@ -133,6 +186,8 @@ int main(void)
     const uint8_t *body;
     size_t blen;
     int cseq;
+
+    test_challenges_parse_only_first_used();
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     /* No subscriber number anywhere: SMS never needs one. */
