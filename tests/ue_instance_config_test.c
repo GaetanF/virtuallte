@@ -1,7 +1,9 @@
+#define _GNU_SOURCE   /* memmem */
 #include "../src/runtime/ue_instance_config.h"
 #include "../src/ims_service/ims_ipsec_ports.h"
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -388,6 +390,79 @@ static void test_port_range_syntax(void)
     assert(load_snippet(&cfg, "[ims]\nipsec_port_ranges=5100-5199\n") != 0);
     assert(strstr(g_err, "[ims] ipsec_port_ranges: unknown key"));
     printf("test_port_range_syntax: ok\n");
+}
+
+/*
+ * The file is read through stdio's buffer, which then holds the key and OP
+ * text: the loader reads it through a buffer of its own and wipes it on
+ * every exit, the error paths included.
+ */
+static const char KEY_TEXT[] = "465b5ce8b199b49faa5f0a2ee238a6bc";
+
+static void write_text(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+
+    assert(f);
+    fputs(text, f);
+    assert(fclose(f) == 0);
+}
+
+static bool all_zero(const char *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+        if (b[i])
+            return false;
+    return true;
+}
+
+static void check_buffer_wiped(const char *text, int want_rc)
+{
+    char path[] = "/tmp/virtuallte-cfgbuf-test-XXXXXX";
+    static char buf[BUFSIZ];
+    struct ue_instance_config cfg;
+    char err[256];
+    int fd = mkstemp(path), rc;
+
+    assert(fd >= 0);
+    close(fd);
+    write_text(path, text);
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    memset(buf, 0x5a, sizeof(buf));
+    rc = ue_instance_config_load_with_buffer(&cfg, path, buf, sizeof(buf),
+                                             err, sizeof(err));
+    unlink(path);
+    assert(want_rc == 0 ? rc == 0 : rc < 0);
+    if (memmem(buf, sizeof(buf), KEY_TEXT, sizeof(KEY_TEXT) - 1))
+        printf("  the caller's buffer still holds the key text\n");
+    assert(all_zero(buf, sizeof(buf)));
+}
+
+static void test_config_buffer_wiped_after_load(void)
+{
+    char text[256];
+
+    snprintf(text, sizeof(text),
+             "[sim]\nimsi=001010000000001\nmnc_length=2\nkey=%s\n"
+             "opc=63bfa50ee6523365ff14c1f45f88737d\n", KEY_TEXT);
+    check_buffer_wiped(text, 0);
+    printf("test_config_buffer_wiped_after_load: ok\n");
+}
+
+static void test_config_buffer_wiped_after_error(void)
+{
+    char text[256];
+
+    /* A refusal at the last line, and one on a path of its own (a key set
+     * twice). */
+    snprintf(text, sizeof(text),
+             "[sim]\nkey=%s\n[ims]\nipsec=preferred\n", KEY_TEXT);
+    check_buffer_wiped(text, -1);
+    snprintf(text, sizeof(text),
+             "[sim]\nkey=%s\nimsi=001010000000001\nimsi=001010000000002\n",
+             KEY_TEXT);
+    check_buffer_wiped(text, -1);
+    printf("test_config_buffer_wiped_after_error: ok\n");
 }
 
 static void test_usb(void)
@@ -1001,6 +1076,8 @@ int main(void)
     test_port_range_only_excluded();
     test_port_range_media_overlap_ok_if_room();
     test_port_range_syntax();
+    test_config_buffer_wiped_after_load();
+    test_config_buffer_wiped_after_error();
     test_bool_keys();
     test_usb();
     test_rls_version();

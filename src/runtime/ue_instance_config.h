@@ -217,6 +217,13 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg);
  */
 int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path,
                                  char *err, size_t err_cap);
+#ifdef UE_CONFIG_TESTING
+/* Test builds only: the same, reading through the caller's buffer, which
+ * holds nothing on return. */
+int ue_instance_config_load_with_buffer(struct ue_instance_config *cfg,
+                                        const char *path, char *buf, size_t cap,
+                                        char *err, size_t err_cap);
+#endif
 /*
  * 0 if the SIM identity is coherent, else -1 with a reason in err (may be
  * NULL). With a SIM, or with an IMSI configured: imsi is 3 MCC digits, then

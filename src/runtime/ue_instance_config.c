@@ -481,8 +481,14 @@ static int resolve_sim_identity(struct ue_sim_profile *sim, const struct sim_key
     return 0;
 }
 
+/*
+ * Reads the file through buf (cap bytes), stdio's buffer for this stream:
+ * it holds the file's text, K and OP included, so every exit closes the
+ * stream, then wipes buf.
+ */
 static int load_file(struct ue_instance_config *cfg, const char *path,
-                     char *err, size_t err_cap, struct load_scratch *sc)
+                     char *err, size_t err_cap, struct load_scratch *sc,
+                     char *buf, size_t cap)
 {
     FILE *f;
     char section[32] = "";
@@ -501,6 +507,11 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
         rc = -errno;
         set_err(err, err_cap, "cannot open: %s", strerror(-rc));
         return rc;
+    }
+    if (setvbuf(f, buf, _IOFBF, cap) != 0) {
+        set_err(err, err_cap, "cannot set the read buffer");
+        rc = -1;
+        goto close;
     }
 
     while (fgets(sc->line, sizeof(sc->line), f)) {
@@ -557,14 +568,12 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
             } else if (!strcasecmp(key, "imsi")) {
                 if (sc->sim.imsi) {
                     set_err(err, err_cap, "[sim] imsi is set twice");
-                    fclose(f);
-                    return -1;
+                    goto fail;
                 }
                 sc->sim.imsi = true;
                 if (copy_value(cfg->sim.imsi, sizeof(cfg->sim.imsi), value) < 0) {
                     set_err(err, err_cap, "[sim] imsi: longer than 15 digits");
-                    fclose(f);
-                    return -1;
+                    goto fail;
                 }
             } else if (!strcasecmp(key, "mnc_length") || !strcasecmp(key, "hplmn")) {
                 bool is_hplmn = !strcasecmp(key, "hplmn");
@@ -576,14 +585,12 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
 
                 if (*seen) {
                     set_err(err, err_cap, "[sim] %s is set twice", key);
-                    fclose(f);
-                    return -1;
+                    goto fail;
                 }
                 *seen = true;
                 if (copy_value(dest, cap, value) < 0) {
                     set_err(err, err_cap, "[sim] %s=%s: too long", key, value);
-                    fclose(f);
-                    return -1;
+                    goto fail;
                 }
             } else if (!strcasecmp(key, "iccid"))
                 snprintf(cfg->sim.iccid, sizeof(cfg->sim.iccid), "%s", value);
@@ -592,8 +599,7 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
                 size_t cap = sizeof(cfg->sim.msisdn);
                 if (strlen(value) >= cap) {
                     set_err(err, err_cap, "[sim] msisdn: too long");
-                    fclose(f);
-                    return -1;
+                    goto fail;
                 }
                 memcpy(dest, value, strlen(value) + 1);
             } else if (!strcasecmp(key, "key")) {
@@ -888,11 +894,8 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
         }
     }
 
-    fclose(f);
-    if (resolve_sim_opc(&cfg->sim, sc->sim.op ? sc->sim.op_hex : NULL,
-                        sc->sim.opc, sc->sim.key, err, err_cap) < 0)
-        return -1;
-    return resolve_sim_identity(&cfg->sim, &sc->sim, err, err_cap);
+    rc = 0;
+    goto close;
 
 bad_value:
     set_err(err, err_cap, "[%s] %s=%s: invalid value", section, key, value);
@@ -905,21 +908,46 @@ bad_level:
     set_err(err, err_cap, "[%s] %s=%s: expected off, error, warn, info, "
             "debug or trace", section, key, value);
 fail:
+    rc = -1;
+close:
     fclose(f);
-    return -1;
+    secure_zero(buf, cap);
+    if (rc < 0)
+        return rc;
+    if (resolve_sim_opc(&cfg->sim, sc->sim.op ? sc->sim.op_hex : NULL,
+                        sc->sim.opc, sc->sim.key, err, err_cap) < 0)
+        return -1;
+    return resolve_sim_identity(&cfg->sim, &sc->sim, err, err_cap);
 }
 
-int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path,
-                                 char *err, size_t err_cap)
+static int load_with_buffer(struct ue_instance_config *cfg, const char *path,
+                            char *buf, size_t cap, char *err, size_t err_cap)
 {
     struct load_scratch sc;
     int rc;
 
     memset(&sc, 0, sizeof(sc));
-    rc = load_file(cfg, path, err, err_cap, &sc);
+    rc = load_file(cfg, path, err, err_cap, &sc, buf, cap);
     secure_zero(&sc, sizeof(sc));
     return rc;
 }
+
+int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *path,
+                                 char *err, size_t err_cap)
+{
+    char buf[BUFSIZ];
+
+    return load_with_buffer(cfg, path, buf, sizeof(buf), err, err_cap);
+}
+
+#ifdef UE_CONFIG_TESTING
+int ue_instance_config_load_with_buffer(struct ue_instance_config *cfg,
+                                        const char *path, char *buf, size_t cap,
+                                        char *err, size_t err_cap)
+{
+    return load_with_buffer(cfg, path, buf, cap, err, err_cap);
+}
+#endif
 
 int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
 {
