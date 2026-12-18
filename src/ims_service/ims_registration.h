@@ -195,10 +195,6 @@ struct ims_aka_vec {
     bool valid;
     uint8_t rand[16];         /* public, kept for the fresh-RAND guard */
     uint8_t ck[16], ik[16];
-    /* SQN out of range (TS 33.102 6.3.3): the next REGISTER says so with
-     * this AUTS (TS 24.229 §5.1.1.5.3), wiped once it is built. */
-    bool resync;
-    uint8_t auts[14];
 };
 
 /*
@@ -279,6 +275,11 @@ struct ims_registration {
     /* The stored challenge was refused (its AUTN does not verify): the
      * next REGISTER says so, with an empty response. */
     bool challenge_refused;
+    /* Refused for an SQN out of range (TS 33.102 6.3.3): every REGISTER
+     * answering it says so with this AUTS (TS 24.229 §5.1.1.5.3), until a
+     * new challenge is judged. Sent in clear: no secret. */
+    bool resync;
+    uint8_t auts[14];
     uint32_t nc;
     int auth_rounds;             /* valid challenges answered in this attempt */
     int invalid_challenges;      /* refused challenges in a row */

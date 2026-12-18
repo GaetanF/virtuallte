@@ -1409,6 +1409,9 @@ static int challenge_verdict(struct ims_registration *reg,
 
     memset(sqn_ms, 0, sizeof(sqn_ms));
     reg->auth_fail = IMS_REG_AUTH_OK;
+    /* A new verdict replaces the last one's AUTS. */
+    reg->resync = false;
+    memset(reg->auts, 0, sizeof(reg->auts));
     *chosen = NULL;
     /* 1. The challenge answered: the first the UE supports, in the
      *    network's order (24229a.txt:5460), under [ims] aka_policy, none
@@ -1478,13 +1481,13 @@ static int challenge_verdict(struct ims_registration *reg,
         /* Out of range: AUTS = Conc(SQN_MS) || MAC-S (TS 33.102 6.3.3),
          *    the next REGISTER carries it (24229a.txt:5495-5496). */
         if (usim_auts(reg->id.k, reg->id.opc, a.rand, sqn_ms,
-                      reg->aka.auts) != 0) {
+                      reg->auts) != 0) {
             LOG_ERR(IMS, "IMS AKA: SQN out of range, no AUTS computed: "
                     "challenge not answered");
             rc = CHALLENGE_UNANSWERABLE;
             goto out;
         }
-        reg->aka.resync = true;
+        reg->resync = true;
         reg->auth_fail = IMS_REG_AUTH_SQN;
         LOG_WRN(IMS, "IMS AKA: SQN out of range, resynchronisation (AUTS)");
         rc = CHALLENGE_INVALID;
@@ -1572,7 +1575,7 @@ static int build_resync(struct ims_registration *reg, char *out, size_t cap,
     struct ims_digest_in in;
     int rc;
 
-    if (vlte_crypto_base64_encode(reg->aka.auts, sizeof(reg->aka.auts), auts,
+    if (vlte_crypto_base64_encode(reg->auts, sizeof(reg->auts), auts,
                                   sizeof(auts)) != 0)
         return -1;
     if (c->qop_auth && random_hex(cnonce, sizeof(cnonce), 8) != 0)
@@ -1633,7 +1636,7 @@ static int build_authorization(struct ims_registration *reg, char *out,
         return 0;
     }
 
-    if (reg->challenge_refused && reg->aka.resync)
+    if (reg->challenge_refused && reg->resync)
         return build_resync(reg, out, cap, uri);
     if (reg->challenge_refused) {
         /* TS 24.229 §5.1.1.5.3 (24229a.txt:5493-5494): the challenge is

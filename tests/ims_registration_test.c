@@ -5863,8 +5863,70 @@ static void test_auts_response_akav2_empty_password(void)
     assert(strlen(got) == 64 && !strcmp(got, expect));
 }
 
+/*
+ * The verdict of a challenge holds until a new one replaces it: a REGISTER
+ * answering an out-of-range SQN built again (a 423 to it, the same Call-ID;
+ * a refresh that could not leave the UE, sent at its next time) carries
+ * the AUTS again, never the empty response of a MAC failure.
+ */
+static void test_auts_kept_until_challenge_replaced(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true), ok = response(200, 3600);
+    struct ims_reg_response brief = interval_too_brief(true, 7200);
+    char first[64], again[64];
+    uint8_t ms[6];
+
+    /* 1. A 423 to the REGISTER that carried the AUTS. */
+    fake_init_seq(&f, SQN);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(sip_param_get(req.authorization, "auts", first, sizeof(first)) == 0);
+    assert(ims_reg_on_response(&reg, &brief, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(sip_param_get(req.authorization, "auts", again, sizeof(again)) == 0);
+    assert(!strcmp(first, again) && !strstr(req.authorization, "response=\"\""));
+    /* Then a challenge whose MAC fails: its own verdict, no old AUTS. */
+    {
+        struct ims_reg_response bad = challenge(true);
+
+        make_nonce_vector(0, true, bad.challenge.nonce);
+        assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
+        assert(reg.auth_fail == IMS_REG_AUTH_MAC);
+        assert(ims_reg_build_request(&reg, &req) == 0);
+        assert(strstr(req.authorization, "response=\"\"") &&
+               !strstr(req.authorization, "auts="));
+    }
+
+    /* 2. A refresh challenged out of range, its REGISTER never sent. */
+    sqn_add(SQN, 32, ms);               /* then SQN_MS one SEQ above it */
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    fake_init_seq(&f, ms);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(reg.auth_fail == IMS_REG_AUTH_SQN);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(sip_param_get(req.authorization, "auts", first, sizeof(first)) == 0);
+    (void)ims_reg_on_local_failure(&reg, reg.refresh_at_ms);
+    assert(reg.state == IMS_REG_REGISTERED);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(sip_param_get(req.authorization, "auts", again, sizeof(again)) == 0);
+    assert(!strcmp(first, again) && !strstr(req.authorization, "response=\"\""));
+}
+
 int main(void)
 {
+    test_auts_kept_until_challenge_replaced();
     test_akav2_offered_never_answered_v1();
     test_network_order_wins();
     test_learned_realm_skips_v1_listed_first();
