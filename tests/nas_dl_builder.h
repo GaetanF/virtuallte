@@ -72,6 +72,9 @@ struct nb_accept {
     bool has_t3502; uint8_t t3502_gprs2;    /* §9.11.2.4 GPRS timer 2 octet */
     bool has_tai_list; uint8_t tai_list[16]; size_t tai_list_len;  /* §9.11.3.9 value */
     bool has_pdu_status; uint16_t pdu_status;  /* bit n = PSI n */
+    /* PDU session reactivation result (§9.11.3.42): bit n = PSI n, 1 = the
+     * user plane asked for in the Uplink data status was not set up. */
+    bool has_reactivation_result; uint16_t reactivation_result;
 };
 
 /* --- encoding helpers ---------------------------------------------------- */
@@ -135,7 +138,8 @@ static inline size_t nb__pdu_status(uint8_t *b, uint16_t status)
  * REGISTRATION ACCEPT, table 8.2.7.1.1. 5GS registration result (§9.11.3.6)
  * is mandatory LV: length 1, value 001 "3GPP access". Then 5G-GUTI 77
  * (TLV-E, §9.11.3.4), TAI list 54 (TLV, §9.11.3.9), PDU session status 50
- * (TLV, §9.11.3.44), T3512 value 5E (TLV, GPRS timer 3, §9.11.2.5) and
+ * (TLV, §9.11.3.44), PDU session reactivation result 26 (TLV,
+ * §9.11.3.42), T3512 value 5E (TLV, GPRS timer 3, §9.11.2.5) and
  * T3502 value 16 (TLV, GPRS timer 2, §9.11.2.4), in that order.
  */
 static inline int nb_registration_accept(uint8_t *b, size_t cap,
@@ -155,6 +159,8 @@ static inline int nb_registration_accept(uint8_t *b, size_t cap,
         need += 2 + a->tai_list_len;
     }
     if (a->has_pdu_status)
+        need += 4;
+    if (a->has_reactivation_result)
         need += 4;
     if (a->has_t3512)
         need += 3;
@@ -176,6 +182,12 @@ static inline int nb_registration_accept(uint8_t *b, size_t cap,
     }
     if (a->has_pdu_status)
         p += nb__pdu_status(b + p, a->pdu_status);
+    if (a->has_reactivation_result) {
+        b[p++] = 0x26;
+        b[p++] = 2;
+        b[p++] = (uint8_t)(a->reactivation_result & 0xFE);
+        b[p++] = (uint8_t)(a->reactivation_result >> 8);
+    }
     if (a->has_t3512)
         p += nb__tlv1(b + p, NB_IEI_T3512, a->t3512_gprs3);
     if (a->has_t3502)

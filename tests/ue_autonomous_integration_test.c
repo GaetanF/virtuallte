@@ -410,6 +410,9 @@ struct loopback {
     bool update_known;
     int reg_updates;         /* such Accepts sent */
     uint16_t update_pdu_status;  /* the update Accept's PDU session status, 0: PSI 1 and 2 */
+    /* The user planes the update Accept could not set up (its PDU session
+     * reactivation result, when the request had an Uplink data status). */
+    uint16_t update_up_refused;
     struct reg_request_info last_rr;   /* the last Registration Request read */
     struct reg_request_info rejected_rr;   /* the one answered with Reject #9 */
     uint64_t ue_sti;         /* the UE's link identity, last heard */
@@ -724,12 +727,20 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                 lb->update_known && lb->security) {
                 static const uint8_t guti[] = { 0xf2,0x02,0xf8,0x10,0x01,0x00,
                                                 0x40,0x00,0x00,0x00,0x01 };
+                /* An Uplink data status in the request: the Accept gives
+                 * the result of the user planes it asked for (24501
+                 * §8.2.7.10, 24501.txt:15720): set up, but those
+                 * update_up_refused names. */
                 const struct nb_accept na = { .guti = guti,
                                               .guti_len = sizeof(guti),
                                               .has_pdu_status = true,
                                               .pdu_status = lb->update_pdu_status
                                                   ? lb->update_pdu_status
-                                                  : 0x0006 };
+                                                  : 0x0006,
+                                              .has_reactivation_result =
+                                                  rr.ul_status >= 0,
+                                              .reactivation_result =
+                                                  lb->update_up_refused };
                 uint8_t acc[64];
                 int an = nb_registration_accept(acc, sizeof(acc), &na);
 
@@ -1075,11 +1086,6 @@ static bool unwanted_after_update(const struct loopback *lb)
            lb->registration_requests > lb->regs_limit;
 }
 
-static bool service_accepted(const struct loopback *lb)
-{
-    return lb->sr_accepts >= 1;
-}
-
 /* One uplink IP packet of the host (any bytes: the user plane does not parse
  * it). Whether it left is read from the scripted gNB's data count. */
 static void host_sends_ul_packet(void)
@@ -1146,6 +1152,14 @@ static void settle_indications(struct loopback *lb)
     assert(activated);
 }
 
+/* How the core answers the user planes the update f asks for, and how the
+ * connection ends when it sets none up. */
+enum gnb_back_up {
+    GNB_BACK_UP_SET_UP,          /* both set up: the connection stays */
+    GNB_BACK_UP_REFUSED_RELEASED, /* none set up, the network releases */
+    GNB_BACK_UP_REFUSED_T3540,   /* none set up, no release: T3540 expires */
+};
+
 /*
  * Connectivity loss: the gNB stops answering. Its cell expires and the link
  * is LOST while the UE is 5GMM-CONNECTED with nothing pending. The UE keeps
@@ -1158,16 +1172,25 @@ static void settle_indications(struct loopback *lb)
  * the UE runs the mobility registration update of 24501 §5.5.1.3.2 f (24501.txt:7845), once, on a new RRC connection and a
  * new link identity (renewed once per loss): integrity protected with the
  * kept context, the 5G-GUTI as identity, the PDU session status listing PSI
- * 1 and 2 and no Uplink data status (no user data is waiting). The core knows
- * the UE and accepts it: no authentication, no new security mode control, the
- * sessions kept, no "connect deactivated" to the host. Without the Uplink
- * data status the user-plane resources stay released (§5.5.1.3.2 f; 5.6.1.1):
- * the packet the host sends then is held, and asks for a Service Request,
+ * 1 and 2, and the Uplink data status listing them too: their user planes
+ * were active before the failure (24501.txt:8037). The core knows the UE and
+ * accepts it: no authentication, no new security mode control, the sessions
+ * kept, no "connect deactivated" to the host.
+ *
+ * GNB_BACK_UP_SET_UP: the Accept sets both user planes up (its PDU session
+ * reactivation result, §5.5.1.3.4): the packet the host sends then leaves at
+ * once, with no Service Request. Otherwise the Accept reports both as not set
+ * up: the user-plane resources stay released, the UE initiates no NAS
+ * signalling until the connection ends, by the network's release or by
+ * T3540's expiry; the packet the host sends next asks for a Service Request,
  * after whose Accept the user plane carries it.
  */
 static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms,
-                               bool t3540_expires)
+                               enum gnb_back_up up)
 {
+    bool refused = up != GNB_BACK_UP_SET_UP;
+    bool t3540_expires = up == GNB_BACK_UP_REFUSED_T3540;
+
     struct ue_engine_snapshot snap, before;
     int regs, auths, smcs, setups, sti_changes, est_internet;
 
@@ -1200,16 +1223,19 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms,
     /* Nothing was said to the network while no cell was there. */
     assert(lb->registration_requests == regs && lb->setup_requests == setups);
 
+    lb->update_up_refused = refused ? 0x0006 : 0;
     lb->silent = false;
     lb->setup = lb->setup_complete = false;     /* a new RRC connection */
     assert(loopback_pump(lb, 5000, update_accepted));
+    lb->update_up_refused = 0;
     assert(lb->registration_requests == regs + 1);
     assert(lb->setup_requests == setups + 1);
     assert(lb->last_rr.seen && lb->last_rr.reg_type == 2);
     assert(lb->last_rr.sht == 1);               /* integrity protected */
     assert(lb->last_rr.id_type == 2);           /* 5G-GUTI, not the SUCI */
     assert(lb->last_rr.pdu_status == 0x0006);   /* PSI 1 and 2 */
-    assert(lb->last_rr.ul_status == -1);        /* no user data waits */
+    /* The sessions whose user plane was active before the failure. */
+    assert(lb->last_rr.ul_status == 0x0006);
     /* The link identity changed once for this loss. */
     assert(lb->ue_sti_changes == sti_changes + 1);
     /* The kept context is used: no AKA, no security mode control. */
@@ -1227,43 +1253,58 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms,
     assert(lb->registration_requests == regs + 1 && lb->reg_updates == 1);
     assert(lb->internet_est == est_internet);
     assert(lb->ue_sti_changes == sti_changes + 1);
-    /*
-     * The user plane is not back by the update (no Uplink data status), and
-     * the UE initiates no NAS signalling while T3540 runs after the Accept
-     * (§5.3.1.3 b). The packet the host sends meanwhile does not leave and
-     * asks for no Service Request yet: it is latched. Then T3540 ends, by
-     * the network's release (24501.txt:3617) or by its expiry, which the UE
-     * answers with a local release (§5.3.1.3); only then does the latched
-     * packet ask for the connection with a Service Request (§5.6.1.1 c).
-     */
     assert(lb->ul_data == 0 && lb->service_requests == 0);
     lb->regs_limit = regs + 1;
-    host_sends_ul_packet();
-    assert(!loopback_pump(lb, 300, unwanted_after_update));
-    assert(lb->ul_data == 0 && lb->service_requests == 0);
-    assert(lb->registration_requests == regs + 1);
-    if (t3540_expires) {
-        /* No release from the network: T3540 (10 s) runs out on the
-         * clock, which is advanced past it. */
-        lb->setup = lb->setup_complete = false;
-        ue_timers_test_advance_ms(10001);
+    if (!refused) {
+        /* The user plane is back by the update: the host's packets leave on
+         * it, with no Service Request and nothing else (one sent before the
+         * UE took the Accept in is dropped: the bytes are not kept). */
+        for (int i = 0; i < 40 && !lb->ul_data; ++i) {
+            host_sends_ul_packet();
+            loopback_pump(lb, 50, uplink_data_seen);
+        }
+        assert(uplink_data_seen(lb));
+        assert(lb->service_requests == 0 && lb->setup_requests == setups + 1);
+        assert(lb->registration_requests == regs + 1);
     } else {
-        static const uint8_t rrc_release[] = { 0x10, 0x00 };
-
-        send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
-                 sizeof(rrc_release));
-        lb->setup = lb->setup_complete = false;
-    }
-    assert(loopback_pump(lb, 5000, service_accepted));
-    assert(lb->service_requests == 1);
-    assert(lb->setup_requests == setups + 2);
-    assert(lb->registration_requests == regs + 1);
-    /* The latched packet leaves with the user plane, not before. */
-    for (int i = 0; i < 100 && !lb->ul_data; ++i) {
+        /*
+         * No user plane is back by the update, and the UE initiates no NAS
+         * signalling while the connection stays after the Accept (T3540,
+         * §5.3.1.3 b). The packet the host sends meanwhile does not leave and
+         * asks for no Service Request: the network could not set its user
+         * plane up (§5.6.1.4, NOTE 14 of §5.5.1.3.4: when to ask again is the
+         * UE's). Then the connection ends, by the network's release
+         * (24501.txt:3617) or by T3540's expiry, which the UE answers with a
+         * local release (§5.3.1.3); the next packet asks for the connection
+         * with a Service Request (§5.6.1.1 d).
+         */
         host_sends_ul_packet();
-        loopback_pump(lb, 50, uplink_data_seen);
+        assert(!loopback_pump(lb, 300, unwanted_after_update));
+        assert(lb->ul_data == 0 && lb->service_requests == 0);
+        assert(lb->registration_requests == regs + 1);
+        if (t3540_expires) {
+            /* No release from the network: T3540 (10 s) runs out on the
+             * clock, which is advanced past it. */
+            lb->setup = lb->setup_complete = false;
+            ue_timers_test_advance_ms(10001);
+        } else {
+            static const uint8_t rrc_release[] = { 0x10, 0x00 };
+
+            send_rrc(lb->fd, &lb->ue, UE_RRC_CHANNEL_DL_DCCH, rrc_release,
+                     sizeof(rrc_release));
+            lb->setup = lb->setup_complete = false;
+        }
+        /* The user plane comes back through the Service Request the next
+         * packet asks for, and carries the data. */
+        for (int i = 0; i < 100 && !lb->ul_data; ++i) {
+            host_sends_ul_packet();
+            loopback_pump(lb, 50, uplink_data_seen);
+        }
+        assert(uplink_data_seen(lb));       /* the user plane is ACTIVE */
+        assert(lb->service_requests == 1);
+        assert(lb->setup_requests == setups + 2);
+        assert(lb->registration_requests == regs + 1);
     }
-    assert(uplink_data_seen(lb));           /* the user plane is ACTIVE */
 
     assert(state_bridge_get_snapshot(&snap) == 0);
     assert(snap.sm_state == UE_SM_ACTIVE && snap.ims_pdu_active);
@@ -1276,17 +1317,21 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms,
     assert_no_connectivity_indication();
     assert(g_modem_state.connect_activated);
     printf("  gNB lost (+%llu ms silent) and back: one update (type %d, GUTI, "
-           "PDU status 0x%04x, no AKA), T3540 ended by %s, user plane back "
-           "through a Service Request\n", (unsigned long long)extra_silent_ms,
-           lb->last_rr.reg_type, (unsigned)lb->last_rr.pdu_status,
-           t3540_expires ? "its expiry" : "the network's release");
+           "PDU status 0x%04x, Uplink data status 0x%04x, no AKA), %s\n",
+           (unsigned long long)extra_silent_ms, lb->last_rr.reg_type,
+           (unsigned)lb->last_rr.pdu_status, (unsigned)lb->last_rr.ul_status,
+           !refused ? "user plane back by the update" :
+           t3540_expires ? "user plane refused, T3540 expired, back through "
+                           "a Service Request" :
+                           "user plane refused, the network's release, back "
+                           "through a Service Request");
 }
 
 /* The gNB stays silent 5 s past the drop, longer than the old 3 x 1200 ms
  * cell-selection retries after which MM gave up for good. */
 static void gnb_lost_long_then_back(struct loopback *lb)
 {
-    gnb_lost_then_back(lb, 5000, false);
+    gnb_lost_then_back(lb, 5000, GNB_BACK_UP_SET_UP);
 }
 
 static bool initial_registration_done(const struct loopback *lb)
@@ -1445,13 +1490,13 @@ static void run_scenario_with(const struct subscriber *sub, bool stop_during_aut
     if (cycle >= 3 && cycle != 5)
         settle_indications(&lb);
     if (cycle == 3)
-        gnb_lost_then_back(&lb, 0, false);
+        gnb_lost_then_back(&lb, 0, GNB_BACK_UP_REFUSED_RELEASED);
     if (cycle == 4)
         gnb_lost_long_then_back(&lb);
     if (cycle == 5)
         gnb_lost_core_forgot(&lb);
     if (cycle == 6)
-        gnb_lost_then_back(&lb, 0, true);
+        gnb_lost_then_back(&lb, 0, GNB_BACK_UP_REFUSED_T3540);
     state_bridge_shutdown_default();
     close(lb.fd);
 }
@@ -5516,15 +5561,16 @@ static bool sc_update_settled(const struct loopback *lb)
 
 /* The gNB back: the registration update (or, with signalling pending, the
  * Service Request) accepted, normal service, the IMS service told the
- * access is back. With `release`, the network then releases the
- * connection after any update, whatever it carried (an Uplink data status
- * naming the IMS session included, which a core would rather answer by
- * setting up that user plane): a stand-in for a core that releases after
- * an update, chosen so that the UE is idle and uplink data it has asks for
- * its user plane with a Service Request. The IMS outcomes asserted hold on
- * either path. Without, the connection stays (T3540 runs) and the next
- * loss is one in 5GMM-CONNECTED again. Returns test_now_ms() when the gNB
- * answered again. */
+ * access is back. The update after a loss in 5GMM-CONNECTED names in its
+ * Uplink data status the sessions whose user plane was active before the
+ * failure (24501.txt:8037), and the core's Accept sets them up. With
+ * `release`, the network then releases the connection after any update,
+ * whatever it carried: a stand-in for a core that releases after an update,
+ * chosen so that the UE is idle and uplink data it has asks for its user
+ * plane with a Service Request. The IMS outcomes asserted hold on either
+ * path. Without, the connection stays with the user planes the update set
+ * up, and the next loss is one in 5GMM-CONNECTED again. Returns
+ * test_now_ms() when the gNB answered again. */
 static uint64_t sc_back_with(struct loopback *lb, bool release)
 {
     static const uint8_t rrc_release[] = { 0x10, 0x00 };
@@ -5645,8 +5691,17 @@ static void test_short_radio_loss_keeps_ims_registration(void)
  * P-CSCF before the return) and leaves at the return, within its spread
  * (0..2 s), as a new transaction of the same registration (same Call-ID,
  * CSeq + 1); once, and nothing else follows. The registration never drops.
+ *
+ * The update after the connection failure (24501 §5.5.1.3.2 f) names in its
+ * Uplink data status the sessions whose user plane was active before the
+ * failure, both here (24501.txt:8037), and the core's Accept sets them up
+ * (§5.5.1.3.4, 24501.txt:8483-8484). `release`: the core then releases the
+ * connection anyway (sc_back), and the refresh's datagram asks for its user
+ * plane with a Service Request; without, the connection stays and the
+ * refresh leaves on the user plane the update set up, with no Service
+ * Request and no wait for a release or T3540.
  */
-static void test_refresh_due_in_loss_sent_once_on_return(void)
+static void refresh_due_in_loss(bool release)
 {
     static struct sip_peer peer;
     struct loopback lb = { .seq = 1, .sub = &default_subscriber,
@@ -5668,24 +5723,19 @@ static void test_refresh_due_in_loss_sent_once_on_return(void)
     sc_pump_until(&lb, due + 800);
     assert(peer_count(&peer, "REGISTER") == 1 && state_bridge_ims_registered());
     srs = lb.service_requests;
-    ret = sc_back(&lb);
+    ret = sc_back_with(&lb, release);
     back = test_now_ms();
     /* What the update after the connection failure carried: the PDU
-     * session status, and an Uplink data status naming only the sessions
-     * whose uplink was latched when it left (the IMS one if the refresh was
-     * handed over before it, within the spread; else none). TS 24.501
-     * §5.5.1.3.2 (24501.txt:8037) wants it to name also the sessions whose
-     * user plane was up before the failure (the Internet one, PSI 1, here
-     * too); it does not today, so a user plane not named comes back only
-     * through a Service Request after the network's release (or T3540's
-     * end). */
+     * session status, and an Uplink data status naming the sessions whose
+     * user plane was active before the failure: the Internet one (PSI 1)
+     * and the IMS one, PSI 1 and 2 (24501.txt:8037). */
     printf("  the update: type %d, PDU session status 0x%04x, Uplink data "
            "status %d\n", lb.last_rr.reg_type, lb.last_rr.pdu_status,
            lb.last_rr.ul_status);
     assert(lb.last_rr.seen && lb.last_rr.reg_type == 2 &&
-           lb.last_rr.pdu_status >= 0);
-    assert(lb.last_rr.ul_status == -1 ||
-           lb.last_rr.ul_status == (1 << lb.ims_psi));
+           lb.last_rr.pdu_status == 0x0006);
+    assert(lb.last_rr.ul_status == 0x0006 &&
+           (lb.last_rr.ul_status & (1 << lb.ims_psi)));
     g_sc_want_regs = 2;
     assert(loopback_pump(&lb, 2000 + 4000 + 1000, sc_regs_reached));
     assert(peer_txn(&peer, "REGISTER", 1, &t1) == 0);
@@ -5695,12 +5745,22 @@ static void test_refresh_due_in_loss_sent_once_on_return(void)
            (long long)t1.first_ms - (long long)back,
            strcmp(t0.call_id, t1.call_id) ? "new" : "same", t0.cseq, t1.cseq,
            t1.sends, lb.service_requests - srs);
-    /* Handed over within the spread (0..2 s) of the access's return; the
-     * update left the UE idle, so its datagram waits for the Service
-     * Request it asks for, and reaches the P-CSCF with a retransmission
-     * (RFC 3261 T1 500 ms: at most 3.5 s after the first). */
-    assert(t1.first_ms >= ret && t1.first_ms <= back + 2000 + 3500 + 500);
-    assert(lb.service_requests <= srs + 1);
+    if (release) {
+        /* Handed over within the spread (0..2 s) of the access's return;
+         * the network's release left the UE idle, so its datagram waits
+         * for the Service Request it asks for, and reaches the P-CSCF with
+         * a retransmission (RFC 3261 T1 500 ms: at most 3.5 s after the
+         * first). */
+        assert(t1.first_ms >= ret && t1.first_ms <= back + 2000 + 3500 + 500);
+        assert(lb.service_requests <= srs + 1);
+    } else {
+        /* The user plane the update set up carries it: handed over within
+         * the spread, at the P-CSCF then or with its first retransmission
+         * (T1 500 ms) if it was handed over before the Accept; no Service
+         * Request, no wait for a release or T3540 (10 s). */
+        assert(t1.first_ms >= ret && t1.first_ms <= back + 2000 + 500 + 300);
+        assert(lb.service_requests == srs);
+    }
     assert(!strcmp(t0.call_id, t1.call_id) && t1.cseq == t0.cseq + 1 &&
            strcmp(t0.branch, t1.branch) != 0);
     /* Once: past another spread, nothing more. */
@@ -5715,8 +5775,22 @@ static void test_refresh_due_in_loss_sent_once_on_return(void)
         expect_levels_idle(&i);
         assert(i.access_outages == 1);
     }
+    if (!release)
+        assert(lb.service_requests == srs && lb.reg_updates == 1);
     sc_end(&lb);
+}
+
+static void test_refresh_due_in_loss_sent_once_on_return(void)
+{
+    refresh_due_in_loss(true);
     printf("  a refresh due in a loss is sent once at the return ok\n");
+}
+
+static void test_refresh_due_in_loss_core_keeps_connection(void)
+{
+    refresh_due_in_loss(false);
+    printf("  a refresh due in a loss leaves at the return on the user plane "
+           "the update set up, the connection kept ok\n");
 }
 
 /*
@@ -6376,6 +6450,7 @@ static const struct {
     IMS_TEST(test_disabled_ims_no_rearm),
     IMS_TEST(test_short_radio_loss_keeps_ims_registration),
     IMS_TEST(test_refresh_due_in_loss_sent_once_on_return),
+    IMS_TEST(test_refresh_due_in_loss_core_keeps_connection),
     IMS_TEST(test_binding_expired_in_loss_registers_initially),
     IMS_TEST(test_binding_expired_in_loss_ims_disabled_nothing_restored),
     IMS_TEST(test_pcscf_change_through_the_bridge_registers_initially),
@@ -6463,6 +6538,7 @@ int main(void)
     test_no_nas_from_ims();
     test_short_radio_loss_keeps_ims_registration();
     test_refresh_due_in_loss_sent_once_on_return();
+    test_refresh_due_in_loss_core_keeps_connection();
     test_binding_expired_in_loss_registers_initially();
     test_binding_expired_in_loss_ims_disabled_nothing_restored();
     test_pcscf_change_through_the_bridge_registers_initially();
