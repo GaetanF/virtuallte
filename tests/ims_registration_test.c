@@ -5791,7 +5791,7 @@ static void test_learn_write_failure_error_event_and_carried(void)
     capture_stderr(run_register_akav2_protected, &l, out, sizeof(out));
     assert(strstr(out, "[ERR][ims] IMS AKA: usim_state_io: AKAv2 learned for "
                        HOME_REALM " but not durable (pending, enforced in memory)"));
-    assert(reg.learn_failures == 1 && reg.n_learned_pending == 1);
+    assert(reg.learn_failures == 1 && !reg.akav2_held);
     /* Kept by the USIM state, pending: written with its next write. */
     assert(f.learn_pending && f.n_learned == 1);
     assert(reg.state == IMS_REG_REGISTERED);
@@ -5811,13 +5811,68 @@ static void test_learn_write_failure_ram_blocks_downgrade(void)
     fake_init_permissive(&f);
     f.learn_fails = USIM_ST_EXHAUSTED;
     register_akav2(&reg, &f, &ops, true);
-    fake_forget_aka(&f, NULL);
+    assert(f.n_learned == 0 && reg.akav2_held);
     /* The binding is lost; the next registration is offered AKAv1 only. */
     ims_reg_reset(&reg);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     assert(reg.akav1_selected == 0);
+}
+
+/* A learning the USIM state keeps, pending its write, is the state's
+ * alone: vlte usim aka-reset reaches it while the instance runs. */
+static void test_aka_reset_reaches_pending_learning(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge v1[1] = { ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(v1, 1);
+
+    fake_init_permissive(&f);
+    f.learn_fails = USIM_ST_IO;
+    register_akav2(&reg, &f, &ops, true);
+    assert(f.learn_pending && f.n_learned == 1);
+    fake_forget_aka(&f, HOME_REALM);    /* vlte usim aka-reset REALM */
+    ims_reg_reset(&reg);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV1 && reg.akav1_selected == 1);
+}
+
+/* A learning the USIM state could not keep at all: an ERROR says it is
+ * enforced by this instance only, until it restarts; a later durable
+ * learning hands it back to the state. */
+static void test_learning_not_kept_by_state(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct learn_run l = { &reg, &f, &ops };
+    struct ims_reg_request req;
+    struct ims_sip_challenge v2[1] = { ch_of(AKAV2, NULL) };
+    struct ims_reg_response r = challenges401(v2, 1), ok = response(200, 3600);
+    static char out[16384];
+
+    fake_init_permissive(&f);
+    f.learn_fails = USIM_ST_EXHAUSTED;
+    capture_stderr(run_register_akav2_protected, &l, out, sizeof(out));
+    assert(strstr(out, "[ERR][ims] IMS AKA: AKAv2 learned for " HOME_REALM
+                       " but not kept by the USIM state (enforced by this "
+                       "instance until it restarts)"));
+    assert(reg.akav2_held && reg.learn_failures == 1 && f.n_learned == 0);
+    f.learn_fails = 0;
+    ims_reg_reset(&reg);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    ok.sa_protected = true;
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(!reg.akav2_held && f.n_learned == 1);
 }
 
 /* A failed write forces nothing: no re-authentication, the binding stays
@@ -6098,6 +6153,8 @@ int main(void)
     test_aka_reset_clears_learned();
     test_learn_write_failure_error_event_and_carried();
     test_learn_write_failure_ram_blocks_downgrade();
+    test_aka_reset_reaches_pending_learning();
+    test_learning_not_kept_by_state();
     test_learn_write_failure_no_reauth_loop();
     test_crash_after_failed_learn_write_conservative();
     test_learned_query_without_state_refuses();

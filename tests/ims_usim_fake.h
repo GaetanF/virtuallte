@@ -17,7 +17,8 @@
  * accept that fails, a learning not durable), and every check, accept
  * and learning is recorded in order (the learned queries are counted).
  * The learned AKAv2 table is that of usim_state_learn_akav2(): an entry
- * whose write failed is kept, pending, and counts as learned.
+ * whose write failed (IO) is kept, pending, and counts as learned; one
+ * refused otherwise (its table full) is not kept.
  */
 
 #include <errno.h>
@@ -166,13 +167,15 @@ FAKE_FN int fake_learn_akav2(void *u, const char *impi, const char *realm)
     if (f->no_state) {
         rc = -ENODEV;
     } else {
-        if (fake_learned_find(f, impi, realm) < 0 && f->n_learned < FAKE_LEARNED) {
+        /* Kept when durable or pending its write (IO), as the state. */
+        if ((!f->learn_fails || f->learn_fails == USIM_ST_IO) &&
+            fake_learned_find(f, impi, realm) < 0 && f->n_learned < FAKE_LEARNED) {
             snprintf(f->learned[f->n_learned][0], sizeof(f->learned[0][0]), "%s", impi);
             snprintf(f->learned[f->n_learned][1], sizeof(f->learned[0][1]), "%s", realm);
             f->n_learned++;
         }
         rc = f->learn_fails;
-        f->learn_pending = rc != 0;
+        f->learn_pending = rc == USIM_ST_IO;
     }
     fake_log(f, FAKE_LEARN, rc);
     return rc;

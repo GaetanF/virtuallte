@@ -1060,10 +1060,8 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->random_ud = keep.random_ud;
     reg->usim = keep.usim;
     reg->rand_seen_refused = keep.rand_seen_refused;
-    /* A learning not yet durable stays enforced; the counters go on. */
-    memcpy(reg->learned_pending, keep.learned_pending,
-           sizeof(reg->learned_pending));
-    reg->n_learned_pending = keep.n_learned_pending;
+    /* A learning no state keeps stays enforced; the counters go on. */
+    reg->akav2_held = keep.akav2_held;
     reg->akav1_selected = keep.akav1_selected;
     reg->learn_failures = keep.learn_failures;
     /* The access is the radio's, not the session's. */
@@ -1343,26 +1341,16 @@ int ims_reg_select_challenge(const struct ims_sip_challenge *ch, int n,
                             why);
 }
 
-static bool learned_pending(const struct ims_registration *reg, const char *realm)
-{
-    for (unsigned i = 0; i < reg->n_learned_pending &&
-                         i < sizeof(reg->learned_pending) /
-                             sizeof(reg->learned_pending[0]); i++)
-        if (!strcmp(reg->learned_pending[i], realm))
-            return true;
-    return false;
-}
-
 /* 1 when AKAv2 was learned for the identity: its IMPI and its configured
  * home realm, never a realm a 401 names (realm= is no more authenticated
  * than algorithm=, a rewritten one must not escape what was learned).
- * The USIM state's table, or a learning still pending here; 0 when not,
- * < 0 when the USIM state cannot say. */
+ * The USIM state's table (pending writes included), or a learning no
+ * state kept, held here; 0 when not, < 0 when the USIM state cannot say. */
 static int akav2_learned(struct ims_registration *reg)
 {
     int r;
 
-    if (learned_pending(reg, reg->id.realm))
+    if (reg->akav2_held)
         return 1;
     if (!reg->usim || !reg->usim->akav2_learned)
         return -1;
@@ -1800,8 +1788,10 @@ int ims_reg_build_request(struct ims_registration *reg,
  * and only when that 2xx came over the security associations derived from
  * that AKA (the algorithm= of a challenge is not covered by its AUTN, and
  * a plaintext 2xx can be forged). Durable before it counts; when the
- * write fails, it is enforced all the same (here, and pending in the USIM
- * state's memory, written with its next write), and an ERROR says so.
+ * write fails, the USIM state keeps it pending in its memory (written with
+ * its next write; vlte usim aka-reset reaches it there). When the state
+ * keeps nothing (its table full, no state), this instance holds it until
+ * it restarts. Either way it is enforced, and an ERROR says so.
  */
 static void learn_from_success(struct ims_registration *reg,
                                const struct ims_reg_response *rsp)
@@ -1818,19 +1808,19 @@ static void learn_from_success(struct ims_registration *reg,
     rc = reg->usim && reg->usim->learn_akav2
          ? reg->usim->learn_akav2(reg->usim->u, reg->id.impi, realm) : -1;
     if (rc == 0) {
+        reg->akav2_held = false;
         LOG_INF(IMS, "IMS AKA: AKAv2 learned for %s", realm);
         return;
     }
     reg->learn_failures++;
-    if (!learned_pending(reg, realm) &&
-        reg->n_learned_pending < sizeof(reg->learned_pending) /
-                                 sizeof(reg->learned_pending[0])) {
-        snprintf(reg->learned_pending[reg->n_learned_pending],
-                 sizeof(reg->learned_pending[0]), "%s", realm);
-        reg->n_learned_pending++;
+    if (rc == USIM_ST_IO) {
+        LOG_ERR(IMS, "IMS AKA: usim_state_io: AKAv2 learned for %s but not "
+                "durable (pending, enforced in memory)", realm);
+        return;
     }
-    LOG_ERR(IMS, "IMS AKA: usim_state_io: AKAv2 learned for %s but not "
-            "durable (pending, enforced in memory)", realm);
+    reg->akav2_held = true;
+    LOG_ERR(IMS, "IMS AKA: AKAv2 learned for %s but not kept by the USIM "
+            "state (enforced by this instance until it restarts)", realm);
 }
 
 static enum ims_reg_event on_success(struct ims_registration *reg,

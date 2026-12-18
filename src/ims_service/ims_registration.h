@@ -298,10 +298,10 @@ struct ims_registration {
     /* The stored challenge was judged valid on its 401 and its 2xx not
      * received yet: that 2xx, protected, may teach AKAv2 for the realm. */
     bool challenge_fresh;
-    /* Realms learned here whose durable write failed: enforced all the
-     * same (pending in the USIM state's memory too). */
-    char learned_pending[4][128];
-    unsigned n_learned_pending;
+    /* AKAv2 learned for the identity but kept by no USIM state (refused
+     * by it, not even pending its write): enforced by this instance until
+     * it restarts, or until a later learning is durable. */
+    bool akav2_held;
     unsigned akav1_selected;            /* AKAv1-MD5 answers, each a WARN */
     unsigned learn_failures;            /* learned, not durable (ERROR) */
     enum ims_reg_auth_fail auth_fail;   /* the last challenge's verdict */
