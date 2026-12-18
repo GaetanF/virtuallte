@@ -17876,35 +17876,48 @@ static void test_back_update_status_covers_host_and_ims(void)
  * stays released. The connection fails then: update f names the IMS session
  * only, its PDU session status both.
  */
+/* Both sessions established, the connection released, IMS data alone
+ * brings it back (a service request whose Uplink data status names the IMS
+ * session): connected, the IMS user plane active, the host's released. */
+static void rig_ims_up_only(struct engine_rig *r, struct rig_sec *s,
+                            uint8_t *host, uint8_t *ims)
+{
+    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
+    uint8_t acc[16];
+    int an;
+
+    rig_init(r, "208010123456789");
+    *ims = rig_both_sessions_up(r, s);
+    *host = r->e.ctx.up.host_psi;
+    r->e.ctx.cfg.data.auto_reconnect = false;
+    rig_send_rrc_release(r);
+    assert(rig_pump(r, 3000, rrc_idle));
+    assert(up_released(&r->e.ctx.up, *host) &&
+           up_released(&r->e.ctx.up, *ims));
+    setups_wanted = r->setup_completes + 1;
+    assert(ue_engine_inject_ims_ip(&r->e, pkt, sizeof(pkt)) ==
+           UE_UP_UL_LATCHED);
+    (void)rig_settle(r);
+    assert(rig_pump(r, 5000, setups_reached));
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
+           r->e.ctx.sr_ul_data_psis == (1u << *ims));
+    an = nb_service_accept(acc, sizeof(acc), true,
+                           (uint16_t)((1u << *host) | (1u << *ims)));
+    assert(an > 0);
+    send_protected_settle(r, s, acc, (size_t)an);
+    assert(r->e.ctx.mm.procedure == UE_MM_PROC_IDLE && r->e.ctx.n1_connected);
+    assert(!up_released(&r->e.ctx.up, *ims) &&
+           up_released(&r->e.ctx.up, *host));
+}
+
 static void test_update_f_names_the_user_planes_active_at_failure(void)
 {
     static struct engine_rig r;
-    static const uint8_t pkt[20] = { 0x45, 0x00, 0x00, 0x14 };
     struct rig_sec s;
-    uint8_t val[256], acc[16], host, ims;
+    uint8_t val[256], host, ims;
     size_t vlen;
-    int an;
 
-    rig_init(&r, "208010123456789");
-    ims = rig_both_sessions_up(&r, &s);
-    host = r.e.ctx.up.host_psi;
-    r.e.ctx.cfg.data.auto_reconnect = false;
-    rig_send_rrc_release(&r);
-    assert(rig_pump(&r, 3000, rrc_idle));
-    assert(up_released(&r.e.ctx.up, host) && up_released(&r.e.ctx.up, ims));
-    setups_wanted = r.setup_completes + 1;
-    assert(ue_engine_inject_ims_ip(&r.e, pkt, sizeof(pkt)) == UE_UP_UL_LATCHED);
-    (void)rig_settle(&r);
-    assert(rig_pump(&r, 5000, setups_reached));
-    assert(r.e.ctx.mm.procedure == UE_MM_PROC_SERVICE_REQUEST &&
-           r.e.ctx.sr_ul_data_psis == (1u << ims));
-    an = nb_service_accept(acc, sizeof(acc), true,
-                           (uint16_t)((1u << host) | (1u << ims)));
-    assert(an > 0);
-    send_protected_settle(&r, &s, acc, (size_t)an);
-    assert(r.e.ctx.mm.procedure == UE_MM_PROC_IDLE && r.e.ctx.n1_connected);
-    assert(!up_released(&r.e.ctx.up, ims) && up_released(&r.e.ctx.up, host));
-
+    rig_ims_up_only(&r, &s, &host, &ims);
     rls_lose_cell(&r);
     assert(r.e.ctx.ll_failure_while_connected);
     assert(r.e.ctx.up_active_at_ll_failure == (1u << ims));
@@ -17935,9 +17948,9 @@ static void test_update_f_names_the_user_planes_active_at_failure(void)
  * others in its PDU session reactivation result (§5.5.1.3.4,
  * 24501.txt:8514): the host's set up, the IMS one's not. The host's data
  * path is ACTIVE; the IMS session stays released and its data asks for no
- * request on this connection (§5.6.1.4, the retry is the UE's to time,
- * 24501.txt:8521 NOTE 14); a user plane was set up, so T3540 does not run
- * (§5.3.1.3 b 6).
+ * request on this connection (the engine's reading of §5.6.1.4:
+ * not asked again until 5GMM-IDLE); a user plane was set up, so T3540 does
+ * not run (§5.3.1.3 b 3).
  */
 static void test_update_f_accept_reactivation_fails_for_one(void)
 {
@@ -18095,6 +18108,45 @@ static void test_update_f_names_once_and_survives_its_interruption(void)
 }
 
 /*
+ * Update f names the sessions with uplink user data pending as well as those
+ * whose user plane was active at the failure (24501.txt:8037, both halves).
+ * The IMS user plane active at the failure, the host's not (only
+ * NAS-established); host data latched once the update is decided, before
+ * its request leaves: the Uplink data status names both, and the Accept sets
+ * both up.
+ */
+static void test_update_f_names_the_latched_with_the_active(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256], host, ims;
+    size_t vlen;
+
+    rig_ims_up_only(&r, &s, &host, &ims);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << ims));
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_update_running));
+    assert(r.setup_requests == back_req0);
+    assert(host_ul_packet(&r) < 0);
+    assert(ue_up_ul_pending_psis(&r.e.ctx.up) == (1u << host));
+    assert(rig_pump(&r, 8000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  update f, host data latched, IMS user plane active: ul_status "
+           "0x%04x\n", (unsigned)back_ie_u16(val, vlen, 0x40));
+    assert((val[3] & 7) == 2);
+    assert(back_ie_u16(val, vlen, 0x40) == ((1 << host) | (1 << ims)));
+    back_update_accept_ra(&r, &s, (uint16_t)((1u << host) | (1u << ims)), 0);
+    assert(!up_released(&r.e.ctx.up, host) && !up_released(&r.e.ctx.up, ims));
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  update f names the latched session with the active one ok\n");
+}
+
+/*
  * A Reject of update f whose retry is the same update keeps what the failure
  * had active: the user planes were not set up in between, and the retry is
  * still the registration procedure for mobility after the "RRC Connection
@@ -18159,6 +18211,25 @@ static void test_update_f_rejected_22_retry_keeps_the_sessions(void)
 static void test_update_f_rejected_111_retry_keeps_the_sessions(void)
 {
     update_f_rejected_retry_keeps_the_sessions(111);
+}
+
+/* Radio off ends what a failure had active: the next registration after
+ * radio on is an initial one, and nothing is held for it. */
+static void test_radio_off_forgets_the_failure_sessions(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t psi;
+
+    psi = back_connected_ue(&r, &s);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << psi));
+    assert(ue_engine_set_radio(&r.e, false) == 0);
+    printf("  radio off after a failure: held 0x%04x\n",
+           (unsigned)r.e.ctx.up_active_at_ll_failure);
+    assert(r.e.ctx.up_active_at_ll_failure == 0);
+    rig_deinit(&r);
+    printf("  radio off forgets the user planes a failure read ok\n");
 }
 
 /*
@@ -27713,8 +27784,10 @@ static void run_early_tests(void)
     test_update_f_does_not_name_a_session_gone_in_loss();
     test_update_f_names_once_and_survives_its_interruption();
     test_periodic_update_never_names_the_failure_sessions();
+    test_update_f_names_the_latched_with_the_active();
     test_update_f_rejected_22_retry_keeps_the_sessions();
     test_update_f_rejected_111_retry_keeps_the_sessions();
+    test_radio_off_forgets_the_failure_sessions();
     test_recover_sr_names_the_user_planes_active_at_failure();
     test_trigger_m_update_carries_pdu_status();
     test_trigger_m_held_by_t3346_starts_on_paging();
@@ -28569,8 +28642,10 @@ static void run_f10_tests(void)
     test_update_f_does_not_name_a_session_gone_in_loss();
     test_update_f_names_once_and_survives_its_interruption();
     test_periodic_update_never_names_the_failure_sessions();
+    test_update_f_names_the_latched_with_the_active();
     test_update_f_rejected_22_retry_keeps_the_sessions();
     test_update_f_rejected_111_retry_keeps_the_sessions();
+    test_radio_off_forgets_the_failure_sessions();
     test_recover_sr_names_the_user_planes_active_at_failure();
     test_reactivation_failure_does_not_loop();
     test_t3540_local_release_renews_sti();
