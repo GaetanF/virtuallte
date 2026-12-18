@@ -8,8 +8,12 @@
  * thread, no I/O, no global mutable state.
  */
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include "ims_esp.h"
 #include "ims_ipsec_kdf.h"
+#include "ims_ipsec_ports.h"
 #include "ims_secagree.h"
 
 /*
@@ -18,5 +22,47 @@
  * included, maps to 0, which is no ESP suite (ims_esp_install refuses it).
  */
 enum ims_esp_suite ims_ipsec_suite_of(enum ims_sec_suite s);
+
+/*
+ * The UE's side of each Security-Client offer (TS 24.229 §5.1.1.2.1, and
+ * 24229a.txt:5498-5500 for a re-registration): fresh spi_uc, spi_us and
+ * port_uc for every offer, port_us kept.
+ *
+ * - SPIs: drawn in [256, 2^31 - 1] (the top bit of 32 random bits dropped;
+ *   1..255 are reserved, RFC 4303 §2.1, and a P-CSCF that prints SPIs as
+ *   signed numbers is never handed a negative one), drawn again while equal
+ *   to an SPI of a live set or to each other: at most 16 draws per SPI.
+ * - port_uc: from a random offset in [lo, hi], stepping up with wrap-around
+ *   to the first port that is not excluded (ims_ipsec_ports.h), not port_us
+ *   and not a port of a live set. The offset is 32 random bits modulo the
+ *   range's size.
+ * - port_us: chosen the same way at the first offer, then kept until
+ *   ims_ipsec_reset_ports() (a new IP address or a new P-CSCF).
+ */
+struct ims_ipsec_alloc {
+    uint16_t lo, hi;              /* [ims] ipsec_port_range */
+    uint16_t port_us;             /* 0 until the first offer, then kept */
+};
+
+/* rnd fills len bytes, 0 on success; NULL rnd draws from
+ * vlte_crypto_random. */
+typedef int (*ims_ipsec_rnd_fn)(void *ctx, uint8_t *buf, size_t len);
+
+void ims_ipsec_alloc_init(struct ims_ipsec_alloc *a, uint16_t lo, uint16_t hi);
+
+/*
+ * The local parameters of a new offer into *out. live, n_live: the local
+ * parameters of every set still alive or offered (old, new, offered); none
+ * of their SPIs or ports is handed out again. 0 on success, out passing
+ * ims_sec_local_valid(). -1 with *out zeroed and a left unchanged when an
+ * argument is NULL (live may be NULL when n_live is 0), a draw fails, an SPI
+ * keeps colliding, or no port is left.
+ */
+int ims_ipsec_alloc_local(struct ims_ipsec_alloc *a, ims_ipsec_rnd_fn rnd, void *ctx,
+                          const struct ims_sec_local *live, size_t n_live,
+                          struct ims_sec_local *out);
+
+/* port_us is chosen again at the next offer. */
+void ims_ipsec_reset_ports(struct ims_ipsec_alloc *a);
 
 #endif /* IMS_IPSEC_H */
