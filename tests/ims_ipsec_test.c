@@ -190,6 +190,26 @@ static void test_port_uc_unique_across_sets(void)
     printf("test_port_uc_unique_across_sets: ok\n");
 }
 
+/* After a reset, sets made with the old port_us may still be alive: the new
+ * port_us and port_uc are neither their port_uc nor their port_us. */
+static void test_ports_avoid_live_port_us_after_reset(void)
+{
+    static const struct ims_sec_local live[1] = { { 1000, 1001, 5151, 5150 } };
+    /* Offsets 0: port_us steps over 5150 (live port_us) and 5151 (live
+     * port_uc) to 5152; port_uc over those and port_us to 5153. */
+    static const uint32_t script[] = { 3000, 4000, 0, 0 };
+    struct rng r = { script, 4, 0, 0, 0, 0 };
+    struct ims_ipsec_alloc a;
+    struct ims_sec_local out;
+
+    ims_ipsec_alloc_init(&a, 5150, 5153);
+    a.port_us = 5150;
+    ims_ipsec_reset_ports(&a);
+    alloc_ok(&a, &r, live, 1, &out);
+    assert(out.port_us == 5152 && out.port_uc == 5153);
+    printf("test_ports_avoid_live_port_us_after_reset: ok\n");
+}
+
 /* port_us is picked at the first offer, then kept until a reset (new IP or
  * P-CSCF); port_uc changes with every offer. */
 static void test_port_us_kept_across_offers(void)
@@ -343,6 +363,7 @@ int main(void)
     test_spi_draws_bounded();
     test_port_uc_unique_across_sets();
     test_port_us_kept_across_offers();
+    test_ports_avoid_live_port_us_after_reset();
     test_excluded_ports_skipped();
     test_rng_failure_fails_closed();
     test_exhaustion_returns_error();

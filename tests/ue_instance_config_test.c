@@ -386,7 +386,10 @@ static void test_port_range_syntax(void)
     static const char *bad[] = { "5100", "5199-5100", "a-b", "", "-", "5100-",
                                  "-5199", "5100-5199x", "5100 - 5199x",
                                  "+5100-5199", "5100--5199", "0x10-0x20",
-                                 "5100-65536", "99999-100000" };
+                                 "5100-65536", "99999-100000",
+                                 /* Port 0 is no port: a range from 0 is
+                                  * refused even with room above it. */
+                                 "0-5199", "0-0", "00-5199" };
     struct ue_instance_config cfg;
     char text[128];
 
