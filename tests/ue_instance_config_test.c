@@ -426,6 +426,17 @@ static bool all_zero(const char *b, size_t n)
     return true;
 }
 
+/* What the loader's buffer held when the file was closed, just before the
+ * wipe: the file was read through it. */
+static bool g_key_seen_before_wipe;
+static unsigned g_wipe_observed;
+
+static void before_wipe(const char *buf, size_t cap)
+{
+    g_wipe_observed++;
+    g_key_seen_before_wipe = memmem(buf, cap, KEY_TEXT, sizeof(KEY_TEXT) - 1) != NULL;
+}
+
 static void check_buffer_wiped(const char *text, int want_rc)
 {
     char path[] = "/tmp/virtuallte-cfgbuf-test-XXXXXX";
@@ -439,10 +450,18 @@ static void check_buffer_wiped(const char *text, int want_rc)
     write_text(path, text);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     memset(buf, 0x5a, sizeof(buf));
+    g_wipe_observed = 0;
+    g_key_seen_before_wipe = false;
+    ue_instance_config_test_set_wipe_observer(before_wipe);
     rc = ue_instance_config_load_with_buffer(&cfg, path, buf, sizeof(buf),
                                              err, sizeof(err));
+    ue_instance_config_test_set_wipe_observer(NULL);
     unlink(path);
     assert(want_rc == 0 ? rc == 0 : rc < 0);
+    /* Read through the caller's buffer: the key text was in it. A buffer
+     * merely zeroed would pass the check below without it. */
+    assert(g_wipe_observed == 1);
+    assert(g_key_seen_before_wipe);
     if (memmem(buf, sizeof(buf), KEY_TEXT, sizeof(KEY_TEXT) - 1))
         printf("  the caller's buffer still holds the key text\n");
     assert(all_zero(buf, sizeof(buf)));

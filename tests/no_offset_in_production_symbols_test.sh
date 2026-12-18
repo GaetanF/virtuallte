@@ -1,7 +1,9 @@
 #!/bin/sh
 # The daemon carries none of the test seams: the advance of
 # ue_timers_now_ms() and the RLS heartbeat timeout setter exist only in test
-# builds (VLTE_TEST_HOOKS), nor the SIP transaction timers' override; nor
+# builds (VLTE_TEST_HOOKS), nor the SIP transaction timers' override, nor
+# the AKAv2 password hook (VLTE_TEST_HOOKS), nor the configuration loader's
+# buffer entry and wipe observer (-DUE_CONFIG_TESTING); nor
 # the USIM state's injected paths (S3-5d:
 # usim_test_* and the bridge's path setter exist only with
 # -DUSIM_STATE_TESTING, never in production), nor the test daemon's
@@ -60,7 +62,9 @@ fi
 for sym in ue_timers_test_advance_ms g_test_offset_ms \
            ue_ran_transport_test_set_hb_timeout \
            state_bridge_test_set_usim_paths g_usim_test_paths usim_test_ \
-           ims_sip_engine_test_set_timers; do
+           ims_sip_engine_test_set_timers \
+           ue_instance_config_test_ ue_instance_config_load_with_buffer \
+           ims_digest_test_; do
     n=$(printf '%s\n' "$syms" | grep -c "$sym" || true)
     if [ "$n" != 0 ]; then
         echo "FAIL $0: $bin has $n $sym symbol(s)"

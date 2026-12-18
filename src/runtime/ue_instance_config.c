@@ -486,6 +486,10 @@ static int resolve_sim_identity(struct ue_sim_profile *sim, const struct sim_key
  * it holds the file's text, K and OP included, so every exit closes the
  * stream, then wipes buf.
  */
+#ifdef UE_CONFIG_TESTING
+static void (*g_wipe_observer)(const char *buf, size_t cap);
+#endif
+
 static int load_file(struct ue_instance_config *cfg, const char *path,
                      char *err, size_t err_cap, struct load_scratch *sc,
                      char *buf, size_t cap)
@@ -911,6 +915,10 @@ fail:
     rc = -1;
 close:
     fclose(f);
+#ifdef UE_CONFIG_TESTING
+    if (g_wipe_observer)
+        g_wipe_observer(buf, cap);
+#endif
     secure_zero(buf, cap);
     if (rc < 0)
         return rc;
@@ -941,6 +949,11 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
 }
 
 #ifdef UE_CONFIG_TESTING
+void ue_instance_config_test_set_wipe_observer(void (*fn)(const char *buf, size_t cap))
+{
+    g_wipe_observer = fn;
+}
+
 int ue_instance_config_load_with_buffer(struct ue_instance_config *cfg,
                                         const char *path, char *buf, size_t cap,
                                         char *err, size_t err_cap)

@@ -223,6 +223,9 @@ int ue_instance_config_load_file(struct ue_instance_config *cfg, const char *pat
 int ue_instance_config_load_with_buffer(struct ue_instance_config *cfg,
                                         const char *path, char *buf, size_t cap,
                                         char *err, size_t err_cap);
+/* Test builds only: fn (NULL: none) sees the loader's buffer once the file
+ * is closed, just before the wipe. */
+void ue_instance_config_test_set_wipe_observer(void (*fn)(const char *buf, size_t cap));
 #endif
 /*
  * 0 if the SIM identity is coherent, else -1 with a reason in err (may be
