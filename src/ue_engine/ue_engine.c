@@ -4146,9 +4146,15 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /* MM handles the Reject: 24501.txt:5080 deletes the stored RAND
          * and RES*. */
         engine_auth_stored_forget(ctx);
-        /* The network ended the procedure: what the failure before it had
-         * active is not asked for by a later one. */
-        ctx->up_active_at_ll_failure = 0;
+        /* What the failure before an update f had active is kept: a Reject
+         * whose retry is that same update (#22 and T3346, the abnormal
+         * cases and T3511 or T3502, §5.5.1.3.5, §5.5.1.3.7) has not set
+         * those user planes up, and the retry still names them
+         * (24501.txt:8037). A Reject that ends the registration (the
+         * cause rows that deregister or release the sessions locally)
+         * leaves an initial registration next, which names none, and its
+         * Accept clears them; a session gone is not named
+         * (engine_build_initial_registration). */
         /* A plain one reaches here only before secure exchange
          * (engine_dl_processed), and not with #76, #78, #81 or #82: MM
          * handles it as §5.3.20.2 says. */

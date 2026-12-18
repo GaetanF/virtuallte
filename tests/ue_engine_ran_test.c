@@ -18095,6 +18095,73 @@ static void test_update_f_names_once_and_survives_its_interruption(void)
 }
 
 /*
+ * A Reject of update f whose retry is the same update keeps what the failure
+ * had active: the user planes were not set up in between, and the retry is
+ * still the registration procedure for mobility after the "RRC Connection
+ * failure" (§5.5.1.3.2 f, 24501.txt:8037). #22 with T3346: the update waits
+ * in 5GMM-REGISTERED.ATTEMPTING-REGISTRATION-UPDATE for T3346 (§5.5.1.3.5);
+ * #111, a cause of no row: the abnormal case d, the attempt counter set to
+ * 5 (§5.5.1.3.7, 24501.txt:9122-9123), the retry at T3502's expiry. The
+ * network releases the connection after the Reject. The retry names the
+ * session; its Accept sets the user plane up and spends what
+ * the failure read.
+ */
+static void update_f_rejected_retry_keeps_the_sessions(uint8_t cause)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t val[256], rej[16], psi;
+    size_t vlen;
+    int rl;
+
+    psi = back_connected_ue(&r, &s);
+    rls_lose_cell(&r);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << psi));
+    back_req0 = r.setup_requests;
+    setups_wanted = r.setup_completes + 1;
+    r.answer_hb = true;
+    assert(rig_pump(&r, 8000, back_setup_left));
+    assert(rig_pump(&r, 3000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    assert((val[3] & 7) == 2 && back_ie_u16(val, vlen, 0x40) == (1 << psi));
+    rl = nb_registration_reject(rej, sizeof(rej), cause,
+                                cause == 22 ? 0x21 : -1, -1);
+    assert(rl > 0);
+    send_protected_settle(&r, &s, rej, (size_t)rl);
+    assert(r.e.ctx.mm.state == UE_MM_REGISTERED_HOME &&
+           r.e.ctx.mm.procedure == UE_MM_PROC_IDLE);
+    assert(r.e.ctx.up_active_at_ll_failure == (1u << psi));
+    rig_send_rrc_release(&r);
+    assert(rig_pump(&r, 3000, rrc_idle));
+    setups_wanted = r.setup_completes + 1;
+    assert(rig_run_until(&r, 800000, 500, back_update_running));
+    assert(rig_pump(&r, 5000, setups_reached));
+    vlen = back_reg_request(&r, &s, val, sizeof(val));
+    printf("  update f rejected #%u, its retry: type %u ul_status 0x%04x\n",
+           (unsigned)cause, (unsigned)(val[3] & 7),
+           (unsigned)back_ie_u16(val, vlen, 0x40));
+    assert((val[3] & 7) == 2 && back_ie_u16(val, vlen, 0x40) == (1 << psi));
+    back_update_accept_ra(&r, &s, (uint16_t)(1u << psi), 0);
+    assert(!up_released(&r.e.ctx.up, psi));
+    assert(r.e.ctx.up_active_at_ll_failure == 0);
+
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  update f rejected #%u: the retry names the session ok\n",
+           (unsigned)cause);
+}
+
+static void test_update_f_rejected_22_retry_keeps_the_sessions(void)
+{
+    update_f_rejected_retry_keeps_the_sessions(22);
+}
+
+static void test_update_f_rejected_111_retry_keeps_the_sessions(void)
+{
+    update_f_rejected_retry_keeps_the_sessions(111);
+}
+
+/*
  * A periodic update (§5.5.1.3.2 b) carries no Uplink data status ("For all
  * cases except case b", 24501.txt:7941), whatever a failure left: the user
  * planes read at a failure are for its update f alone. A T3512 owed through
@@ -27585,6 +27652,8 @@ static void run_early_tests(void)
     test_update_f_does_not_name_a_session_gone_in_loss();
     test_update_f_names_once_and_survives_its_interruption();
     test_periodic_update_never_names_the_failure_sessions();
+    test_update_f_rejected_22_retry_keeps_the_sessions();
+    test_update_f_rejected_111_retry_keeps_the_sessions();
     test_trigger_m_update_carries_pdu_status();
     test_trigger_m_held_by_t3346_starts_on_paging();
     test_trigger_m_t3510_releases_n1_and_renews_sti();
@@ -28438,6 +28507,8 @@ static void run_f10_tests(void)
     test_update_f_does_not_name_a_session_gone_in_loss();
     test_update_f_names_once_and_survives_its_interruption();
     test_periodic_update_never_names_the_failure_sessions();
+    test_update_f_rejected_22_retry_keeps_the_sessions();
+    test_update_f_rejected_111_retry_keeps_the_sessions();
     test_reactivation_failure_does_not_loop();
     test_t3540_local_release_renews_sti();
 }
