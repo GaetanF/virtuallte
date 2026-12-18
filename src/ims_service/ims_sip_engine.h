@@ -148,9 +148,14 @@ void ims_sip_engine_destroy(struct ims_sip_engine *eng);
  */
 uint32_t ims_sip_engine_timer_f_ms(const struct ims_sip_engine *eng);
 /*
- * reg-await-auth, the lifetime of a temporary SA set (TS 24.229 table
- * 7.8.1, 24229a.txt:14132): 2 x Timer F (:14113), derived from the stack's
- * Timer F above, with no constant or configuration of its own.
+ * reg-await-auth, the lifetime of a temporary SA set: the UE uses "the
+ * value of the reg-await-auth timer" for it (TS 24.229, 24229a.txt:14132).
+ * Table 7.8.1 gives a value to the S-CSCF only (4 minutes, UE and P-CSCF
+ * "not applicable"), from its note "may take in the worst case as long as
+ * 2 times Timer F" with the IM CN subsystem's Timer F of 128 s
+ * (24229a.txt:14113). This UE applies that note to its own Timer F, a
+ * project rule rather than the table's value: 2 x the Timer F above,
+ * derived from the stack, with no constant or configuration of its own.
  */
 uint32_t ims_sip_engine_reg_await_auth_ms(const struct ims_sip_engine *eng);
 
