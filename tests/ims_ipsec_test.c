@@ -1616,9 +1616,9 @@ static enum ims_ipsec_reason challenge_v(struct ims_ipsec *ip, const char *const
                                   &nv);
 }
 
-/* Every refused 401 (steps 1 to 6) leaves every set as it was: while old
- * retires with a ringing INVITE on it, and while a temporary set waits for
- * its 200. */
+/* Every refused 401 (steps 1 to 6; step 7 is tested below) leaves every
+ * set as it was: while old retires with a ringing INVITE on it, and while
+ * a temporary set waits for its 200. */
 static void test_refused_challenge_keeps_every_set(void)
 {
     static const char *const bad[1] = { "ipsec-3gpp;;;=" };
@@ -1663,6 +1663,60 @@ static void test_refused_challenge_keeps_every_set(void)
     assert(set_of(r.ip, IMS_IPSEC_ROLE_NEXT).id == r.cur.id);
     reauth_done(&r);
     printf("test_refused_challenge_keeps_every_set: ok\n");
+}
+
+/* The P-CSCF's spi_pc or spi_ps equal to an SPI of a set held, inbound or
+ * outbound (33203.txt:1318: the P-CSCF picks SPIs no existing SA uses):
+ * refused with R_SPI_CLASH, every set kept; a 401 with fresh SPIs then
+ * passes. With cur alone, with cur and old, with cur and a temporary set. */
+static void test_server_spi_of_held_set_refused(void)
+{
+    char srv[256];
+    const char *v[1] = { srv };
+    struct reauth r;
+    struct sets_snap before, after;
+    struct ims_ipsec_status st;
+
+    for (int scen = 0; scen < 3; scen++) {
+        struct ims_ipsec_set_status held[2];
+        unsigned nh = 0;
+
+        reauth_setup(&r, 1);
+        if (scen == 0) {
+            ims_ipsec_on_reauth_failed(r.ip);       /* cur alone */
+        } else if (scen == 1) {
+            reauth_200(&r);                         /* cur and old */
+            offer(r.ip);
+        } else {
+            offer(r.ip);    /* cur and a temporary set, a new REGISTER */
+        }
+        ims_ipsec_get_status(r.ip, &st);
+        for (unsigned i = 0; i < st.n_sets; i++)
+            held[nh++] = st.sets[i];
+        before = snap(r.ip);
+        for (unsigned h = 0; h < nh; h++) {
+            const uint32_t spis[4] = { held[h].spi_uc, held[h].spi_us, held[h].spi_pc,
+                                       held[h].spi_ps };
+
+            for (unsigned k = 0; k < 4; k++) {
+                server_value(srv, sizeof(srv), CBC, spis[k], 9101, 6100, 6101);
+                assert(challenge_v(r.ip, v, 1, 3, 512, NOW0 + 2000) ==
+                       IMS_IPSEC_R_SPI_CLASH);
+                server_value(srv, sizeof(srv), CBC, 9100, spis[k], 6100, 6101);
+                assert(challenge_v(r.ip, v, 1, 3, 512, NOW0 + 2000) ==
+                       IMS_IPSEC_R_SPI_CLASH);
+            }
+        }
+        after = snap(r.ip);
+        assert(snap_eq(&before, &after));
+        ims_ipsec_get_status(r.ip, &st);
+        assert(st.reason == IMS_IPSEC_R_SPI_CLASH);
+        server_value(srv, sizeof(srv), CBC, 9100, 9101, 6100, 6101);
+        assert(challenge_v(r.ip, v, 1, 3, 512, NOW0 + 2000) == IMS_IPSEC_R_NONE);
+        reauth_done(&r);
+    }
+    assert(!strcmp(ims_ipsec_reason_name(IMS_IPSEC_R_SPI_CLASH), "spi-clash"));
+    printf("test_server_spi_of_held_set_refused: ok\n");
 }
 
 /* --- invariants ------------------------------------------------------------ */
@@ -1874,6 +1928,7 @@ int main(void)
     test_reaka_offer_avoids_both_sets();
     test_offer_avoids_temporary_set_spis();
     test_refused_challenge_keeps_every_set();
+    test_server_spi_of_held_set_refused();
     test_set_expiry_never_earlier();
     test_wipe_all_zeroes_keys();
     test_no_wake_without_deadline();

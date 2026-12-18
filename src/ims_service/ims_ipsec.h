@@ -126,7 +126,8 @@ enum ims_ipsec_reason { IMS_IPSEC_R_NONE, IMS_IPSEC_R_NO_SERVER,
     IMS_IPSEC_R_REJECTED_494, IMS_IPSEC_R_REJECTED_421,
     IMS_IPSEC_R_UNPROTECTED_OK, IMS_IPSEC_R_ICV_ON_REGISTER,
     IMS_IPSEC_R_TEMP_EXPIRED, IMS_IPSEC_R_NO_PORT, IMS_IPSEC_R_RAND_REUSED,
-    IMS_IPSEC_R_RETRANSMIT, IMS_IPSEC_R_STATE_IO, IMS_IPSEC_R_CRYPTO, IMS_IPSEC_R_SA_DEAD };
+    IMS_IPSEC_R_RETRANSMIT, IMS_IPSEC_R_STATE_IO, IMS_IPSEC_R_CRYPTO, IMS_IPSEC_R_SA_DEAD,
+    IMS_IPSEC_R_SPI_CLASH };
 
 /* A static name for a reason ("none", "no-server", ...). */
 const char *ims_ipsec_reason_name(enum ims_ipsec_reason r);
@@ -185,15 +186,18 @@ struct ims_ipsec_verdict { enum ims_sec_suite suite; char alg[24], ealg[24]; boo
  *  6. ims_secagree_select (highest q, then server order): R_NO_COMMON;
  *     the Security-Verify value (the server's values verbatim) into verify:
  *     R_BAD_SERVER if it does not fit;
- *  7. a previous temporary set (an incomplete authentication,
+ *  7. the chosen mechanism's spi_pc or spi_ps is an SPI of a set held,
+ *     inbound or outbound (the P-CSCF picks SPIs no existing SA uses,
+ *     33203.txt:1318; the kernel would refuse the second SA): R_SPI_CLASH;
+ *  8. a previous temporary set (an incomplete authentication,
  *     33203.txt:1561) and a retiring old set (at most two sets held) are
  *     deleted;
- *  8. the temporary set is installed from ck, ik with lifetime
+ *  9. the temporary set is installed from ck, ik with lifetime
  *     reg_await_auth_ms (24229a.txt:5470, :14132): R_CRYPTO if refused.
- * R_NONE on success. Returns 1 to 6 leave every set as it was. The copies of
+ * R_NONE on success. Returns 1 to 7 leave every set as it was. The copies of
  * CK and IK made here are wiped on every path.
  *
- * A second 401 refused at steps 2 to 6 while a temporary set exists still
+ * A second 401 refused at steps 2 to 7 while a temporary set exists still
  * ends the earlier authentication: one registration procedure at a time
  * (33203.txt:1561). The caller then calls ims_ipsec_on_reauth_failed to
  * delete that temporary set; this call does not, so that a refusal leaves

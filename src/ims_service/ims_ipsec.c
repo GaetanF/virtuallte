@@ -230,7 +230,7 @@ const char *ims_ipsec_reason_name(enum ims_ipsec_reason r)
         [IMS_IPSEC_R_TEMP_EXPIRED] = "temp-expired", [IMS_IPSEC_R_NO_PORT] = "no-port",
         [IMS_IPSEC_R_RAND_REUSED] = "rand-reused", [IMS_IPSEC_R_RETRANSMIT] = "retransmit",
         [IMS_IPSEC_R_STATE_IO] = "state-io", [IMS_IPSEC_R_CRYPTO] = "crypto",
-        [IMS_IPSEC_R_SA_DEAD] = "sa-dead",
+        [IMS_IPSEC_R_SA_DEAD] = "sa-dead", [IMS_IPSEC_R_SPI_CLASH] = "spi-clash",
     };
 
     return (unsigned)r < sizeof(N) / sizeof(N[0]) && N[r] ? N[r] : "?";
@@ -449,6 +449,12 @@ static const char *ealg_name(enum ims_sec_ealg e)
     }
 }
 
+static bool spi_held(const struct ipsec_set *h, uint32_t spi)
+{
+    return spi == h->local.spi_uc || spi == h->local.spi_us || spi == h->spi_pc ||
+           spi == h->spi_ps;
+}
+
 static enum ims_ipsec_reason refuse(struct ims_ipsec *ip, enum ims_ipsec_reason r)
 {
     ip->reason = r;
@@ -507,13 +513,21 @@ enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
         return refuse(ip, IMS_IPSEC_R_NO_COMMON);
     if (ims_secagree_verify_value(&list, verify, cap) < 0)
         return refuse(ip, IMS_IPSEC_R_BAD_SERVER);
-    /* 7. An earlier temporary set: one registration procedure at a time
+    /* 7. The P-CSCF's SPIs used by no SA held, inbound or outbound
+     * (33203.txt:1318). */
+    for (i = 0; i < 2; i++) {
+        const struct ipsec_set *h = &ip->s[i];
+
+        if (h->used && (spi_held(h, choice.spi_pc) || spi_held(h, choice.spi_ps)))
+            return refuse(ip, IMS_IPSEC_R_SPI_CLASH);
+    }
+    /* 8. An earlier temporary set: one registration procedure at a time
      * (33203.txt:1561). A retiring old set: at most two sets are held. */
     drop_set(ip, ip->next);
     drop_set(ip, ip->old);
     i = ip->s[0].used ? 1 : 0;
     s = &ip->s[i];
-    /* 8. The temporary set, lifetime reg-await-auth. */
+    /* 9. The temporary set, lifetime reg-await-auth. */
     memset(&p, 0, sizeof(p));
     p.suite = ims_ipsec_suite_of(choice.suite);
     memcpy(p.ck_im, ck, 16);
