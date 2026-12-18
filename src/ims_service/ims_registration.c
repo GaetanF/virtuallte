@@ -1506,6 +1506,15 @@ static int challenge_verdict(struct ims_registration *reg,
     st = reg->usim->accept ? reg->usim->accept(reg->usim->u, a.rand, a.sqn,
                                                false)
                            : -1;
+    if (st == USIM_ST_BASE) {
+        /* Fresh at check, not at accept: the same vector was used in
+         * between (by NAS). A challenge refused, not a state failure. */
+        reg->auth_fail = IMS_REG_AUTH_NOT_FRESH;
+        LOG_WRN(IMS, "IMS AKA: challenge no longer fresh when recorded "
+                "(used meanwhile), refused, not answered");
+        rc = CHALLENGE_UNANSWERABLE;
+        goto out;
+    }
     if (st != 0) {
         reg->auth_fail = st < 0 ? IMS_REG_AUTH_NO_STATE : IMS_REG_AUTH_STATE_IO;
         LOG_ERR(IMS, "IMS AKA: the USIM state was not recorded, challenge "

@@ -252,6 +252,8 @@ enum ims_reg_auth_fail {
     IMS_REG_AUTH_NO_STATE,      /* no USIM state: no answer */
     IMS_REG_AUTH_ROUNDS,        /* valid, but the attempt answered enough:
                                  * not recorded, no answer */
+    IMS_REG_AUTH_NOT_FRESH,     /* fresh at check, no longer when recorded
+                                 * (the vector used meanwhile): refused */
 };
 
 struct ims_registration {

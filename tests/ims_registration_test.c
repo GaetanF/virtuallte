@@ -4997,6 +4997,42 @@ static void test_ims_sequence_order(void)
     assert(ims_reg_build_request(&reg, &req) == -1);
 }
 
+struct base_run { struct ims_registration *reg; struct ims_reg_response *r;
+                  int ev; };
+
+static void run_base(void *ud)
+{
+    struct base_run *b = ud;
+
+    b->ev = ims_reg_on_response(b->reg, b->r, 0);
+}
+
+/* The challenge was fresh at check, no longer at accept (the same vector
+ * used meanwhile): refused as a challenge no longer fresh, not as a state
+ * failure; nothing answered, nothing keyed. */
+static void test_accept_not_fresh_is_a_refusal(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_response r = challenge(true);
+    struct base_run b = { &reg, &r, -1 };
+    static char out[8192];
+
+    seq_usim(&f, &ops);
+    f.accept_fails = USIM_ST_BASE;
+    start_on(&reg, &id, &ops);
+    capture_stderr(run_base, &b, out, sizeof(out));
+    assert(b.ev == IMS_REG_EV_FAILED);
+    assert(!strcmp(f.calls, "ca") && f.accepts == 0);
+    assert(reg.auth_fail == IMS_REG_AUTH_NOT_FRESH);
+    assert(strstr(out, "[WRN][ims] IMS AKA: challenge no longer fresh when "
+                       "recorded (used meanwhile), refused, not answered"));
+    assert(!strstr(out, "was not recorded"));
+    assert(!reg.challenge_accepted && bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
 static void test_accept_failure_sends_nothing(void)
 {
     struct ims_reg_identity id = identity();
@@ -6218,6 +6254,7 @@ int main(void)
     test_mac_failure_does_not_record_sqn();
     test_ims_sequence_order();
     test_accept_failure_sends_nothing();
+    test_accept_not_fresh_is_a_refusal();
     test_state_not_durable_sends_nothing();
     test_rand_seen_new_sqn_refused();
     test_no_usim_state_refuses_aka();
