@@ -540,6 +540,21 @@ bool ue_up_user_plane_set_up(const struct ue_up_ctx *up)
     return set_up;
 }
 
+uint16_t ue_up_active_psis(const struct ue_up_ctx *up)
+{
+    uint16_t psis = 0;
+
+    /* `released` is also written by the RLS thread, under the lock. */
+    if (!up)
+        return 0;
+    pthread_mutex_lock(up_lock_of(up));
+    for (int i = 1; i <= 15; i++)
+        if (up->sessions[i].used && !up->sessions[i].released)
+            psis |= (uint16_t)(1u << i);
+    pthread_mutex_unlock(up_lock_of(up));
+    return psis;
+}
+
 bool ue_up_host_path_available(const struct ue_up_ctx *up)
 {
     bool bound, active, idle;

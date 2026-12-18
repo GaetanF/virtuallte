@@ -361,6 +361,9 @@ void ue_up_ul_forget(struct ue_up_ctx *up, uint16_t psis);
 
 /* Some session's user plane is set up (one not released). */
 bool ue_up_user_plane_set_up(const struct ue_up_ctx *up);
+/* The sessions whose user plane is set up (established, not released), bit
+ * n = PSI n: what "user-plane resources active" is for 5GMM. */
+uint16_t ue_up_active_psis(const struct ue_up_ctx *up);
 
 /* The host's session has a user path now: bound and ACTIVE, or released by
  * the network in 5GMM-IDLE while the RAN link is up (a service request

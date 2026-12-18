@@ -269,6 +269,14 @@ struct ue_context {
      * §5.5.1.3.2 f, §5.6.1.1 i, j): what the return of coverage starts
      * reads it, once (engine_on_cell_back). */
     bool ll_failure_while_connected;
+    /* The PDU sessions whose user-plane resources were active when the
+     * connection failed while RRC was CONNECTED (bit n = PSI n), read before
+     * the failure released them: the update of §5.5.1.3.2 f names them in
+     * its Uplink data status (24501.txt:8037). A failure that interrupts
+     * that update adds its own (the retry is the same update); the update's
+     * Accept or Reject, a recovery by service request instead, and radio off
+     * clear it. */
+    uint16_t up_active_at_ll_failure;
     /* The service request that recovers the connection a failure took
      * (§5.6.1.1 i) was refused by a timer (T3346, T3525) or a forbidden
      * tracking area: it is asked again until it starts or is no longer the
