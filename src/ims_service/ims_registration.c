@@ -122,21 +122,69 @@ static bool equal_ct(const uint8_t *a, const uint8_t *b, size_t n)
 }
 
 /*
- * IMS AKA (RFC 3310, TS 33.203): nonce = base64(RAND || AUTN [|| server data]),
- * AUTN = SQN^AK || AMF || MAC-A. The digest password is RES.
- *
- * K, OPc and the Milenage outputs are wiped before every return. The crypto
- * diagnostic reads them in place, before the wipe: nothing is copied for it.
+ * What one AKA computation holds that is secret or secret-adjacent: the
+ * nonce bytes (RAND || AUTN), K, OPc, SQN (with SQN xor AK it gives AK) and
+ * the Milenage outputs. One object, wiped by aka_scratch_wipe() on every
+ * exit of the computation.
  */
-static int aka_res(const struct ims_reg_identity *id, const char *nonce,
-                   uint8_t res[8])
-{
-    uint8_t raw[128], k[16], opc[16], sqn[6], amf[2];
+struct aka_scratch {
+    uint8_t raw[128];
+    uint8_t k[16], opc[16];
+    uint8_t sqn[6], amf[2];
     struct ue_milenage_result r;
+};
+
+#ifdef VLTE_TEST_HOOKS
+static void (*g_scratch_observer)(const void *, size_t, bool, void *);
+static void *g_scratch_observer_ud;
+
+void ims_reg_test_set_scratch_observer(void (*fn)(const void *scratch,
+                                                  size_t len, bool wiped,
+                                                  void *ud),
+                                       void *ud)
+{
+    g_scratch_observer = fn;
+    g_scratch_observer_ud = ud;
+}
+#endif
+
+static void aka_scratch_wipe(struct aka_scratch *s)
+{
+#ifdef VLTE_TEST_HOOKS
+    if (g_scratch_observer)
+        g_scratch_observer(s, sizeof(*s), false, g_scratch_observer_ud);
+#endif
+    secure_zero(s, sizeof(*s));
+#ifdef VLTE_TEST_HOOKS
+    if (g_scratch_observer)
+        g_scratch_observer(s, sizeof(*s), true, g_scratch_observer_ud);
+#endif
+}
+
+/* What a challenge gives: RES, CK and IK, with the RAND and SQN it
+ * carried. Secret: the caller wipes it. */
+struct aka_out {
+    uint8_t res[8], ck[16], ik[16];
+    uint8_t rand[16], sqn[6];
+};
+
+/*
+ * IMS AKA (RFC 3310, TS 33.203): nonce = base64(RAND || AUTN [|| server data]),
+ * AUTN = SQN^AK || AMF || MAC-A. The digest password is RES; CK and IK are
+ * the keys of the security associations (TS 33.203 §6.1).
+ *
+ * `out` is filled only on success (0). The scratch is wiped before every
+ * return. The crypto diagnostic reads it in place, before the wipe: nothing
+ * is copied for it.
+ */
+static int aka_compute(const struct ims_reg_identity *id, const char *nonce,
+                       struct aka_out *out)
+{
+    struct aka_scratch s;
     int len, i, rc = -1;
 
-    memset(&r, 0, sizeof(r));
-    len = b64_decode(nonce, raw, sizeof(raw));
+    memset(&s, 0, sizeof(s));
+    len = b64_decode(nonce, s.raw, sizeof(s.raw));
     if (len < 32) {
         rc = -3;                            /* no RAND || AUTN in it */
         goto out;
@@ -144,31 +192,50 @@ static int aka_res(const struct ims_reg_identity *id, const char *nonce,
     LOG_CRYPTO("IMS-AKA challenge", "TS 33.203 6.1.1; RFC 3310 3.2",
                "nonce=base64(RAND||AUTN%s) RAND=%s AUTN=%s",
                len > 32 ? "||server data" : "",
-               LOG_HEX(raw, 16), LOG_HEX(raw + 16, 16));
-    if (parse_hex(id->k, k, 16) || parse_hex(id->opc, opc, 16))
+               LOG_HEX(s.raw, 16), LOG_HEX(s.raw + 16, 16));
+    if (parse_hex(id->k, s.k, 16) || parse_hex(id->opc, s.opc, 16))
         goto out;
-    memcpy(amf, raw + 16 + 6, 2);           /* AMF as sent in AUTN */
-    memset(sqn, 0, sizeof(sqn));
-    if (ue_milenage_compute(opc, k, raw, sqn, amf, &r) < 0)
+    memcpy(s.amf, s.raw + 16 + 6, 2);       /* AMF as sent in AUTN */
+    if (ue_milenage_compute(s.opc, s.k, s.raw, s.sqn, s.amf, &s.r) < 0)
         goto out;
     for (i = 0; i < 6; i++)
-        sqn[i] = raw[16 + i] ^ r.ak[i];
-    if (ue_milenage_compute(opc, k, raw, sqn, amf, &r) < 0)
+        s.sqn[i] = s.raw[16 + i] ^ s.r.ak[i];
+    if (ue_milenage_compute(s.opc, s.k, s.raw, s.sqn, s.amf, &s.r) < 0)
         goto out;
     /* Logged before the MAC check: a MAC failure is when it is needed. */
     if (log_crypto_enabled())
-        ue_milenage_log_crypto(k, opc, id->opc_from_op, raw, raw + 16, amf, &r);
-    if (!equal_ct(r.mac_a, raw + 16 + 8, 8)) {
+        ue_milenage_log_crypto(s.k, s.opc, id->opc_from_op, s.raw,
+                               s.raw + 16, s.amf, &s.r);
+    if (!equal_ct(s.r.mac_a, s.raw + 16 + 8, 8)) {
         rc = -2;                            /* network not authenticated */
         goto out;
     }
-    memcpy(res, r.res, 8);
+    memcpy(out->res, s.r.res, sizeof(out->res));
+    memcpy(out->ck, s.r.ck, sizeof(out->ck));
+    memcpy(out->ik, s.r.ik, sizeof(out->ik));
+    memcpy(out->rand, s.raw, sizeof(out->rand));
+    memcpy(out->sqn, s.sqn, sizeof(out->sqn));
     rc = 0;
 out:
-    secure_zero(k, sizeof(k));
-    secure_zero(opc, sizeof(opc));
-    secure_zero(&r, sizeof(r));
+    aka_scratch_wipe(&s);
     return rc;
+}
+
+void ims_reg_wipe_aka(struct ims_registration *reg)
+{
+    secure_zero(&reg->aka, sizeof(reg->aka));
+}
+
+int ims_reg_take_aka_keys(struct ims_registration *reg, uint8_t ck[16],
+                          uint8_t ik[16], uint8_t rand[16])
+{
+    if (!reg->aka.valid)
+        return -1;
+    memcpy(ck, reg->aka.ck, 16);
+    memcpy(ik, reg->aka.ik, 16);
+    memcpy(rand, reg->aka.rand, 16);
+    ims_reg_wipe_aka(reg);
+    return 0;
 }
 
 #ifdef VLTE_TEST_HOOKS
@@ -383,6 +450,7 @@ static void forget_binding(struct ims_registration *reg)
     reg->keep_binding = false;
     reg->refresh_at_ms = 0;
     reg->have_challenge = false;
+    ims_reg_wipe_aka(reg);
     reg->n_service_routes = 0;
     reg->n_paths = 0;
     forget_public_ids(reg);
@@ -639,6 +707,7 @@ static int new_binding(struct ims_registration *reg)
     snprintf(reg->call_id, sizeof(reg->call_id), "%s@virtuallte", rnd);
     reg->cseq = 0;
     reg->have_challenge = false;
+    ims_reg_wipe_aka(reg);
     reg->challenge_refused = false;
     reg->nc = 0;
     reg->auth_rounds = 0;
@@ -966,7 +1035,9 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->random_ud = keep.random_ud;
     /* The access is the radio's, not the session's. */
     reg->access = keep.access;
-    secure_zero(&keep.id, sizeof(keep.id));
+    /* The copy held the identity and the AKA keys: none of it outlives
+     * the reset (the new registration holds no keys). */
+    secure_zero(&keep, sizeof(keep));
 }
 
 void ims_reg_set_max_refresh(struct ims_registration *reg, uint32_t seconds)
@@ -1117,6 +1188,7 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
     (void)now_ms;
     reg->due = false;
     reg->rereg_in_flight = false;
+    ims_reg_wipe_aka(reg);
     /* The binding kept for its replacement is still the one in use: it is
      * removed too. Expires 0 removes a contact's binding whatever the
      * Call-ID (RFC 3261 §10.3, rfc3261.txt:3647-3653): the current one is
@@ -1151,21 +1223,28 @@ enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE };
  * TS 24.229 §5.1.1.5.1 (24229a.txt:5462-5464): RAND and AUTN extracted,
  * the MAC checked. INVALID: the network is not authenticated (the MAC
  * does not verify, or the nonce holds no RAND || AUTN); UNANSWERABLE: an
- * algorithm the UE does not support, or SIM keys it cannot use. RES is
- * computed and wiped at once; the answer computes it again.
+ * algorithm the UE does not support, or SIM keys it cannot use. VALID:
+ * CK and IK are kept in reg->aka (ims_reg_take_aka_keys); RES is wiped at
+ * once, the answer computes it again.
  */
-static int challenge_verdict(const struct ims_registration *reg,
+static int challenge_verdict(struct ims_registration *reg,
                              const struct ims_sip_challenge *c)
 {
-    uint8_t res[8];
+    struct aka_out a;
     int rc;
 
     if (strcasecmp(c->algorithm, "AKAv1-MD5") && strcasecmp(c->algorithm, "MD5")) {
         LOG_WRN(IMS, "IMS REGISTER: unsupported algorithm %s", c->algorithm);
         return CHALLENGE_UNANSWERABLE;
     }
-    rc = aka_res(&reg->id, c->nonce, res);
-    secure_zero(res, sizeof(res));
+    rc = aka_compute(&reg->id, c->nonce, &a);
+    if (rc == 0) {
+        reg->aka.valid = true;
+        memcpy(reg->aka.rand, a.rand, sizeof(reg->aka.rand));
+        memcpy(reg->aka.ck, a.ck, sizeof(reg->aka.ck));
+        memcpy(reg->aka.ik, a.ik, sizeof(reg->aka.ik));
+    }
+    secure_zero(&a, sizeof(a));
     if (rc == 0)
         return CHALLENGE_VALID;
     if (rc == -2) {
@@ -1185,7 +1264,7 @@ static int build_authorization(struct ims_registration *reg, char *out,
 {
     const struct ims_sip_challenge *c = &reg->challenge;
     char response[33], cnonce[17], qop_part[96], opaque_part[160];
-    uint8_t res[8];
+    struct aka_out a;
     const char *password;
     size_t password_len;
     char nc[9];
@@ -1216,7 +1295,8 @@ static int build_authorization(struct ims_registration *reg, char *out,
     }
     /* AKAv1-MD5 is MD5 digest with RES as the password. Plain "MD5" from lab
      * cores is answered the same way, as the L0 engine did. */
-    rc = aka_res(&reg->id, c->nonce, res);
+    memset(&a, 0, sizeof(a));
+    rc = aka_compute(&reg->id, c->nonce, &a);
     if (rc == -2) {
         LOG_WRN(IMS, "IMS AKA: MAC mismatch, network not authenticated");
         rc = -1;
@@ -1227,8 +1307,8 @@ static int build_authorization(struct ims_registration *reg, char *out,
         rc = -1;
         goto out;
     }
-    password = (const char *)res;
-    password_len = sizeof(res);
+    password = (const char *)a.res;
+    password_len = sizeof(a.res);
 
     /* RFC 2617 §3.2.2: a cnonce only with qop. */
     if (c->qop_auth && random_hex(cnonce, sizeof(cnonce), 8) != 0) {
@@ -1269,8 +1349,9 @@ static int build_authorization(struct ims_registration *reg, char *out,
                   c->algorithm, qop_part, opaque_part);
     rc = (rc > 0 && (size_t)rc < cap) ? 0 : -1;
 out:
-    /* RES is the digest password: wiped on every path, success included. */
-    secure_zero(res, sizeof(res));
+    /* RES is the digest password: wiped on every path, success included,
+     * with the CK, IK and SQN computed beside it. */
+    secure_zero(&a, sizeof(a));
     return rc;
 }
 
@@ -1278,6 +1359,7 @@ int ims_reg_build_request(struct ims_registration *reg,
                           struct ims_reg_request *out)
 {
     size_t n = 0;
+    int rc;
 
     if (reg->state != IMS_REG_REGISTERING && reg->state != IMS_REG_REFRESHING &&
         reg->state != IMS_REG_DEREGISTERING)
@@ -1293,8 +1375,13 @@ int ims_reg_build_request(struct ims_registration *reg,
     snprintf(out->allow, sizeof(out->allow), "%s",
              reg->id.mmtel ? "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, OPTIONS"
                            : "MESSAGE");
-    if (build_authorization(reg, out->authorization, sizeof(out->authorization),
-                            out->request_uri) != 0)
+    /* The keys of the challenge this REGISTER answers go once it is built
+     * (built or not): whoever derives the security associations from them
+     * has taken them before (ims_reg_take_aka_keys). */
+    rc = build_authorization(reg, out->authorization, sizeof(out->authorization),
+                             out->request_uri);
+    ims_reg_wipe_aka(reg);
+    if (rc != 0)
         return -1;
 
     out->headers[n++] = (struct ims_sip_header){ "Authorization", out->authorization };
@@ -1324,6 +1411,9 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     uint32_t lead;
     int i;
 
+    /* A final answer: the keys of a challenge never outlive it (taken, or
+     * wiped when its REGISTER was built). */
+    ims_reg_wipe_aka(reg);
     /* A refreshed binding ends a run of network deactivations. */
     if (reg->state == IMS_REG_REFRESHING)
         reg->net_rereg_streak = 0;
@@ -1523,6 +1613,9 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     if (rsp->status >= 200 && rsp->status < 300)
         return on_success(reg, rsp, now_ms);
 
+    /* Whatever this answer is, the keys of an earlier challenge are no
+     * longer the ones to use: a new challenge replaces them. */
+    ims_reg_wipe_aka(reg);
     if (rsp->status == 401 && rsp->has_challenge) {
         int v = challenge_verdict(reg, &rsp->challenge);
 
@@ -1716,6 +1809,9 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
 enum ims_reg_event ims_reg_on_local_failure(struct ims_registration *reg,
                                             uint64_t now_ms)
 {
+    /* The REGISTER was built (its keys gone then); nothing of an AKA is
+     * kept for the next try. */
+    ims_reg_wipe_aka(reg);
     switch (reg->state) {
     case IMS_REG_REFRESHING:
         /* The binding stays valid: the refresh is due again after the
@@ -1906,6 +2002,7 @@ static void binding_expired(struct ims_registration *reg, uint64_t now_ms)
             : reg->due ? "its refresh waiting for the access"
                        : "not refreshed");
     memset(&reg->loss, 0, sizeof(reg->loss));
+    ims_reg_wipe_aka(reg);
     reg->loss.reason = IMS_REG_LOSS_EXPIRED;
     reg->loss.binding = reg->binding;
     reg->keep_binding = false;
@@ -2053,6 +2150,7 @@ uint64_t ims_reg_return_release_at(struct ims_registration *reg,
 enum ims_reg_event ims_reg_attempt_blocked(struct ims_registration *reg,
                                            uint64_t now_ms)
 {
+    ims_reg_wipe_aka(reg);
     switch (reg->state) {
     case IMS_REG_REFRESHING:
         reg->state = IMS_REG_REGISTERED;

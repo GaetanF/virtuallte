@@ -4391,8 +4391,252 @@ static void test_shorten(void)
     printf("test_shorten: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* CK and IK kept for the security associations                              */
+/* ------------------------------------------------------------------------ */
+
+/* TS 35.208 test set 1, the keys of challenge(): CK, IK and its RAND. */
+static const uint8_t TS1_CK[16] = {0xb4,0x0b,0xa9,0xa3,0xc5,0x8b,0x2a,0x05,
+                                   0xbb,0xf0,0xd9,0x87,0xb2,0x1b,0xf8,0xcb};
+static const uint8_t TS1_IK[16] = {0xf7,0x69,0xbc,0xd7,0x51,0x04,0x46,0x04,
+                                   0x12,0x76,0x72,0x71,0x1c,0x6d,0x34,0x41};
+static const uint8_t TS1_RAND[16] = {0x23,0x55,0x3c,0xbe,0x96,0x37,0xa8,0x9d,
+                                     0x21,0x8a,0xe6,0x4d,0xae,0x47,0xbf,0x35};
+
+static bool bytes_zero(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+
+    for (size_t i = 0; i < n; i++)
+        if (b[i])
+            return false;
+    return true;
+}
+
+/* A registration that received challenge(true) in answer to its initial
+ * REGISTER (judged valid, its answer not built yet). */
+static void challenged(struct ims_registration *reg,
+                       const struct ims_reg_identity *id)
+{
+    struct ims_reg_response r = challenge(true);
+
+    ims_reg_init(reg, id);
+    assert(ims_reg_start(reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(reg, &r, 0) == IMS_REG_EV_SEND);
+}
+
+static void test_ck_ik_retained_after_challenge(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    uint8_t ck[16], ik[16], rnd[16];
+
+    challenged(&reg, &id);
+    assert(reg.aka.valid);
+    assert(ims_reg_take_aka_keys(&reg, ck, ik, rnd) == 0);
+    assert(!memcmp(ck, TS1_CK, 16));
+    assert(!memcmp(ik, TS1_IK, 16));
+    assert(!memcmp(rnd, TS1_RAND, 16));
+}
+
+static void test_ck_ik_wiped_after_take(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    uint8_t ck[16], ik[16], rnd[16];
+
+    challenged(&reg, &id);
+    assert(ims_reg_take_aka_keys(&reg, ck, ik, rnd) == 0);
+    memset(ck, 0x5a, 16);
+    assert(ims_reg_take_aka_keys(&reg, ck, ik, rnd) == -1);
+    assert(ck[0] == 0x5a);                  /* nothing copied out */
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
+static void test_ck_ik_wiped_on_backoff(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_response forbidden = response(403, 0);
+
+    challenged(&reg, &id);
+    assert(!bytes_zero(&reg.aka, sizeof(reg.aka)));
+    assert(ims_reg_on_response(&reg, &forbidden, 0) == IMS_REG_EV_FAILED);
+    assert(reg.state == IMS_REG_BACKOFF);
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
+/* The binding lost while a refresh's challenge waits for its answer (a
+ * request of that binding ended on Timer F): no binding, no keys. */
+static void test_ck_ik_wiped_on_binding_loss(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response ok = response(200, 3600), r = challenge(true);
+    struct ims_reg_loss why = { .reason = IMS_REG_LOSS_TIMEOUT };
+
+    challenged(&reg, &id);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(reg.aka.valid);
+    why.binding = ims_reg_binding(&reg);
+    assert(why.binding != 0);
+    assert(ims_reg_invalidate(&reg, &why, reg.refresh_at_ms) == IMS_REG_EV_FAILED);
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
+static void test_ck_ik_wiped_on_new_binding(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+
+    challenged(&reg, &id);
+    assert(!bytes_zero(&reg.aka, sizeof(reg.aka)));
+    /* A new initial registration (new Call-ID) before the answer left. */
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
+static void test_ck_ik_wiped_on_deregistered(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response ok = response(200, 3600), gone = response(200, 0);
+    struct ims_reg_response r = challenge(true);
+
+    challenged(&reg, &id);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    /* The de-registration is challenged: the keys of that challenge are
+     * held until the network's final answer removes the binding. */
+    assert(ims_reg_stop(&reg, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.aka.valid);
+    assert(ims_reg_on_response(&reg, &gone, 0) == IMS_REG_EV_DEREGISTERED);
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
+/* Nothing takes the keys when no security association is set up: they go
+ * as soon as the REGISTER answering their challenge is built. */
+static void test_ck_ik_wiped_after_authorised_register_when_disabled(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+
+    challenged(&reg, &id);
+    assert(reg.aka.valid);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "response=\"") &&
+           !strstr(req.authorization, "response=\"\""));
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
+static void test_ck_ik_wiped_on_reset(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+
+    challenged(&reg, &id);
+    assert(!bytes_zero(&reg.aka, sizeof(reg.aka)));
+    ims_reg_reset(&reg);
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
+/* A refused challenge (its MAC does not verify) gives no keys. */
+static void test_ck_ik_none_for_refused_challenge(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_response bad = challenge(true);
+    uint8_t ck[16], ik[16], rnd[16];
+
+    bad.challenge.nonce[10] ^= 0x01;        /* RAND changed: MAC mismatch */
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_refused);
+    assert(ims_reg_take_aka_keys(&reg, ck, ik, rnd) == -1);
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
+struct scratch_seen {
+    unsigned before, after;
+    bool before_held_k;     /* the scratch held K when the wipe came */
+    bool after_zero;        /* every wipe left it all zero */
+};
+
+static void scratch_watch(const void *s, size_t n, bool wiped, void *ud)
+{
+    static const uint8_t k[16] = {0x46,0x5b,0x5c,0xe8,0xb1,0x99,0xb4,0x9f,
+                                  0xaa,0x5f,0x0a,0x2e,0xe2,0x38,0xa6,0xbc};
+    struct scratch_seen *seen = ud;
+    const uint8_t *b = s;
+
+    if (!wiped) {
+        seen->before++;
+        for (size_t i = 0; i + 16 <= n; i++)
+            if (!memcmp(b + i, k, 16))
+                seen->before_held_k = true;
+        return;
+    }
+    seen->after++;
+    if (!bytes_zero(s, n))
+        seen->after_zero = false;
+}
+
+/*
+ * The AKA computation keeps the nonce bytes, K, OPc, SQN and the Milenage
+ * outputs in one scratch, wiped on every exit: a valid challenge (judged,
+ * then answered), a MAC failure, a nonce without RAND || AUTN.
+ */
+static void test_aka_res_wipes_sqn_and_raw(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response bad = challenge(true), shorty = challenge(true);
+    struct scratch_seen seen = { .after_zero = true };
+
+    ims_reg_test_set_scratch_observer(scratch_watch, &seen);
+    challenged(&reg, &id);                     /* judged: one computation */
+    assert(seen.before == 1 && seen.after == 1 && seen.before_held_k);
+    assert(ims_reg_build_request(&reg, &req) == 0);   /* answered: one more */
+    assert(seen.before == 2 && seen.after == 2);
+
+    bad.challenge.nonce[10] ^= 0x01;
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
+    assert(seen.before == 3 && seen.after == 3);
+
+    snprintf(shorty.challenge.nonce, sizeof(shorty.challenge.nonce), "AAAA");
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    (void)ims_reg_on_response(&reg, &shorty, 0);
+    assert(seen.before == 4 && seen.after == 4);
+    assert(seen.after_zero);
+    ims_reg_test_set_scratch_observer(NULL, NULL);
+}
+
 int main(void)
 {
+    test_ck_ik_retained_after_challenge();
+    test_ck_ik_wiped_after_take();
+    test_ck_ik_wiped_on_backoff();
+    test_ck_ik_wiped_on_new_binding();
+    test_ck_ik_wiped_on_binding_loss();
+    test_ck_ik_wiped_on_deregistered();
+    test_ck_ik_wiped_after_authorised_register_when_disabled();
+    test_ck_ik_wiped_on_reset();
+    test_ck_ik_none_for_refused_challenge();
+    test_aka_res_wipes_sqn_and_raw();
     test_network_removed();
     test_shorten();
     test_retry_after_bar_survives_recycle();

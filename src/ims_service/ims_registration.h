@@ -173,6 +173,17 @@ struct ims_reg_bar {
     uint64_t until_ms;
 };
 
+/*
+ * The keys of the challenge judged valid last (TS 33.203 §6.1: CK and IK
+ * computed from its RAND), held only until the security association keys
+ * are derived from them; secret. Worker-only.
+ */
+struct ims_aka_vec {
+    bool valid;
+    uint8_t rand[16];         /* public, kept for the fresh-RAND guard */
+    uint8_t ck[16], ik[16];
+};
+
 struct ims_registration {
     struct ims_reg_identity id;
     enum ims_reg_state state;
@@ -199,6 +210,9 @@ struct ims_registration {
     uint32_t nc;
     int auth_rounds;             /* valid challenges answered in this attempt */
     int invalid_challenges;      /* refused challenges in a row */
+    /* CK and IK of the last valid challenge (see ims_reg_take_aka_keys):
+     * wiped on every exit, and once the REGISTER answering it is built. */
+    struct ims_aka_vec aka;
 
     uint32_t granted_expires;
     /* When the binding of the last 2xx ends (0: no binding, or its expiry
@@ -427,6 +441,32 @@ void ims_reg_reset(struct ims_registration *reg);
  * (a binding kept while its replacement waits or runs included: the caller
  * gives up a REGISTER in flight first). */
 enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms);
+
+/*
+ * CK, IK and RAND of the challenge judged valid last, copied out, then
+ * wiped from the registration: 0, or -1 when none is held (none judged
+ * valid, already taken, or wiped). The keys are wiped on every exit of
+ * the attempt (back-off, a new binding, a de-registration, a reset, a new
+ * challenge) and once the REGISTER answering their challenge is built:
+ * whoever derives the security associations from them takes them before.
+ */
+int ims_reg_take_aka_keys(struct ims_registration *reg, uint8_t ck[16],
+                          uint8_t ik[16], uint8_t rand[16]);
+/* Wipes the held CK and IK (and their RAND). */
+void ims_reg_wipe_aka(struct ims_registration *reg);
+
+#ifdef VLTE_TEST_HOOKS
+/*
+ * Test builds only: fn sees the AKA computation's scratch (nonce bytes, K,
+ * OPc, SQN, the Milenage outputs) when it is wiped, on every exit of the
+ * computation: once just before the wipe (wiped false), once after (true).
+ * NULL: no observer.
+ */
+void ims_reg_test_set_scratch_observer(void (*fn)(const void *scratch,
+                                                  size_t len, bool wiped,
+                                                  void *ud),
+                                       void *ud);
+#endif
 
 /* Build the request for the current state. Returns 0 on success. */
 int ims_reg_build_request(struct ims_registration *reg,
