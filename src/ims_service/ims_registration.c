@@ -1540,12 +1540,6 @@ out:
     return rc;
 }
 
-/*
- * SQN out of range (TS 24.229 §5.1.1.5.3, 24229a.txt:5495-5496): "auts",
- * and a "response" computed with the empty password, as RFC 3310 §3.4
- * asks once auts is present (rfc3310.txt:404-409). The AUTS is wiped with
- * the keys once the REGISTER is built.
- */
 static enum ims_digest_alg digest_alg(enum ims_reg_aka_alg a)
 {
     return a == IMS_REG_ALG_AKAV2 ? IMS_DIGEST_AKAV2_SHA256 :
@@ -1553,6 +1547,15 @@ static enum ims_digest_alg digest_alg(enum ims_reg_aka_alg a)
            IMS_DIGEST_AKAV1_MD5;
 }
 
+/*
+ * SQN out of range (TS 24.229 §5.1.1.5.3, 24229a.txt:5495-5496): "auts",
+ * and a "response" computed with the empty password, as RFC 3310 §3.4
+ * asks once auts is present (rfc3310.txt:404-409). The AUTS, computed by
+ * the verdict, stays in reg->auts until the next challenge is judged or
+ * a de-REGISTER ends (a REGISTER built again for this one carries it
+ * again); building the REGISTER does not wipe it. It is sent in clear:
+ * not key material.
+ */
 static int build_resync(struct ims_registration *reg, char *out, size_t cap,
                         const char *uri)
 {
