@@ -306,6 +306,16 @@ static void test_ims_ipsec_keys(void)
 }
 
 /* [ims] ipsec_port_range: the UE's protected ports (design §5.2). */
+/* reg-await-auth is derived from the SIP stack's Timer F: no key sets it. */
+static void test_reg_await_auth_no_config_key(void)
+{
+    struct ue_instance_config cfg;
+
+    assert(load_snippet(&cfg, "[ims]\nipsec_reg_await_auth_s=64\n") != 0);
+    assert(strstr(g_err, "[ims] ipsec_reg_await_auth_s: unknown key"));
+    printf("test_reg_await_auth_no_config_key: ok\n");
+}
+
 static void test_port_range_default(void)
 {
     struct ue_instance_config cfg;
@@ -1072,6 +1082,7 @@ int main(void)
     test_voice();
     test_ims_ipsec_keys();
     test_port_range_default();
+    test_reg_await_auth_no_config_key();
     test_port_range_too_small();
     test_port_range_only_excluded();
     test_port_range_media_overlap_ok_if_room();

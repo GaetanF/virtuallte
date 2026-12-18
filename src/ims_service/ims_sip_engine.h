@@ -139,6 +139,21 @@ typedef void (*ims_sip_engine_req_cb)(void *user_data,
 int ims_sip_engine_create(struct ims_sip_engine **out);
 void ims_sip_engine_destroy(struct ims_sip_engine *eng);
 
+/*
+ * Timer F, as the stack applies it: PJSIP's transaction timeout
+ * (pjsip_cfg()->tsx.td), one value for Timer B and F that does not follow
+ * T1, read live, never a copy. Column 2 of TS 24.229 table 7.7.1 (RFC 6026's
+ * values) applies to a UE that sends no 3GPP P-Access-Network-Info
+ * (24229a.txt:14079), as this one: 32 s unless a test scales it.
+ */
+uint32_t ims_sip_engine_timer_f_ms(const struct ims_sip_engine *eng);
+/*
+ * reg-await-auth, the lifetime of a temporary SA set (TS 24.229 table
+ * 7.8.1, 24229a.txt:14132): 2 x Timer F (:14113), derived from the stack's
+ * Timer F above, with no constant or configuration of its own.
+ */
+uint32_t ims_sip_engine_reg_await_auth_ms(const struct ims_sip_engine *eng);
+
 #ifdef VLTE_TEST_HOOKS
 /*
  * Test builds only: the SIP transaction timers, in ms. A field left at 0

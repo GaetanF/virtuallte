@@ -635,6 +635,17 @@ fail:
     return -1;
 }
 
+uint32_t ims_sip_engine_timer_f_ms(const struct ims_sip_engine *eng)
+{
+    (void)eng;
+    return (uint32_t)pjsip_cfg()->tsx.td;
+}
+
+uint32_t ims_sip_engine_reg_await_auth_ms(const struct ims_sip_engine *eng)
+{
+    return 2u * ims_sip_engine_timer_f_ms(eng);
+}
+
 size_t ims_sip_engine_pools_in_use(const struct ims_sip_engine *eng)
 {
     return eng && eng->cp_init ? eng->cp.used_count : 0;

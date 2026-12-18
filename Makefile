@@ -418,6 +418,7 @@ check-tools:
 	$(RUN_IN) --name no_offset_in_production_symbols_test -- $(NO_SEAMS_CMD) || rc=1; \
 	$(RUN_IN) --name no_sip_timer_seam_in_production_test -- $(SIP_SEAM_CMD) || rc=1; \
 	$(RUN_IN) --name makefile_pjproject_local_test -- tests/makefile_pjproject_local_test.sh Makefile || rc=1; \
+	$(RUN_IN) --name no_reg_await_literal_test -- tests/no_reg_await_literal_test.sh src || rc=1; \
 	if command -v $(PYTHON3) >/dev/null 2>&1; then \
 	  $(RUN_IN) --name check-tools -- $(PYTHON3) -m unittest discover -s tests/tools || rc=1; \
 	else \

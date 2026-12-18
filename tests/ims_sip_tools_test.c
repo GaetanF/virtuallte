@@ -895,6 +895,61 @@ static void test_peer_silence_triggers_timer_f(void)
 }
 
 /* ------------------------------------------------------------------------ */
+/* reg-await-auth                                                            */
+/* ------------------------------------------------------------------------ */
+
+static void engine_timers(uint32_t *timer_f, uint32_t *await)
+{
+    struct ims_sip_engine *eng = NULL;
+
+    assert(ims_sip_engine_create(&eng) == 0);
+    *timer_f = ims_sip_engine_timer_f_ms(eng);
+    *await = ims_sip_engine_reg_await_auth_ms(eng);
+    /* The value the stack runs: PJSIP's transaction timeout, as read. */
+    assert(*timer_f == pjsip_cfg()->tsx.td);
+    ims_sip_engine_destroy(eng);
+}
+
+/*
+ * TS 24.229 table 7.8.1 (24229a.txt:14113, :14132): the authentication may
+ * take "as long as 2 times Timer F", and reg-await-auth is the lifetime of
+ * the temporary SA set. It is twice the Timer F the UE's stack applies,
+ * read from the stack, never a constant of its own: scaled with it.
+ */
+static void test_reg_await_auth_is_twice_timer_f(void)
+{
+    const struct ims_sip_test_timers t = { .timeout_ms = 3200 };
+    uint32_t f, w;
+
+    ims_sip_engine_test_set_timers(NULL);
+    engine_timers(&f, &w);
+    printf("  PJSIP's values: Timer F %u ms, reg-await-auth %u ms\n", f, w);
+    assert(f == 32000 && w == 64000);
+
+    ims_sip_engine_test_set_timers(&t);
+    engine_timers(&f, &w);
+    ims_sip_engine_test_set_timers(NULL);
+    printf("  scaled: Timer F %u ms, reg-await-auth %u ms\n", f, w);
+    assert(f == 3200 && w == 6400);
+    printf("test_reg_await_auth_is_twice_timer_f: ok\n");
+}
+
+/* PJSIP's Timer F is its transaction timeout, not 64*T1: T1 alone leaves
+ * it, and reg-await-auth, unchanged. */
+static void test_reg_await_auth_ignores_t1(void)
+{
+    const struct ims_sip_test_timers t = { .t1_ms = 50 };
+    uint32_t f, w;
+
+    ims_sip_engine_test_set_timers(&t);
+    engine_timers(&f, &w);
+    ims_sip_engine_test_set_timers(NULL);
+    assert(pjsip_cfg()->tsx.t1 == 50);
+    assert(f == 32000 && w == 64000);
+    printf("test_reg_await_auth_ignores_t1: ok\n");
+}
+
+/* ------------------------------------------------------------------------ */
 /* the Digest challenges of a 401                                            */
 /* ------------------------------------------------------------------------ */
 
@@ -1029,6 +1084,8 @@ int main(void)
     test_peer_forget_binding();
     test_peer_new_vector();
     test_peer_silence_triggers_timer_f();
+    test_reg_await_auth_is_twice_timer_f();
+    test_reg_await_auth_ignores_t1();
     test_challenges_two_in_order();
     test_challenges_absent_algorithm_flagged();
     test_challenges_qop_token_list();
