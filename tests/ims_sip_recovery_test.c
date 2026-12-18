@@ -2471,6 +2471,17 @@ static void test_coalesced_pdu_release_drops_binding(void)
     printf("test_coalesced_pdu_release_drops_binding: ok\n");
 }
 
+/* Registered via B, both read from one publication of the worker. A
+ * P-CSCF change from a registration via A never withdraws "registered":
+ * waiting for it alone ends at once, before the worker has published the
+ * P-CSCF it moved to. */
+static int registered_via_pb(void *ud)
+{
+    struct ims_service_reg_info i = info(ud);
+
+    return i.registered && i.pcscf_in_use && !memcmp(i.pcscf_used, k_pb, 4);
+}
+
 /*
  * MESSAGEs in flight when the transport is rebound (to another P-CSCF, or
  * from a new address) are given up with their transactions: each MO SMS
@@ -2503,7 +2514,7 @@ static void test_messages_outstanding_at_rebind_fail_to_frontend(void)
            (long long)(test_now_ms() - t0));
     assert(res == IMS_SMS_RESULT_SEND_FAILED);
     assert(test_now_ms() - t0 < 500);
-    assert(wait_until(is_registered, svc, 1000) == 0 && used_pcscf(svc, k_pb));
+    assert(wait_until(registered_via_pb, svc, 1000) == 0);
     ms_sleep(3500);                     /* past the MESSAGE's Timer F */
     assert(peer_count(&peer, "MESSAGE") == 1 &&
            peer_count_to(&peer, "MESSAGE", k_pb) == 0);
@@ -2520,7 +2531,10 @@ static void test_messages_outstanding_at_rebind_fail_to_frontend(void)
     peer_activate_list(&peer, k_ab, 2, 1);
     assert(sms_result(svc, ref, 1000) == IMS_SMS_RESULT_SEND_FAILED);
     assert(test_now_ms() - t0 < 500);
-    assert(wait_until(is_registered, svc, 1000) == 0);
+    /* Registered again from the new address: "registered" stays set
+     * across the rebinding, the peer's 200 to that REGISTER is the event. */
+    assert(wait_until(two_register_200s, &peer, 1000) == 0 &&
+           ims_service_registered(svc));
     ms_sleep(3500);
     assert(peer_count(&peer, "MESSAGE") == 1);
     finish(svc);
