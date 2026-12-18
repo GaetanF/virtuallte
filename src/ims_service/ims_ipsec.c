@@ -199,12 +199,14 @@ struct ims_ipsec {
     bool offered;
     struct ims_sec_local offer;
     char offer_sc[OFFER_MAX];
+    bool offer_stale;             /* offer withdrawn, its values still avoided */
     bool new_rx;                  /* a message decapsulated on cur while old retires */
     bool failed;
     enum ims_ipsec_reason reason;
     ims_ipsec_set_id last_id;
     uint32_t rekeys, via_mismatch, wrong_set, no_sa, unknown_spi, txn_lost;
     struct ims_esp_counters retired;   /* the deleted sets' counters */
+    struct ims_ipsec_esp_errors retired_g;   /* and their ims_esp errors */
     uint8_t scratch[PKT_MAX];     /* the packet whose ports protect rewrites */
 };
 
@@ -231,6 +233,7 @@ const char *ims_ipsec_reason_name(enum ims_ipsec_reason r)
         [IMS_IPSEC_R_RAND_REUSED] = "rand-reused", [IMS_IPSEC_R_RETRANSMIT] = "retransmit",
         [IMS_IPSEC_R_STATE_IO] = "state-io", [IMS_IPSEC_R_CRYPTO] = "crypto",
         [IMS_IPSEC_R_SA_DEAD] = "sa-dead", [IMS_IPSEC_R_SPI_CLASH] = "spi-clash",
+        [IMS_IPSEC_R_NO_ROOM] = "no-room",
     };
 
     return (unsigned)r < sizeof(N) / sizeof(N[0]) && N[r] ? N[r] : "?";
@@ -256,6 +259,18 @@ static void set_counters(const struct ipsec_set *s, struct ims_esp_counters *out
         counters_add(out, &s->esp.sa[k].c);
 }
 
+static void esp_errors_add(struct ims_ipsec_esp_errors *t, const struct ims_esp *e)
+{
+    t->unknown_spi += e->g.unknown_spi;
+    t->malformed += e->g.malformed;
+    t->too_big += e->g.too_big;
+    t->rng_fail += e->g.rng_fail;
+    t->not_active += e->g.not_active;
+    t->no_sa += e->g.no_sa;
+    t->expired += e->g.expired;
+    t->crypto_fail += e->g.crypto_fail;
+}
+
 /* Deletes set i: its counters kept in the totals, its pending
  * transactions counted as failed, everything else wiped. */
 static void drop_set(struct ims_ipsec *ip, int i)
@@ -266,6 +281,7 @@ static void drop_set(struct ims_ipsec *ip, int i)
         return;
     s = &ip->s[i];
     set_counters(s, &ip->retired);
+    esp_errors_add(&ip->retired_g, &s->esp);
     ip->txn_lost += s->pending;
     ims_esp_destroy(&s->esp);
     vlte_crypto_cleanse(s, sizeof(*s));
@@ -282,6 +298,7 @@ static void drop_set(struct ims_ipsec *ip, int i)
 static void drop_offer(struct ims_ipsec *ip)
 {
     ip->offered = false;
+    ip->offer_stale = false;
     memset(&ip->offer, 0, sizeof(ip->offer));
     ip->offer_sc[0] = '\0';
 }
@@ -377,6 +394,19 @@ void ims_ipsec_reset_local_ports(struct ims_ipsec *ip)
         ims_ipsec_reset_ports(&ip->alloc);
 }
 
+/* A new offer failed: the pending one is withdrawn, its values kept for
+ * the next offer to avoid. */
+static int offer_failed(struct ims_ipsec *ip, enum ims_ipsec_reason r)
+{
+    if (ip->offered) {
+        ip->offered = false;
+        ip->offer_stale = true;
+        ip->offer_sc[0] = '\0';
+    }
+    ip->reason = r;
+    return -1;
+}
+
 int ims_ipsec_offer(struct ims_ipsec *ip, char *sc, size_t cap)
 {
     struct ims_sec_local live[3], l;
@@ -388,9 +418,10 @@ int ims_ipsec_offer(struct ims_ipsec *ip, char *sc, size_t cap)
         sc[0] = '\0';
     if (!ip || !sc || cap == 0)
         return -1;
-    /* The pending offer: the new one takes new spi_uc, spi_us and port_uc
-     * (24229a.txt:5499), installed or not. */
-    if (ip->offered)
+    /* The pending offer, or the one a failed offer withdrew: the new one
+     * takes new spi_uc, spi_us and port_uc (24229a.txt:5499), installed or
+     * not. */
+    if (ip->offered || ip->offer_stale)
         live[n++] = ip->offer;
     /* Every set held, its local values and the P-CSCF's SPIs: inbound and
      * outbound (33203.txt:1318). */
@@ -402,18 +433,17 @@ int ims_ipsec_offer(struct ims_ipsec *ip, char *sc, size_t cap)
         spis[k++] = ip->s[i].spi_ps;
     }
     if (ims_ipsec_alloc_local(&ip->alloc, ip->cfg.rnd, ip->cfg.rnd_ctx, live, n, spis, k,
-                              &l) != 0) {
-        ip->reason = IMS_IPSEC_R_NO_PORT;
-        return -1;
-    }
+                              &l) != 0)
+        return offer_failed(ip, IMS_IPSEC_R_NO_PORT);
     len = ims_secagree_client_value(ip->pol, &l, sc, cap);
     if (len < 0 || (size_t)len >= sizeof(ip->offer_sc)) {
         sc[0] = '\0';
-        return -1;
+        return offer_failed(ip, IMS_IPSEC_R_NO_ROOM);
     }
     ip->offer = l;
     memcpy(ip->offer_sc, sc, (size_t)len + 1);
     ip->offered = true;
+    ip->offer_stale = false;
     ip->failed = false;
     return len;
 }
@@ -564,6 +594,7 @@ enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
     s->installed_at_ms = now_ms;
     ip->next = i;
     ip->failed = false;
+    ip->reason = IMS_IPSEC_R_NONE;
     return IMS_IPSEC_R_NONE;
 }
 
@@ -572,6 +603,7 @@ void ims_ipsec_on_refresh_ok(struct ims_ipsec *ip, uint32_t expires_s, uint64_t 
     if (!ip)
         return;
     drop_offer(ip);
+    ip->reason = IMS_IPSEC_R_NONE;
     extend(ip, ip->cur, reg_expiry(expires_s, now_ms));
 }
 
@@ -603,6 +635,7 @@ void ims_ipsec_on_registered(struct ims_ipsec *ip, uint32_t expires_s, uint64_t 
     ip->s[ip->cur].temporary = false;
     drop_offer(ip);
     ip->failed = false;
+    ip->reason = IMS_IPSEC_R_NONE;
 }
 
 void ims_ipsec_on_reauth_failed(struct ims_ipsec *ip)
@@ -822,6 +855,8 @@ uint64_t ims_ipsec_next_deadline(const struct ims_ipsec *ip)
 
 void ims_ipsec_tick(struct ims_ipsec *ip, uint64_t now_ms)
 {
+    bool cur_gone = false;
+
     if (!ip)
         return;
     for (int i = 0; i < 2; i++) {
@@ -829,17 +864,16 @@ void ims_ipsec_tick(struct ims_ipsec *ip, uint64_t now_ms)
             continue;
         /* The UE deletes any SA whose lifetime is exceeded (33203.txt:1583). */
         ims_esp_tick(&ip->s[i].esp, now_ms);
-        if (i == ip->next) {
+        if (i == ip->next)
             ip->reason = IMS_IPSEC_R_TEMP_EXPIRED;     /* 24229a.txt:5489 */
-            drop_set(ip, i);
-        } else if (i == ip->cur) {
-            drop_set(ip, i);
-            if (!ip->s[0].used && !ip->s[1].used)
-                drop_offer(ip);
-        } else {
-            drop_set(ip, i);
-        }
+        else if (i == ip->cur)
+            cur_gone = true;
+        drop_set(ip, i);
     }
+    /* Checked once both slots are done, so that the outcome does not depend
+     * on which slot held cur. */
+    if (cur_gone && !ip->s[0].used && !ip->s[1].used)
+        drop_offer(ip);
 }
 
 void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *out)
@@ -861,6 +895,7 @@ void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *o
         out->state = IMS_IPSEC_NONE;
     out->reason = ip->reason;
     out->totals = ip->retired;
+    out->esp_errors = ip->retired_g;
     for (int i = 0; i < 2; i++) {
         const struct ipsec_set *s = &ip->s[i];
         struct ims_ipsec_set_status *o;
@@ -886,6 +921,7 @@ void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *o
         o->pending_txn = s->pending;
         set_counters(s, &o->c);
         counters_add(&out->totals, &o->c);
+        esp_errors_add(&out->esp_errors, &s->esp);
     }
     out->rekeys = ip->rekeys;
     out->via_mismatch = ip->via_mismatch;

@@ -1719,6 +1719,166 @@ static void test_server_spi_of_held_set_refused(void)
     printf("test_server_spi_of_held_set_refused: ok\n");
 }
 
+/* --- status ---------------------------------------------------------------- */
+
+/* reason is the last refusal or failure: an accepted 401 or a registration
+ * clears it. */
+static void test_reason_cleared_on_success(void)
+{
+    static const char *const bad[1] = { "ipsec-3gpp;;;=" };
+    struct reauth r;
+    struct ims_ipsec_status st;
+
+    reauth_setup(&r, 0);
+    ims_ipsec_tick(r.ip, NOW0 + 1000 + AWAIT_MS);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.reason == IMS_IPSEC_R_TEMP_EXPIRED);
+    offer(r.ip);
+    assert(challenge(r.ip, CBC, 3, CK2, IK2, NOW0 + 9000) == IMS_IPSEC_R_NONE);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.reason == IMS_IPSEC_R_NONE);
+    assert(challenge_v(r.ip, bad, 1, 4, 512, NOW0 + 9100) == IMS_IPSEC_R_BAD_SERVER);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.reason == IMS_IPSEC_R_BAD_SERVER);
+    ims_ipsec_on_registered(r.ip, 600, NOW0 + 9200);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.reason == IMS_IPSEC_R_NONE && st.state == IMS_IPSEC_ESTABLISHED);
+    /* A refresh without a challenge. */
+    offer(r.ip);
+    assert(challenge_v(r.ip, bad, 1, 5, 512, NOW0 + 9300) == IMS_IPSEC_R_BAD_SERVER);
+    ims_ipsec_on_refresh_ok(r.ip, 600, NOW0 + 9400);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.reason == IMS_IPSEC_R_NONE);
+    reauth_done(&r);
+    printf("test_reason_cleared_on_success: ok\n");
+}
+
+/* ims_esp's own error counters reach the status, live and deleted sets
+ * alike: an output buffer too small, then two set expiries. */
+static void test_esp_errors_summed(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_status st;
+    struct ims_ipsec_tx tx = { IMS_IPSEC_SEL_CUR, 0, false, 0 };
+    uint8_t pkt[256], out[16];
+    size_t n, out_len;
+    ims_ipsec_set_id used;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    n = udp_pkt(pkt, sizeof(pkt), "MESSAGE sip:x SIP/2.0\r\n\r\n");
+    assert(ims_ipsec_protect(ip, &tx, pkt, n, out, sizeof(out), &out_len, &used, NOW0) ==
+           IMS_ESP_E_TOO_BIG);
+    ims_ipsec_get_status(ip, &st);
+    assert(st.n_sets == 1 && st.esp_errors.too_big == 1 && st.esp_errors.expired == 0);
+    ims_ipsec_tick(ip, NOW0 + 630000u);
+    ims_ipsec_get_status(ip, &st);
+    assert(st.n_sets == 0 && st.esp_errors.expired == 1 && st.esp_errors.too_big == 1);
+    offer(ip);
+    assert(challenge(ip, GCM, 2, CK2, IK2, NOW0 + 700000u) == IMS_IPSEC_R_NONE);
+    ims_ipsec_get_status(ip, &st);
+    assert(st.esp_errors.expired == 1);
+    ims_ipsec_tick(ip, NOW0 + 700000u + AWAIT_MS);
+    ims_ipsec_get_status(ip, &st);
+    assert(st.n_sets == 0 && st.esp_errors.expired == 2);
+    assert(st.totals.expired == 0 && st.esp_errors.too_big == 1);
+    ims_ipsec_destroy(ip);
+    printf("test_esp_errors_summed: ok\n");
+}
+
+/* cur and old expire at one instant (the max rule gave cur old's expiry)
+ * with an offer pending: state NONE and no offer, whichever slot holds
+ * cur. */
+static void test_same_instant_expiry_ends_none(void)
+{
+    for (int order = 0; order < 2; order++) {
+        struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+        struct ims_ipsec_status st;
+        uint64_t at;
+
+        register_set(ip, CBC, 1, CK1, IK1, 3600, NOW0);
+        register_set(ip, CBC, 2, CK2, IK2, 600, NOW0 + 1000);
+        if (order == 1) {
+            /* old retires at the first message on cur, then a third set:
+             * cur in slot 0, old in slot 1. */
+            struct ims_ipsec_set_status c = set_of(ip, IMS_IPSEC_ROLE_CUR);
+            struct ims_esp m;
+            uint8_t esp[2048];
+            size_t n;
+            ims_ipsec_set_id set;
+            bool temp;
+
+            mirror_of(&m, &c, CK2, IK2);
+            n = pcscf_send(&m, &c, "MESSAGE sip:u SIP/2.0\r\n\r\n", esp, sizeof(esp));
+            assert(unprotect(ip, esp, n, &set, &temp, NOW0 + 1100) == IMS_ESP_OK);
+            ims_esp_destroy(&m);
+            assert(ims_ipsec_installed(ip) == 1);
+            register_set(ip, CBC, 3, CK1, IK2, 600, NOW0 + 2000);
+        }
+        ims_ipsec_get_status(ip, &st);
+        assert(st.n_sets == 2);
+        assert(st.sets[order == 1 ? 0 : 1].role == IMS_IPSEC_ROLE_CUR);
+        assert(st.sets[0].expires_at_ms == st.sets[1].expires_at_ms);
+        at = st.sets[0].expires_at_ms;
+        offer(ip);
+        ims_ipsec_tick(ip, at);
+        ims_ipsec_get_status(ip, &st);
+        assert(st.n_sets == 0 && st.state == IMS_IPSEC_NONE);
+        assert(!strcmp(ims_ipsec_current_offer(ip), ""));
+        ims_ipsec_destroy(ip);
+    }
+    /* Not cur: a temporary set alone expiring leaves the offer as it was. */
+    {
+        struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+        struct ims_ipsec_status st;
+        char sc[512];
+
+        offer(ip);
+        snprintf(sc, sizeof(sc), "%s", ims_ipsec_current_offer(ip));
+        assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NONE);
+        ims_ipsec_tick(ip, NOW0 + AWAIT_MS);
+        ims_ipsec_get_status(ip, &st);
+        assert(st.n_sets == 0 && st.state == IMS_IPSEC_OFFERED);
+        assert(!strcmp(ims_ipsec_current_offer(ip), sc));
+        ims_ipsec_destroy(ip);
+    }
+    printf("test_same_instant_expiry_ends_none: ok\n");
+}
+
+/* A failed offer withdraws the pending one (its REGISTER is not the one
+ * about to be sent), and the next offer still avoids its values. */
+static void test_failed_offer_withdraws_pending(void)
+{
+    static const uint32_t first[] = { 3000, 4000, 5, 7 };
+    static const uint32_t again[] = { 3000, 3001, 4000, 4001, 7 };
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_status st;
+    char a[512], tiny[8], b[512];
+    uint32_t c, s2;
+    uint16_t pc, ps;
+
+    g_rng = (struct rng){ first, 4, 0, 0, 0, 0 };
+    assert(ims_ipsec_offer(ip, a, sizeof(a)) > 0);
+    /* The value does not fit. */
+    assert(ims_ipsec_offer(ip, tiny, sizeof(tiny)) == -1 && tiny[0] == '\0');
+    ims_ipsec_get_status(ip, &st);
+    assert(st.reason == IMS_IPSEC_R_NO_ROOM && st.state == IMS_IPSEC_NONE);
+    assert(!strcmp(ims_ipsec_current_offer(ip), ""));
+    assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NO_PORT);
+    g_rng = (struct rng){ again, 5, 0, 0, 0, 0 };
+    assert(ims_ipsec_offer(ip, b, sizeof(b)) > 0);
+    sc_values(b, &c, &s2, &pc, &ps);
+    assert(c == 3001 && s2 == 4001 && pc == 5108);
+    /* No SPI can be drawn. */
+    g_rng = (struct rng){ NULL, 0, 0, 0, 1, 0 };
+    assert(ims_ipsec_offer(ip, a, sizeof(a)) == -1 && a[0] == '\0');
+    ims_ipsec_get_status(ip, &st);
+    assert(st.reason == IMS_IPSEC_R_NO_PORT && st.state == IMS_IPSEC_NONE);
+    assert(!strcmp(ims_ipsec_current_offer(ip), ""));
+    assert(!strcmp(ims_ipsec_reason_name(IMS_IPSEC_R_NO_ROOM), "no-room"));
+    ims_ipsec_destroy(ip);
+    printf("test_failed_offer_withdraws_pending: ok\n");
+}
+
 /* --- invariants ------------------------------------------------------------ */
 
 struct spy { unsigned calls, earlier; };
@@ -1929,6 +2089,10 @@ int main(void)
     test_offer_avoids_temporary_set_spis();
     test_refused_challenge_keeps_every_set();
     test_server_spi_of_held_set_refused();
+    test_reason_cleared_on_success();
+    test_esp_errors_summed();
+    test_same_instant_expiry_ends_none();
+    test_failed_offer_withdraws_pending();
     test_set_expiry_never_earlier();
     test_wipe_all_zeroes_keys();
     test_no_wake_without_deadline();

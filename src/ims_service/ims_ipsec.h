@@ -127,7 +127,7 @@ enum ims_ipsec_reason { IMS_IPSEC_R_NONE, IMS_IPSEC_R_NO_SERVER,
     IMS_IPSEC_R_UNPROTECTED_OK, IMS_IPSEC_R_ICV_ON_REGISTER,
     IMS_IPSEC_R_TEMP_EXPIRED, IMS_IPSEC_R_NO_PORT, IMS_IPSEC_R_RAND_REUSED,
     IMS_IPSEC_R_RETRANSMIT, IMS_IPSEC_R_STATE_IO, IMS_IPSEC_R_CRYPTO, IMS_IPSEC_R_SA_DEAD,
-    IMS_IPSEC_R_SPI_CLASH };
+    IMS_IPSEC_R_SPI_CLASH, IMS_IPSEC_R_NO_ROOM };
 
 /* A static name for a reason ("none", "no-server", ...). */
 const char *ims_ipsec_reason_name(enum ims_ipsec_reason r);
@@ -162,8 +162,11 @@ void ims_ipsec_reset_local_ports(struct ims_ipsec *ip);
  * P-CSCF's spi_pc/spi_ps included (33203.txt:1318); its port_uc is none of
  * their ports. The value
  * (ims_secagree_client_value for the policy) goes to sc. Replaces a pending
- * offer. Length written, or -1 (reason R_NO_PORT: no SPI or port could be
- * drawn; sc empty when cap > 0).
+ * offer. Length written, or -1 with sc empty when cap > 0, reason R_NO_PORT
+ * (no SPI or port could be drawn) or R_NO_ROOM (the value does not fit in
+ * cap): the pending offer is then withdrawn (ims_ipsec_current_offer "", a
+ * 401 refused with R_NO_PORT), since the REGISTER it was for is not the
+ * one about to be sent; its values are still avoided by the next offer.
  */
 int  ims_ipsec_offer(struct ims_ipsec *ip, char *sc, size_t cap);
 /* The last offer's Security-Client value; "" when there is none. */
@@ -291,8 +294,9 @@ void ims_ipsec_txn_ref(struct ims_ipsec *ip, ims_ipsec_set_id set, int delta);
 bool ims_ipsec_set_alive(const struct ims_ipsec *ip, ims_ipsec_set_id set);
 uint64_t ims_ipsec_next_deadline(const struct ims_ipsec *ip); /* UINT64_MAX: none */
 /* At or after a set's expiry: the temporary set goes (reason
- * R_TEMP_EXPIRED, cur kept), old goes, cur goes (with no other set: state
- * NONE, the caller registers again). */
+ * R_TEMP_EXPIRED, cur kept), old goes, cur goes. When cur went and no set
+ * is left, the pending offer goes too: state NONE, the caller registers
+ * again; the same whatever the slots of sets expiring at one instant. */
 void ims_ipsec_tick(struct ims_ipsec *ip, uint64_t now_ms);
 
 enum { IMS_IPSEC_ROLE_CUR = 1, IMS_IPSEC_ROLE_NEXT, IMS_IPSEC_ROLE_OLD };
@@ -304,14 +308,26 @@ struct ims_ipsec_set_status {
     uint64_t installed_at_ms, expires_at_ms; uint32_t pending_txn;
     struct ims_esp_counters c;                  /* summed over the set's 4 SAs */
 };
+/* ims_esp's errors not tied to one SA, summed over every set, deleted ones
+ * included. expired: sets that reached their lifetime (the per-SA
+ * c.expired counts packets refused on an expired set before the tick). */
+struct ims_ipsec_esp_errors {
+    uint64_t unknown_spi, malformed, too_big, rng_fail, not_active, no_sa, expired,
+             crypto_fail;
+};
 struct ims_ipsec_status {
-    enum ims_ipsec_state state; enum ims_ipsec_reason reason;
+    enum ims_ipsec_state state;
+    /* The last refusal or failure; R_NONE again after an accepted
+     * challenge, a registration (on_registered, on_refresh_ok) or
+     * ims_ipsec_wipe_all. */
+    enum ims_ipsec_reason reason;
     uint8_t n_sets; struct ims_ipsec_set_status sets[2];
     uint32_t rekeys, via_mismatch, wrong_set_dropped;
     uint32_t no_sa;           /* messages refused: their set is not held */
     uint32_t unknown_spi;     /* inbound ESP whose SPI no set has */
     uint32_t txn_lost;        /* transactions pending on a set when it was removed */
     struct ims_esp_counters totals;             /* every set, deleted ones included */
+    struct ims_ipsec_esp_errors esp_errors;
 };
 void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *out);
 
