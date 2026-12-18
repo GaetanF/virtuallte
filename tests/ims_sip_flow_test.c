@@ -205,18 +205,63 @@ static void test_two_processes_distinct_branches(void)
     printf("test_two_processes_distinct_branches: ok\n");
 }
 
-/* Two engines of one process, one after the other. */
+/* The C library's sequence without a seed (the C standard: as after
+ * srand(1)), from a process of its own so as not to touch this one's. */
+#define UNSEEDED_SPAN 256
+static void unseeded_sequence(int out[UNSEEDED_SPAN])
+{
+    int fds[2], st;
+    pid_t pid;
+    size_t want = sizeof(int) * UNSEEDED_SPAN;
+    ssize_t got = 0;
+
+    assert(pipe(fds) == 0);
+    pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        int v[UNSEEDED_SPAN];
+
+        close(fds[0]);
+        srand(1);
+        for (int i = 0; i < UNSEEDED_SPAN; i++)
+            v[i] = rand();
+        _exit(write(fds[1], v, sizeof(v)) == (ssize_t)sizeof(v) ? 0 : 1);
+    }
+    close(fds[1]);
+    while ((size_t)got < want) {
+        ssize_t n = read(fds[0], (char *)out + got, want - (size_t)got);
+
+        assert(n > 0);
+        got += n;
+    }
+    close(fds[0]);
+    assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+/*
+ * Two engines of one process, one after the other. pjlib starts once per
+ * process, so its seed is checked here against the unseeded sequence: no
+ * draw of either engine is among its first UNSEEDED_SPAN values (pjlib may
+ * draw some itself before the sample). The proof that two daemons differ
+ * is the two-process test above; this one checks the seed within one.
+ */
 static void test_two_engines_distinct_branches(void)
 {
+    static int unseeded[UNSEEDED_SPAN];
     struct pj_sample a, b;
 
+    unseeded_sequence(unseeded);
     take_sample(&a);
     take_sample(&b);
     print_sample("engine 1", &a);
     print_sample("engine 2", &b);
-    for (int i = 0; i < RAND_SAMPLES; i++)
+    printf("  unseeded: %d %d %d\n", unseeded[0], unseeded[1], unseeded[2]);
+    for (int i = 0; i < RAND_SAMPLES; i++) {
+        for (int j = 0; j < UNSEEDED_SPAN; j++)
+            assert(a.r[i] != unseeded[j] && b.r[i] != unseeded[j]);
         for (int j = 0; j < RAND_SAMPLES; j++)
             assert(strcmp(a.guid[i], b.guid[j]) != 0);
+    }
     printf("test_two_engines_distinct_branches: ok\n");
 }
 
