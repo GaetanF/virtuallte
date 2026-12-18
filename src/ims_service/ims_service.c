@@ -2088,6 +2088,23 @@ static void *ims_worker(void *arg)
 /* public API                                                                */
 /* ------------------------------------------------------------------------ */
 
+#ifdef VLTE_TEST_HOOKS
+void (*ims_service_test_on_free)(const struct ims_reg_identity *id);
+#endif
+
+/* Every way a service is freed, destroy or a failed init: the subscriber
+ * keys and any AKA keys of its registration are wiped first. */
+static void svc_free(struct ims_service *svc)
+{
+    ims_reg_identity_wipe(&svc->reg.id);
+    ims_reg_wipe_aka(&svc->reg);
+#ifdef VLTE_TEST_HOOKS
+    if (ims_service_test_on_free)
+        ims_service_test_on_free(&svc->reg.id);
+#endif
+    free(svc);
+}
+
 static int svc_usim_check(void *u, const uint8_t rand[16], const uint8_t sqn[6],
                           uint8_t sqn_ms[6]);
 static int svc_usim_accept(void *u, const uint8_t rand[16], const uint8_t sqn[6],
@@ -2161,14 +2178,14 @@ int ims_service_init(struct ims_service **out,
     rc = mono_cond_init(&svc->cond);
     if (rc != 0) {
         pthread_mutex_destroy(&svc->lock);
-        free(svc);
+        svc_free(svc);
         return -rc;
     }
     rc = ims_voice_init(svc, cfg);
     if (rc != 0) {
         pthread_cond_destroy(&svc->cond);
         pthread_mutex_destroy(&svc->lock);
-        free(svc);
+        svc_free(svc);
         return rc;
     }
 
@@ -2179,7 +2196,7 @@ int ims_service_init(struct ims_service **out,
             ims_voice_destroy(svc);
             pthread_cond_destroy(&svc->cond);
             pthread_mutex_destroy(&svc->lock);
-            free(svc);
+            svc_free(svc);
             return -rc;
         }
         svc->thread_started = true;
@@ -2193,7 +2210,7 @@ int ims_service_init(struct ims_service **out,
             ims_voice_destroy(svc);
             pthread_cond_destroy(&svc->cond);
             pthread_mutex_destroy(&svc->lock);
-            free(svc);
+            svc_free(svc);
             return rc;
         }
     }
@@ -2230,13 +2247,10 @@ void ims_service_destroy(struct ims_service *svc)
         return;
     ims_service_stop(svc);
     ims_voice_destroy(svc);
-    /* The worker is gone: the subscriber keys and any AKA keys go with
-     * the registration. */
-    ims_reg_identity_wipe(&svc->reg.id);
-    ims_reg_wipe_aka(&svc->reg);
+    /* The worker is gone: svc_free() wipes the keys. */
     pthread_cond_destroy(&svc->cond);
     pthread_mutex_destroy(&svc->lock);
-    free(svc);
+    svc_free(svc);
 }
 
 bool ims_service_enabled(const struct ims_service *svc)

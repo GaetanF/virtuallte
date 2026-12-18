@@ -276,6 +276,10 @@ unsigned ims_service_test_audio_stops(struct ims_service *svc,
                                       uint32_t *last_call);
 /* Test builds only: the worker loop's passes so far (its wake-ups). */
 unsigned long ims_service_test_worker_cycles(struct ims_service *svc);
+/* Test builds only: called with the registration's identity (its K and
+ * OPc) just before a service is freed, by destroy or a failed init. */
+struct ims_reg_identity;
+extern void (*ims_service_test_on_free)(const struct ims_reg_identity *id);
 #endif
 int ims_service_call_hangup(struct ims_service *svc, uint32_t call_id);
 int ims_service_call_dtmf(struct ims_service *svc, uint32_t call_id,

@@ -10,6 +10,27 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "../src/voice/voice_audio.h"
+#include "../src/ims_service/ims_registration.h"
+
+/* What the service held of the subscriber keys when it was freed: every
+ * free counted, and those whose identity was not wiped. */
+static unsigned frees, frees_unwiped;
+
+static void on_free(const struct ims_reg_identity *id)
+{
+    static const struct ims_reg_identity zero;
+
+    frees++;
+    if (memcmp(id, &zero, sizeof(zero)))
+        frees_unwiped++;
+}
+
+/* Test set 1's K and OPc (not secrets), so that there is something to wipe. */
+static void with_keys(struct ue_instance_config *cfg)
+{
+    snprintf(cfg->sim.key, sizeof(cfg->sim.key), "465b5ce8b199b49faa5f0a2ee238a6bc");
+    snprintf(cfg->sim.opc, sizeof(cfg->sim.opc), "cd63cb71954a9f4e48a5994e37a02baf");
+}
 
 /* ims_service_init with stderr (the log output) captured into log. */
 static int init_logged(struct ims_service **svc, const struct ue_instance_config *cfg,
@@ -77,8 +98,10 @@ int main(void)
     struct ims_service *service = NULL;
 
     test_required_refuses_to_start();
+    ims_service_test_on_free = on_free;
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.enabled = true;
+    with_keys(&cfg);
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
     for (int i = 0; i < 10; ++i) {
         assert(ims_service_init(&service, &cfg) == 0);
@@ -86,6 +109,7 @@ int main(void)
         ims_service_stop(service);
         ims_service_destroy(service);
     }
+    assert(frees == 10 && frees_unwiped == 0);
 
     /* A voice audio socket held by another server is fatal, with no leak. */
     {
@@ -113,8 +137,11 @@ int main(void)
             assert(rc == 0);
             cfg.voice.enabled = true;
             snprintf(cfg.voice.audio_socket, sizeof(cfg.voice.audio_socket), "%s", sock);
+            frees = 0;
             assert(ims_service_init(&service, &cfg) == -EADDRINUSE);
             assert(service == NULL);
+            /* The failed init freed the service, keys wiped first. */
+            assert(frees == 1 && frees_unwiped == 0);
             voice_audio_server_stop(other);
         }
         unlink(lock);
