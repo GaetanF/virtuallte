@@ -1,7 +1,10 @@
 #include "ims_ipsec.h"
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "../common/log.h"
 #include "../common/vlte_crypto.h"
 
 _Static_assert((int)IMS_SEC_SUITE_AES_GCM_US == (int)IMS_ESP_SUITE_AES_GCM_US,
@@ -165,4 +168,703 @@ int ims_ipsec_alloc_local(struct ims_ipsec_alloc *a, ims_ipsec_rnd_fn rnd, void 
     a->port_us = l.port_us;
     *out = l;
     return 0;
+}
+
+/* --- SA sets --------------------------------------------------------------- */
+
+#define OFFER_MAX 512
+#define PKT_MAX   65535u
+
+struct ipsec_set {
+    struct ims_esp esp;           /* a fresh object for every install */
+    bool used;
+    bool temporary;
+    bool via_warned;              /* the first Via mismatch WARNed */
+    ims_ipsec_set_id id;
+    enum ims_sec_suite suite;
+    struct ims_sec_local local;
+    uint32_t spi_pc, spi_ps;
+    uint16_t port_pc, port_ps;
+    uint8_t rand[16];
+    uint64_t installed_at_ms;
+    uint32_t pending;
+};
+
+struct ims_ipsec {
+    struct ims_ipsec_cfg cfg;
+    enum ims_sec_policy pol;
+    struct ims_ipsec_alloc alloc;
+    struct ipsec_set s[2];
+    int cur, next, old;           /* indices in s[], -1: none */
+    bool offered;
+    struct ims_sec_local offer;
+    char offer_sc[OFFER_MAX];
+    bool new_rx;                  /* a message decapsulated on cur while old retires */
+    bool failed;
+    enum ims_ipsec_reason reason;
+    ims_ipsec_set_id last_id;
+    uint32_t rekeys, via_mismatch, wrong_set, no_sa, unknown_spi;
+    struct ims_esp_counters retired;   /* the deleted sets' counters */
+    uint8_t scratch[PKT_MAX];     /* the packet whose ports protect rewrites */
+};
+
+#ifdef IMS_IPSEC_TESTING
+void (*ims_ipsec_test_on_set_expiry)(void *ud, uint64_t before, uint64_t after);
+void *ims_ipsec_test_on_set_expiry_ud;
+
+const struct ims_esp *ims_ipsec_test_slot(const struct ims_ipsec *ip, unsigned i)
+{
+    return ip && i < 2 ? &ip->s[i].esp : NULL;
+}
+#endif
+
+const char *ims_ipsec_reason_name(enum ims_ipsec_reason r)
+{
+    static const char *const N[] = {
+        [IMS_IPSEC_R_NONE] = "none", [IMS_IPSEC_R_NO_SERVER] = "no-server",
+        [IMS_IPSEC_R_BAD_SERVER] = "bad-server", [IMS_IPSEC_R_NO_COMMON] = "no-common",
+        [IMS_IPSEC_R_AUTH] = "auth", [IMS_IPSEC_R_REJECTED_494] = "rejected-494",
+        [IMS_IPSEC_R_REJECTED_421] = "rejected-421",
+        [IMS_IPSEC_R_UNPROTECTED_OK] = "unprotected-ok",
+        [IMS_IPSEC_R_ICV_ON_REGISTER] = "icv-on-register",
+        [IMS_IPSEC_R_TEMP_EXPIRED] = "temp-expired", [IMS_IPSEC_R_NO_PORT] = "no-port",
+        [IMS_IPSEC_R_RAND_REUSED] = "rand-reused", [IMS_IPSEC_R_RETRANSMIT] = "retransmit",
+        [IMS_IPSEC_R_STATE_IO] = "state-io", [IMS_IPSEC_R_CRYPTO] = "crypto",
+        [IMS_IPSEC_R_SA_DEAD] = "sa-dead",
+    };
+
+    return (unsigned)r < sizeof(N) / sizeof(N[0]) && N[r] ? N[r] : "?";
+}
+
+static void counters_add(struct ims_esp_counters *t, const struct ims_esp_counters *c)
+{
+    t->packets += c->packets;
+    t->bytes += c->bytes;
+    t->icv_fail += c->icv_fail;
+    t->replay += c->replay;
+    t->malformed += c->malformed;
+    t->pad_err += c->pad_err;
+    t->nh_err += c->nh_err;
+    t->port_mismatch += c->port_mismatch;
+    t->seq_exhausted += c->seq_exhausted;
+    t->expired += c->expired;
+}
+
+static void set_counters(const struct ipsec_set *s, struct ims_esp_counters *out)
+{
+    for (unsigned k = 0; k < IMS_ESP_NSLOT; k++)
+        counters_add(out, &s->esp.sa[k].c);
+}
+
+/* Deletes set i: its counters kept in the totals, everything else wiped. */
+static void drop_set(struct ims_ipsec *ip, int i)
+{
+    struct ipsec_set *s;
+
+    if (i < 0 || !ip->s[i].used)
+        return;
+    s = &ip->s[i];
+    set_counters(s, &ip->retired);
+    ims_esp_destroy(&s->esp);
+    vlte_crypto_cleanse(s, sizeof(*s));
+    if (ip->cur == i)
+        ip->cur = -1;
+    if (ip->next == i)
+        ip->next = -1;
+    if (ip->old == i) {
+        ip->old = -1;
+        ip->new_rx = false;
+    }
+}
+
+static void drop_offer(struct ims_ipsec *ip)
+{
+    ip->offered = false;
+    memset(&ip->offer, 0, sizeof(ip->offer));
+    ip->offer_sc[0] = '\0';
+}
+
+static void drop_all(struct ims_ipsec *ip)
+{
+    drop_set(ip, 0);
+    drop_set(ip, 1);
+    drop_offer(ip);
+}
+
+static int find_set(const struct ims_ipsec *ip, ims_ipsec_set_id id)
+{
+    for (int i = 0; i < 2; i++)
+        if (id != 0 && ip->s[i].used && ip->s[i].id == id)
+            return i;
+    return -1;
+}
+
+static uint64_t set_expiry(const struct ipsec_set *s)
+{
+    uint64_t at = UINT64_MAX;
+
+    if (!ims_esp_next_deadline(&s->esp, &at))
+        return UINT64_MAX;
+    return at;
+}
+
+/* Moves set i's expiry to at when that is later: a lifetime is never
+ * shortened (33203.txt:1581). */
+static void extend(struct ims_ipsec *ip, int i, uint64_t at)
+{
+    uint64_t before;
+
+    if (i < 0 || !ip->s[i].used)
+        return;
+    before = set_expiry(&ip->s[i]);
+    if (before == UINT64_MAX || at <= before)
+        return;
+#ifdef IMS_IPSEC_TESTING
+    if (ims_ipsec_test_on_set_expiry)
+        ims_ipsec_test_on_set_expiry(ims_ipsec_test_on_set_expiry_ud, before, at);
+#endif
+    (void)ims_esp_set_expiry(&ip->s[i].esp, at);
+}
+
+static uint64_t reg_expiry(uint32_t expires_s, uint64_t now_ms)
+{
+    return now_ms + ((uint64_t)expires_s + 30u) * 1000u;
+}
+
+/* Old goes once a message came on the new set and none of its
+ * transactions is pending (24229a.txt:5487, 33203.txt:1575). */
+static void maybe_retire_old(struct ims_ipsec *ip)
+{
+    if (ip->old >= 0 && ip->new_rx && ip->s[ip->old].pending == 0)
+        drop_set(ip, ip->old);
+}
+
+int ims_ipsec_create(struct ims_ipsec **out, const struct ims_ipsec_cfg *cfg)
+{
+    struct ims_ipsec *ip;
+
+    if (out)
+        *out = NULL;
+    if (!out || !cfg || cfg->reg_await_auth_ms == 0 || cfg->port_lo == 0 ||
+        cfg->port_lo > cfg->port_hi)
+        return -1;
+    ip = calloc(1, sizeof(*ip));
+    if (!ip)
+        return -1;
+    ip->cfg = *cfg;
+    ip->pol = cfg->policy == UE_IMS_IPSEC_POLICY_LAB_COMPAT ? IMS_SEC_POLICY_LAB_COMPAT
+                                                            : IMS_SEC_POLICY_STANDARD;
+    ims_ipsec_alloc_init(&ip->alloc, cfg->port_lo, cfg->port_hi);
+    ip->cur = ip->next = ip->old = -1;
+    *out = ip;
+    return 0;
+}
+
+void ims_ipsec_destroy(struct ims_ipsec *ip)
+{
+    if (!ip)
+        return;
+    drop_all(ip);
+    vlte_crypto_cleanse(ip, sizeof(*ip));
+    free(ip);
+}
+
+void ims_ipsec_reset_local_ports(struct ims_ipsec *ip)
+{
+    if (ip)
+        ims_ipsec_reset_ports(&ip->alloc);
+}
+
+int ims_ipsec_offer(struct ims_ipsec *ip, char *sc, size_t cap)
+{
+    struct ims_sec_local live[2], l;
+    uint32_t spis[4];
+    size_t n = 0, k = 0;
+    int len;
+
+    if (sc && cap)
+        sc[0] = '\0';
+    if (!ip || !sc || cap == 0)
+        return -1;
+    /* Every set held, its local values and the P-CSCF's SPIs: inbound and
+     * outbound (33203.txt:1318). */
+    for (int i = 0; i < 2; i++) {
+        if (!ip->s[i].used)
+            continue;
+        live[n++] = ip->s[i].local;
+        spis[k++] = ip->s[i].spi_pc;
+        spis[k++] = ip->s[i].spi_ps;
+    }
+    if (ims_ipsec_alloc_local(&ip->alloc, ip->cfg.rnd, ip->cfg.rnd_ctx, live, n, spis, k,
+                              &l) != 0) {
+        ip->reason = IMS_IPSEC_R_NO_PORT;
+        return -1;
+    }
+    len = ims_secagree_client_value(ip->pol, &l, sc, cap);
+    if (len < 0 || (size_t)len >= sizeof(ip->offer_sc)) {
+        sc[0] = '\0';
+        return -1;
+    }
+    ip->offer = l;
+    memcpy(ip->offer_sc, sc, (size_t)len + 1);
+    ip->offered = true;
+    ip->failed = false;
+    return len;
+}
+
+const char *ims_ipsec_current_offer(const struct ims_ipsec *ip)
+{
+    return ip && ip->offered ? ip->offer_sc : "";
+}
+
+static const char *alg_name(enum ims_sec_alg a)
+{
+    switch (a) {
+    case IMS_SEC_ALG_ABSENT: return "";
+    case IMS_SEC_ALG_NULL: return "null";
+    case IMS_SEC_ALG_HMAC_SHA1_96: return "hmac-sha-1-96";
+    case IMS_SEC_ALG_HMAC_SHA256_128: return "hmac-sha2-256-128";
+    case IMS_SEC_ALG_AES_GMAC: return "aes-gmac";
+    case IMS_SEC_ALG_AES_GMAC_US: return "aes-gmac-us";
+    case IMS_SEC_ALG_OTHER:
+    default: return "other";
+    }
+}
+
+static const char *ealg_name(enum ims_sec_ealg e)
+{
+    switch (e) {
+    case IMS_SEC_EALG_NULL: return "null";
+    case IMS_SEC_EALG_AES_CBC: return "aes-cbc";
+    case IMS_SEC_EALG_AES_GCM: return "aes-gcm";
+    case IMS_SEC_EALG_AES_GCM_US: return "aes-gcm-us";
+    case IMS_SEC_EALG_OTHER:
+    default: return "other";
+    }
+}
+
+static enum ims_ipsec_reason refuse(struct ims_ipsec *ip, enum ims_ipsec_reason r)
+{
+    ip->reason = r;
+    return r;
+}
+
+enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
+        const char *const *server, size_t n_server,
+        const uint8_t ck[16], const uint8_t ik[16], const uint8_t rand[16],
+        uint64_t now_ms, char *verify, size_t cap,
+        struct ims_ipsec_verdict *verdicts, size_t max_verdicts, size_t *n_verdicts)
+{
+    struct ims_sec_list list;
+    struct ims_sec_choice choice;
+    struct ims_esp_set_params p;
+    struct ims_esp_ops ops;
+    struct ipsec_set *s;
+    int i, rc;
+
+    if (n_verdicts)
+        *n_verdicts = 0;
+    if (verify && cap)
+        verify[0] = '\0';
+    if (!ip || !ck || !ik || !rand || !verify || cap == 0 || (n_server && !server) ||
+        (max_verdicts && !verdicts) || !n_verdicts)
+        return ip ? refuse(ip, IMS_IPSEC_R_BAD_SERVER) : IMS_IPSEC_R_BAD_SERVER;
+
+    /* 1-2. RAND: a retransmitted 401, or a RAND already used by a set. */
+    if (ip->next >= 0 && memcmp(ip->s[ip->next].rand, rand, 16) == 0)
+        return IMS_IPSEC_R_RETRANSMIT;
+    for (i = 0; i < 2; i++)
+        if (ip->s[i].used && memcmp(ip->s[i].rand, rand, 16) == 0)
+            return refuse(ip, IMS_IPSEC_R_RAND_REUSED);
+    /* 3. The REGISTER's Security-Client. */
+    if (!ip->offered)
+        return refuse(ip, IMS_IPSEC_R_NO_PORT);
+    /* 4. Security-Server. */
+    ims_secagree_list_init(&list);
+    for (size_t k = 0; k < n_server; k++)
+        if (!server[k] || ims_secagree_parse(&list, server[k]) != IMS_SECAGREE_OK)
+            return refuse(ip, IMS_IPSEC_R_BAD_SERVER);
+    if (list.n == 0)
+        return refuse(ip, IMS_IPSEC_R_NO_SERVER);
+    /* 5. A verdict per mechanism, server order. */
+    for (unsigned k = 0; k < list.n && k < max_verdicts; k++) {
+        struct ims_ipsec_verdict *v = &verdicts[k];
+
+        memset(v, 0, sizeof(*v));
+        v->allowed = ims_sec_policy_allows(ip->pol, list.m[k].alg, list.m[k].ealg, &v->suite);
+        snprintf(v->alg, sizeof(v->alg), "%s", alg_name(list.m[k].alg));
+        snprintf(v->ealg, sizeof(v->ealg), "%s", ealg_name(list.m[k].ealg));
+        (*n_verdicts)++;
+    }
+    /* 6. Selection and Security-Verify. */
+    if (ims_secagree_select(ip->pol, &ip->offer, &list, &choice) != IMS_SECAGREE_OK)
+        return refuse(ip, IMS_IPSEC_R_NO_COMMON);
+    if (ims_secagree_verify_value(&list, verify, cap) < 0)
+        return refuse(ip, IMS_IPSEC_R_BAD_SERVER);
+    /* 7. One registration procedure at a time (33203.txt:1561), at most
+     * two sets. */
+    drop_set(ip, ip->next);
+    drop_set(ip, ip->old);
+    i = ip->s[0].used ? 1 : 0;
+    s = &ip->s[i];
+    /* 8. The temporary set, lifetime reg-await-auth. */
+    memset(&p, 0, sizeof(p));
+    p.suite = ims_ipsec_suite_of(choice.suite);
+    memcpy(p.ck_im, ck, 16);
+    memcpy(p.ik_im, ik, 16);
+    p.spi_uc = ip->offer.spi_uc;
+    p.spi_us = ip->offer.spi_us;
+    p.port_uc = ip->offer.port_uc;
+    p.port_us = ip->offer.port_us;
+    p.spi_pc = choice.spi_pc;
+    p.spi_ps = choice.spi_ps;
+    p.port_pc = choice.port_pc;
+    p.port_ps = choice.port_ps;
+    p.lifetime_ms = ip->cfg.reg_await_auth_ms;
+    ops.random = ip->cfg.rnd;
+    ops.user = ip->cfg.rnd_ctx;
+    memset(s, 0, sizeof(*s));
+    ims_esp_init(&s->esp, ip->cfg.rnd ? &ops : NULL);
+    rc = ims_esp_install(&s->esp, &p, now_ms);
+    vlte_crypto_cleanse(&p, sizeof(p));
+    if (rc != IMS_ESP_OK) {
+        vlte_crypto_cleanse(s, sizeof(*s));
+        return refuse(ip, IMS_IPSEC_R_CRYPTO);
+    }
+    s->used = true;
+    s->temporary = true;
+    s->id = ++ip->last_id;
+    s->suite = choice.suite;
+    s->local = ip->offer;
+    s->spi_pc = choice.spi_pc;
+    s->spi_ps = choice.spi_ps;
+    s->port_pc = choice.port_pc;
+    s->port_ps = choice.port_ps;
+    memcpy(s->rand, rand, 16);
+    s->installed_at_ms = now_ms;
+    ip->next = i;
+    ip->failed = false;
+    return IMS_IPSEC_R_NONE;
+}
+
+void ims_ipsec_on_refresh_ok(struct ims_ipsec *ip, uint32_t expires_s, uint64_t now_ms)
+{
+    if (!ip)
+        return;
+    drop_offer(ip);
+    extend(ip, ip->cur, reg_expiry(expires_s, now_ms));
+}
+
+void ims_ipsec_on_registered(struct ims_ipsec *ip, uint32_t expires_s, uint64_t now_ms)
+{
+    uint64_t at;
+
+    if (!ip)
+        return;
+    if (ip->next < 0) {
+        ims_ipsec_on_refresh_ok(ip, expires_s, now_ms);
+        return;
+    }
+    /* The longest of the previous set's lifetime and the registration's
+     * plus 30 s (24229a.txt:5484, 33203.txt:1575). */
+    at = reg_expiry(expires_s, now_ms);
+    if (ip->cur >= 0 && set_expiry(&ip->s[ip->cur]) > at &&
+        set_expiry(&ip->s[ip->cur]) != UINT64_MAX)
+        at = set_expiry(&ip->s[ip->cur]);
+    extend(ip, ip->next, at);
+    /* New requests on the new set at once (24229a.txt:5485). */
+    if (ip->cur >= 0) {
+        ip->old = ip->cur;
+        ip->new_rx = false;
+        ip->rekeys++;
+    }
+    ip->cur = ip->next;
+    ip->next = -1;
+    ip->s[ip->cur].temporary = false;
+    drop_offer(ip);
+    ip->failed = false;
+}
+
+void ims_ipsec_on_reauth_failed(struct ims_ipsec *ip)
+{
+    if (ip)
+        drop_set(ip, ip->next);
+}
+
+void ims_ipsec_fail(struct ims_ipsec *ip, enum ims_ipsec_reason r)
+{
+    if (!ip)
+        return;
+    drop_all(ip);
+    ip->failed = true;
+    ip->reason = r;
+}
+
+void ims_ipsec_wipe_all(struct ims_ipsec *ip)
+{
+    if (!ip)
+        return;
+    drop_all(ip);
+    ims_ipsec_reset_ports(&ip->alloc);
+    ip->failed = false;
+    ip->reason = IMS_IPSEC_R_NONE;
+}
+
+size_t ims_ipsec_installed(const struct ims_ipsec *ip)
+{
+    return ip ? (size_t)ip->s[0].used + (size_t)ip->s[1].used : 0;
+}
+
+bool ims_ipsec_is_temporary_rand(const struct ims_ipsec *ip, const uint8_t rand[16])
+{
+    return ip && rand && ip->next >= 0 && memcmp(ip->s[ip->next].rand, rand, 16) == 0;
+}
+
+uint16_t ims_ipsec_port_us(const struct ims_ipsec *ip)
+{
+    return ip ? ip->alloc.port_us : 0;
+}
+
+/* One's-complement update of a checksum for one 16-bit word changed
+ * (RFC 1624 eq. 3). */
+static uint16_t csum_update(uint16_t hc, uint16_t m, uint16_t m2)
+{
+    uint32_t sum = (uint16_t)~hc + (uint32_t)(uint16_t)~m + m2;
+
+    sum = (sum & 0xffffu) + (sum >> 16);
+    sum = (sum & 0xffffu) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static uint16_t rd16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] << 8 | p[1]);
+}
+
+static void wr16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+int ims_ipsec_protect(struct ims_ipsec *ip, const struct ims_ipsec_tx *tx,
+                      const uint8_t *ip_udp, size_t len, uint8_t *out, size_t cap,
+                      size_t *out_len, ims_ipsec_set_id *used, uint64_t now_ms)
+{
+    struct ipsec_set *s;
+    size_t hl;
+    bool v4;
+    uint8_t *udp;
+    uint16_t sp, dp, cs;
+    int i = -1, rc;
+
+    if (out_len)
+        *out_len = 0;
+    if (used)
+        *used = 0;
+    if (!ip || !tx || !ip_udp || !out || !out_len || !used)
+        return IMS_ESP_E_ARG;
+    switch (tx->sel) {
+    case IMS_IPSEC_SEL_CUR:  i = ip->cur; break;
+    case IMS_IPSEC_SEL_AUTH: i = ip->next; break;
+    case IMS_IPSEC_SEL_SET:  i = find_set(ip, tx->set); break;
+    default: return IMS_ESP_E_ARG;
+    }
+    if (i < 0) {
+        ip->no_sa++;
+        return IMS_ESP_E_NO_SA;
+    }
+    s = &ip->s[i];
+    if (len < 1)
+        return IMS_ESP_E_MALFORMED;
+    v4 = (ip_udp[0] >> 4) == 4;
+    if (v4) {
+        hl = (size_t)(ip_udp[0] & 0x0f) * 4;
+        if (hl < 20 || len < hl + 8 || ip_udp[9] != 17)
+            return IMS_ESP_E_MALFORMED;
+    } else if ((ip_udp[0] >> 4) == 6) {
+        hl = 40;
+        if (len < hl + 8 || ip_udp[6] != 17)
+            return IMS_ESP_E_MALFORMED;
+    } else {
+        return IMS_ESP_E_MALFORMED;
+    }
+    if (len > sizeof(ip->scratch))
+        return IMS_ESP_E_TOO_BIG;
+    /* Requests and responses alike from port_uc to port_ps (33203.txt:1357,
+     * :1369); the UDP checksum follows the ports. */
+    memcpy(ip->scratch, ip_udp, len);
+    udp = ip->scratch + hl;
+    sp = rd16(udp);
+    dp = rd16(udp + 2);
+    cs = rd16(udp + 6);
+    wr16(udp, s->local.port_uc);
+    wr16(udp + 2, s->port_ps);
+    if (cs != 0 || !v4) {
+        cs = csum_update(cs, sp, s->local.port_uc);
+        cs = csum_update(cs, dp, s->port_ps);
+        wr16(udp + 6, cs ? cs : 0xffffu);
+    }
+    if (tx->is_response && tx->via_port != s->port_ps) {
+        ip->via_mismatch++;
+        if (!s->via_warned) {
+            s->via_warned = true;
+            LOG_WRN(IMS, "IMS IPsec: a response's Via port %u is not the P-CSCF's "
+                    "protected server port %u of SA set %u: sent to %u all the same "
+                    "(counted, further mismatches on this set not logged)",
+                    tx->via_port, s->port_ps, s->id, s->port_ps);
+        }
+    }
+    rc = ims_esp_encap(&s->esp, ip->scratch, len, out, cap, out_len, now_ms);
+    vlte_crypto_cleanse(ip->scratch, len);
+    if (rc == IMS_ESP_OK)
+        *used = s->id;
+    return rc;
+}
+
+int ims_ipsec_unprotect(struct ims_ipsec *ip, const uint8_t *esp, size_t len,
+                        uint8_t *out, size_t cap, size_t *out_len,
+                        ims_ipsec_set_id *set, bool *temporary, uint64_t now_ms)
+{
+    uint32_t spi;
+    int i, rc;
+
+    if (out_len)
+        *out_len = 0;
+    if (set)
+        *set = 0;
+    if (temporary)
+        *temporary = false;
+    if (!ip || !esp || !out || !out_len || !set || !temporary)
+        return IMS_ESP_E_ARG;
+    if (ims_esp_peek_spi(esp, len, &spi) != 0)
+        return IMS_ESP_E_MALFORMED;
+    for (i = 0; i < 2; i++)
+        if (ip->s[i].used && ims_esp_has_spi(&ip->s[i].esp, spi))
+            break;
+    if (i == 2) {
+        ip->unknown_spi++;
+        return IMS_ESP_E_UNKNOWN_SPI;
+    }
+    rc = ims_esp_decap(&ip->s[i].esp, esp, len, out, cap, out_len, now_ms);
+    if (rc != IMS_ESP_OK)
+        return rc;
+    *set = ip->s[i].id;
+    *temporary = i == ip->next;
+    if (i == ip->cur && ip->old >= 0) {
+        ip->new_rx = true;
+        maybe_retire_old(ip);
+    }
+    return IMS_ESP_OK;
+}
+
+void ims_ipsec_count_wrong_set(struct ims_ipsec *ip)
+{
+    if (ip)
+        ip->wrong_set++;
+}
+
+void ims_ipsec_txn_ref(struct ims_ipsec *ip, ims_ipsec_set_id set, int delta)
+{
+    int i;
+    struct ipsec_set *s;
+
+    if (!ip || (i = find_set(ip, set)) < 0)
+        return;
+    s = &ip->s[i];
+    if (delta < 0)
+        s->pending = (uint32_t)-delta >= s->pending ? 0 : s->pending - (uint32_t)-delta;
+    else
+        s->pending += (uint32_t)delta;
+    if (i == ip->old)
+        maybe_retire_old(ip);
+}
+
+uint64_t ims_ipsec_next_deadline(const struct ims_ipsec *ip)
+{
+    uint64_t min = UINT64_MAX;
+
+    if (!ip)
+        return min;
+    for (int i = 0; i < 2; i++) {
+        uint64_t at;
+
+        if (ip->s[i].used && (at = set_expiry(&ip->s[i])) < min)
+            min = at;
+    }
+    return min;
+}
+
+void ims_ipsec_tick(struct ims_ipsec *ip, uint64_t now_ms)
+{
+    if (!ip)
+        return;
+    for (int i = 0; i < 2; i++) {
+        if (!ip->s[i].used || now_ms < set_expiry(&ip->s[i]))
+            continue;
+        /* The UE deletes any SA whose lifetime is exceeded (33203.txt:1583). */
+        ims_esp_tick(&ip->s[i].esp, now_ms);
+        if (i == ip->next) {
+            ip->reason = IMS_IPSEC_R_TEMP_EXPIRED;     /* 24229a.txt:5489 */
+            drop_set(ip, i);
+        } else if (i == ip->cur) {
+            drop_set(ip, i);
+            if (!ip->s[0].used && !ip->s[1].used)
+                drop_offer(ip);
+        } else {
+            drop_set(ip, i);
+        }
+    }
+}
+
+void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *out)
+{
+    if (!out)
+        return;
+    memset(out, 0, sizeof(*out));
+    if (!ip)
+        return;
+    if (ip->failed)
+        out->state = IMS_IPSEC_FAILED;
+    else if (ip->cur >= 0)
+        out->state = IMS_IPSEC_ESTABLISHED;
+    else if (ip->next >= 0)
+        out->state = IMS_IPSEC_TEMPORARY;
+    else if (ip->offered)
+        out->state = IMS_IPSEC_OFFERED;
+    else
+        out->state = IMS_IPSEC_NONE;
+    out->reason = ip->reason;
+    out->totals = ip->retired;
+    for (int i = 0; i < 2; i++) {
+        const struct ipsec_set *s = &ip->s[i];
+        struct ims_ipsec_set_status *o;
+
+        if (!s->used)
+            continue;
+        o = &out->sets[out->n_sets++];
+        o->id = s->id;
+        o->role = i == ip->cur ? IMS_IPSEC_ROLE_CUR
+                : i == ip->next ? IMS_IPSEC_ROLE_NEXT : IMS_IPSEC_ROLE_OLD;
+        o->temporary = s->temporary;
+        o->suite = s->suite;
+        o->spi_uc = s->local.spi_uc;
+        o->spi_us = s->local.spi_us;
+        o->spi_pc = s->spi_pc;
+        o->spi_ps = s->spi_ps;
+        o->port_uc = s->local.port_uc;
+        o->port_us = s->local.port_us;
+        o->port_pc = s->port_pc;
+        o->port_ps = s->port_ps;
+        o->installed_at_ms = s->installed_at_ms;
+        o->expires_at_ms = set_expiry(s);
+        o->pending_txn = s->pending;
+        set_counters(s, &o->c);
+        counters_add(&out->totals, &o->c);
+    }
+    out->rekeys = ip->rekeys;
+    out->via_mismatch = ip->via_mismatch;
+    out->wrong_set_dropped = ip->wrong_set;
+    out->no_sa = ip->no_sa;
+    out->unknown_spi = ip->unknown_spi;
 }

@@ -3,10 +3,13 @@
  * random source, no thread, no I/O.
  */
 
+#define _GNU_SOURCE             /* memmem */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "../src/ims_service/ims_ip.h"
 #include "../src/ims_service/ims_ipsec.h"
 
 /* The suite the security agreement selected is the suite ESP runs. */
@@ -354,6 +357,1220 @@ static void test_default_random_source(void)
     printf("test_default_random_source: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* SA sets                                                                   */
+/* ------------------------------------------------------------------------ */
+
+#define NOW0      1000000u
+#define AWAIT_MS  64000u
+
+static const uint8_t CK1[16] = { 0xb4, 0x0b, 0xa9, 0xa3, 0xc5, 0x8b, 0x2a, 0x05,
+                                 0xbb, 0xf0, 0xd9, 0x87, 0xb2, 0x1b, 0xf8, 0xcb };
+static const uint8_t IK1[16] = { 0xf7, 0x69, 0xbc, 0xd7, 0x51, 0x04, 0x46, 0x04,
+                                 0x12, 0x76, 0x72, 0x71, 0x1c, 0x6d, 0x34, 0x41 };
+static const uint8_t CK2[16] = { 0x58, 0x34, 0x99, 0x60, 0x7a, 0x1c, 0x0b, 0x2b,
+                                 0x91, 0x43, 0x8e, 0x2c, 0x51, 0xd7, 0x3a, 0x02 };
+static const uint8_t IK2[16] = { 0x21, 0xa8, 0xc1, 0xf9, 0x29, 0x70, 0x2a, 0xdb,
+                                 0x3a, 0x05, 0x02, 0xdc, 0x0b, 0x0e, 0x96, 0x08 };
+static const uint8_t UE_IP[4] = { 10, 60, 0, 2 };
+static const uint8_t PC_IP[4] = { 10, 60, 0, 1 };
+
+enum { GCM, CBC };
+
+static struct rng g_rng;
+
+static struct ims_ipsec *new_ipsec(enum ue_ims_ipsec_policy pol)
+{
+    struct ims_ipsec_cfg cfg;
+    struct ims_ipsec *ip = NULL;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.policy = pol;
+    cfg.port_lo = 5100;
+    cfg.port_hi = 5199;
+    cfg.reg_await_auth_ms = AWAIT_MS;
+    g_rng = (struct rng){ NULL, 0, 0, 0, 0, 77 };
+    cfg.rnd = rng_draw;
+    cfg.rnd_ctx = &g_rng;
+    assert(ims_ipsec_create(&ip, &cfg) == 0 && ip);
+    return ip;
+}
+
+static void rand_of(uint8_t r[16], uint8_t k)
+{
+    memset(r, k, 16);
+}
+
+/* The four values of a Security-Client or Security-Server mechanism. */
+static void sc_values(const char *sc, uint32_t *spi_c, uint32_t *spi_s, uint16_t *port_c,
+                      uint16_t *port_s)
+{
+    const char *p = strstr(sc, "spi-c=");
+    unsigned long a, b;
+    unsigned c, d;
+
+    assert(p && sscanf(p, "spi-c=%lu;spi-s=%lu;port-c=%u;port-s=%u", &a, &b, &c, &d) == 4);
+    *spi_c = (uint32_t)a;
+    *spi_s = (uint32_t)b;
+    *port_c = (uint16_t)c;
+    *port_s = (uint16_t)d;
+}
+
+static void server_value(char *out, size_t cap, int suite, uint32_t spi_pc, uint32_t spi_ps,
+                         uint16_t port_pc, uint16_t port_ps)
+{
+    snprintf(out, cap, "ipsec-3gpp;q=0.5;alg=%s;ealg=%s;spi-c=%u;spi-s=%u;port-c=%u;port-s=%u",
+             suite == GCM ? "null" : "hmac-sha2-256-128",
+             suite == GCM ? "aes-gcm-us" : "aes-cbc",
+             spi_pc, spi_ps, port_pc, port_ps);
+}
+
+/* A 401 on the current offer: P-CSCF SPIs 9000+2k, 9001+2k, ports 6100 /
+ * 6101. */
+static enum ims_ipsec_reason challenge(struct ims_ipsec *ip, int suite, uint8_t k,
+                                       const uint8_t ck[16], const uint8_t ik[16],
+                                       uint64_t now)
+{
+    char srv[256], verify[512];
+    const char *v[1] = { srv };
+    struct ims_ipsec_verdict vd[4];
+    size_t nv = 0;
+    uint8_t rand[16];
+
+    rand_of(rand, k);
+    server_value(srv, sizeof(srv), suite, 9000u + 2u * k, 9001u + 2u * k, 6100, 6101);
+    return ims_ipsec_on_challenge(ip, v, 1, ck, ik, rand, now, verify, sizeof(verify),
+                                  vd, 4, &nv);
+}
+
+static void offer(struct ims_ipsec *ip)
+{
+    char sc[512];
+
+    assert(ims_ipsec_offer(ip, sc, sizeof(sc)) > 0);
+    assert(!strcmp(sc, ims_ipsec_current_offer(ip)));
+}
+
+/* Offer, 401 (RAND k) and 200: the set registered. */
+static void register_set(struct ims_ipsec *ip, int suite, uint8_t k, const uint8_t ck[16],
+                         const uint8_t ik[16], uint32_t expires, uint64_t now)
+{
+    offer(ip);
+    assert(challenge(ip, suite, k, ck, ik, now) == IMS_IPSEC_R_NONE);
+    ims_ipsec_on_registered(ip, expires, now);
+}
+
+static const struct ims_ipsec_set_status *role_of(const struct ims_ipsec_status *st,
+                                                  uint8_t role)
+{
+    for (unsigned i = 0; i < st->n_sets; i++)
+        if (st->sets[i].role == role)
+            return &st->sets[i];
+    return NULL;
+}
+
+static struct ims_ipsec_set_status set_of(const struct ims_ipsec *ip, uint8_t role)
+{
+    struct ims_ipsec_status st;
+    const struct ims_ipsec_set_status *s;
+
+    ims_ipsec_get_status(ip, &st);
+    s = role_of(&st, role);
+    assert(s);
+    return *s;
+}
+
+static bool has_role(const struct ims_ipsec *ip, uint8_t role)
+{
+    struct ims_ipsec_status st;
+
+    ims_ipsec_get_status(ip, &st);
+    return role_of(&st, role) != NULL;
+}
+
+/* A plaintext IPv4/UDP packet, UE -> P-CSCF, from the plain SIP port. */
+static size_t udp_pkt(uint8_t *out, size_t cap, const char *sip)
+{
+    int n = ims_ip_build_udp_ipv4(out, cap, UE_IP, PC_IP, 5062, 5060,
+                                  (const uint8_t *)sip, strlen(sip));
+
+    assert(n > 0);
+    return (size_t)n;
+}
+
+static int protect(struct ims_ipsec *ip, enum ims_ipsec_sel sel, ims_ipsec_set_id set,
+                   uint8_t *out, size_t *out_len, ims_ipsec_set_id *used, uint64_t now)
+{
+    uint8_t pkt[1024];
+    size_t n = udp_pkt(pkt, sizeof(pkt), "MESSAGE sip:x SIP/2.0\r\n\r\n");
+    struct ims_ipsec_tx tx = { sel, set, false, 0 };
+
+    return ims_ipsec_protect(ip, &tx, pkt, n, out, 2048, out_len, used, now);
+}
+
+static uint32_t esp_seq(const uint8_t *esp)
+{
+    return ((uint32_t)esp[24] << 24) | ((uint32_t)esp[25] << 16) |
+           ((uint32_t)esp[26] << 8) | esp[27];
+}
+
+static uint32_t esp_spi(const uint8_t *esp)
+{
+    return ((uint32_t)esp[20] << 24) | ((uint32_t)esp[21] << 16) |
+           ((uint32_t)esp[22] << 8) | esp[23];
+}
+
+/*
+ * The P-CSCF's side of a CBC set, as a UE-view ims_esp with every pair
+ * swapped (CBC keys do not depend on the direction; aes-gcm-us salts do, so
+ * this trick is for CBC only).
+ */
+static void mirror_of(struct ims_esp *m, const struct ims_ipsec_set_status *s,
+                      const uint8_t ck[16], const uint8_t ik[16])
+{
+    struct ims_esp_set_params p;
+
+    assert(s->suite == IMS_SEC_SUITE_HMAC_SHA256_AES_CBC);
+    memset(&p, 0, sizeof(p));
+    p.suite = ims_ipsec_suite_of(s->suite);
+    memcpy(p.ck_im, ck, 16);
+    memcpy(p.ik_im, ik, 16);
+    p.spi_uc = s->spi_pc; p.spi_us = s->spi_ps; p.spi_pc = s->spi_uc; p.spi_ps = s->spi_us;
+    p.port_uc = s->port_pc; p.port_us = s->port_ps; p.port_pc = s->port_uc;
+    p.port_ps = s->port_us;
+    p.lifetime_ms = 100000000u;
+    ims_esp_init(m, NULL);
+    assert(ims_esp_install(m, &p, 0) == IMS_ESP_OK);
+}
+
+/* The P-CSCF sends sip on the set m mirrors: port_pc -> port_us. */
+static size_t pcscf_send(struct ims_esp *m, const struct ims_ipsec_set_status *s,
+                         const char *sip, uint8_t *out, size_t cap)
+{
+    uint8_t pkt[1024];
+    size_t n;
+    int k = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), PC_IP, UE_IP, s->port_pc, s->port_us,
+                                  (const uint8_t *)sip, strlen(sip));
+
+    assert(k > 0);
+    assert(ims_esp_encap(m, pkt, (size_t)k, out, cap, &n, 1) == IMS_ESP_OK);
+    return n;
+}
+
+static int unprotect(struct ims_ipsec *ip, const uint8_t *esp, size_t n,
+                     ims_ipsec_set_id *set, bool *temp, uint64_t now)
+{
+    uint8_t out[2048];
+    size_t out_len;
+
+    return ims_ipsec_unprotect(ip, esp, n, out, sizeof(out), &out_len, set, temp, now);
+}
+
+/* --- offer and install ---------------------------------------------------- */
+
+static void test_offer_value_has_fresh_params(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    char a[512], b[512];
+    uint32_t c1, s1, c2, s2;
+    uint16_t pc1, ps1, pc2, ps2;
+    struct ims_ipsec_status st;
+
+    assert(!strcmp(ims_ipsec_current_offer(ip), ""));
+    assert(ims_ipsec_port_us(ip) == 0);
+    assert(ims_ipsec_offer(ip, a, sizeof(a)) > 0);
+    assert(!strncmp(a, "ipsec-3gpp", 10) && strstr(a, "ealg=aes-gcm-us"));
+    sc_values(a, &c1, &s1, &pc1, &ps1);
+    assert(ims_ipsec_port_us(ip) == ps1);
+    ims_ipsec_get_status(ip, &st);
+    assert(st.state == IMS_IPSEC_OFFERED && st.n_sets == 0);
+    assert(ims_ipsec_offer(ip, b, sizeof(b)) > 0);
+    sc_values(b, &c2, &s2, &pc2, &ps2);
+    assert(c2 != c1 && c2 != s1 && s2 != c1 && s2 != s1);
+    assert(pc2 != pc1 && ps2 == ps1);
+    assert(!strcmp(ims_ipsec_current_offer(ip), b));
+    /* A new path: port_us drawn again. */
+    ims_ipsec_reset_local_ports(ip);
+    assert(ims_ipsec_offer(ip, b, sizeof(b)) > 0);
+    ims_ipsec_destroy(ip);
+    printf("test_offer_value_has_fresh_params: ok\n");
+}
+
+static void test_challenge_installs_temporary_with_reg_await_auth(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    char srv[256], verify[512];
+    const char *v[1] = { srv };
+    struct ims_ipsec_verdict vd[4];
+    size_t nv = 0;
+    uint8_t rand[16];
+    uint32_t c, s;
+    uint16_t pc, ps;
+    struct ims_ipsec_status st;
+
+    offer(ip);
+    sc_values(ims_ipsec_current_offer(ip), &c, &s, &pc, &ps);
+    rand_of(rand, 1);
+    server_value(srv, sizeof(srv), GCM, 9000, 9001, 6100, 6101);
+    assert(ims_ipsec_on_challenge(ip, v, 1, CK1, IK1, rand, NOW0, verify, sizeof(verify),
+                                  vd, 4, &nv) == IMS_IPSEC_R_NONE);
+    assert(!strcmp(verify, srv));
+    assert(nv == 1 && vd[0].allowed && vd[0].suite == IMS_SEC_SUITE_AES_GCM_US);
+    assert(!strcmp(vd[0].alg, "null") && !strcmp(vd[0].ealg, "aes-gcm-us"));
+    assert(ims_ipsec_installed(ip) == 1);
+    assert(ims_ipsec_is_temporary_rand(ip, rand));
+    ims_ipsec_get_status(ip, &st);
+    assert(st.state == IMS_IPSEC_TEMPORARY && st.n_sets == 1);
+    assert(st.sets[0].role == IMS_IPSEC_ROLE_NEXT && st.sets[0].temporary);
+    assert(st.sets[0].id != 0 && st.sets[0].suite == IMS_SEC_SUITE_AES_GCM_US);
+    assert(st.sets[0].spi_uc == c && st.sets[0].spi_us == s);
+    assert(st.sets[0].port_uc == pc && st.sets[0].port_us == ps);
+    assert(st.sets[0].spi_pc == 9000 && st.sets[0].spi_ps == 9001);
+    assert(st.sets[0].port_pc == 6100 && st.sets[0].port_ps == 6101);
+    assert(st.sets[0].installed_at_ms == NOW0);
+    assert(st.sets[0].expires_at_ms == NOW0 + AWAIT_MS);
+    assert(ims_ipsec_next_deadline(ip) == NOW0 + AWAIT_MS);
+    ims_ipsec_destroy(ip);
+    printf("test_challenge_installs_temporary_with_reg_await_auth: ok\n");
+}
+
+static void test_same_rand_as_cur_refused(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    offer(ip);
+    assert(challenge(ip, GCM, 1, CK2, IK2, NOW0 + 1000) == IMS_IPSEC_R_RAND_REUSED);
+    assert(ims_ipsec_installed(ip) == 1 && !has_role(ip, IMS_IPSEC_ROLE_NEXT));
+    ims_ipsec_destroy(ip);
+    printf("test_same_rand_as_cur_refused: ok\n");
+}
+
+static void test_retransmitted_challenge_no_reinstall_counters_kept(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    uint8_t esp[2048];
+    size_t n;
+    ims_ipsec_set_id used, first;
+
+    offer(ip);
+    assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NONE);
+    assert(protect(ip, IMS_IPSEC_SEL_AUTH, 0, esp, &n, &used, NOW0) == IMS_ESP_OK);
+    assert(esp_seq(esp) == 1);
+    first = used;
+    /* The same 401 again, even with other keys: nothing reinstalled. */
+    assert(challenge(ip, GCM, 1, CK2, IK2, NOW0 + 500) == IMS_IPSEC_R_RETRANSMIT);
+    assert(ims_ipsec_installed(ip) == 1);
+    assert(protect(ip, IMS_IPSEC_SEL_AUTH, 0, esp, &n, &used, NOW0 + 600) == IMS_ESP_OK);
+    assert(used == first && esp_seq(esp) == 2);
+    assert(set_of(ip, IMS_IPSEC_ROLE_NEXT).c.packets == 2);
+    /* Nor did its lifetime move. */
+    assert(set_of(ip, IMS_IPSEC_ROLE_NEXT).expires_at_ms == NOW0 + AWAIT_MS);
+    ims_ipsec_destroy(ip);
+    printf("test_retransmitted_challenge_no_reinstall_counters_kept: ok\n");
+}
+
+/* One registration procedure at a time (33203.txt:1561): a new 401 while
+ * a temporary set exists replaces it. */
+static void test_new_challenge_replaces_temporary(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    ims_ipsec_set_id first;
+    uint8_t r1[16];
+
+    offer(ip);
+    assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NONE);
+    first = set_of(ip, IMS_IPSEC_ROLE_NEXT).id;
+    assert(challenge(ip, GCM, 2, CK2, IK2, NOW0 + 10) == IMS_IPSEC_R_NONE);
+    assert(ims_ipsec_installed(ip) == 1);
+    assert(set_of(ip, IMS_IPSEC_ROLE_NEXT).id > first);
+    rand_of(r1, 1);
+    assert(!ims_ipsec_is_temporary_rand(ip, r1));
+    ims_ipsec_txn_ref(ip, first, +1);            /* a stale id: ignored */
+    assert(set_of(ip, IMS_IPSEC_ROLE_NEXT).pending_txn == 0);
+    ims_ipsec_destroy(ip);
+    printf("test_new_challenge_replaces_temporary: ok\n");
+}
+
+/* A 401 to a REGISTER without Security-Client: no local parameters. */
+static void test_challenge_without_offer_refused(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+
+    assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NO_PORT);
+    assert(ims_ipsec_installed(ip) == 0);
+    ims_ipsec_destroy(ip);
+    printf("test_challenge_without_offer_refused: ok\n");
+}
+
+/* --- negotiation failures ------------------------------------------------- */
+
+static void test_bad_server_is_failure(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    const char *v[2] = { "ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=9000;spi-s=9001;"
+                         "port-c=6100;port-s=6101", "ipsec-3gpp;;;=" };
+    char verify[512];
+    struct ims_ipsec_verdict vd[4];
+    size_t nv = 7;
+    uint8_t rand[16];
+    struct ims_ipsec_status st;
+
+    rand_of(rand, 1);
+    offer(ip);
+    assert(ims_ipsec_on_challenge(ip, v, 2, CK1, IK1, rand, NOW0, verify, sizeof(verify),
+                                  vd, 4, &nv) == IMS_IPSEC_R_BAD_SERVER);
+    assert(ims_ipsec_installed(ip) == 0 && nv == 0);
+    ims_ipsec_get_status(ip, &st);
+    assert(st.reason == IMS_IPSEC_R_BAD_SERVER);
+    /* An empty value is no valid Security-Server either. */
+    v[1] = "";
+    assert(ims_ipsec_on_challenge(ip, v, 2, CK1, IK1, rand, NOW0, verify, sizeof(verify),
+                                  vd, 4, &nv) == IMS_IPSEC_R_BAD_SERVER);
+    /* A Security-Verify that does not fit. */
+    assert(ims_ipsec_on_challenge(ip, v, 1, CK1, IK1, rand, NOW0, verify, 10,
+                                  vd, 4, &nv) == IMS_IPSEC_R_BAD_SERVER);
+    assert(ims_ipsec_installed(ip) == 0);
+    ims_ipsec_destroy(ip);
+    printf("test_bad_server_is_failure: ok\n");
+}
+
+static void test_no_server_is_failure(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    char verify[512];
+    struct ims_ipsec_verdict vd[4];
+    size_t nv = 7;
+    uint8_t rand[16];
+
+    rand_of(rand, 1);
+    offer(ip);
+    assert(ims_ipsec_on_challenge(ip, NULL, 0, CK1, IK1, rand, NOW0, verify, sizeof(verify),
+                                  vd, 4, &nv) == IMS_IPSEC_R_NO_SERVER);
+    assert(ims_ipsec_installed(ip) == 0 && nv == 0);
+    ims_ipsec_destroy(ip);
+    printf("test_no_server_is_failure: ok\n");
+}
+
+static void test_no_common_verdicts_per_offer(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    const char *v[2] = {
+        "ipsec-3gpp;q=0.9;alg=hmac-sha2-256-128;ealg=aes-cbc;spi-c=9000;spi-s=9001;"
+        "port-c=6100;port-s=6101, ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=9002;"
+        "spi-s=9003;port-c=6100;port-s=6101",
+        "ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;spi-c=9004;spi-s=9005;"
+        "port-c=6100;port-s=6101" };
+    char verify[512];
+    struct ims_ipsec_verdict vd[4];
+    size_t nv = 0;
+    uint8_t rand[16];
+
+    rand_of(rand, 1);
+    offer(ip);
+    /* standard: none of the three is aes-gcm-us. */
+    assert(ims_ipsec_on_challenge(ip, v, 2, CK1, IK1, rand, NOW0, verify, sizeof(verify),
+                                  vd, 4, &nv) == IMS_IPSEC_R_NO_COMMON);
+    assert(nv == 3);
+    assert(!vd[0].allowed && !strcmp(vd[0].alg, "hmac-sha2-256-128") &&
+           !strcmp(vd[0].ealg, "aes-cbc") && vd[0].suite == IMS_SEC_SUITE_NONE);
+    assert(!vd[1].allowed && !strcmp(vd[1].alg, "hmac-sha-1-96") && !strcmp(vd[1].ealg, "null"));
+    assert(!vd[2].allowed && !strcmp(vd[2].ealg, "aes-cbc"));
+    assert(ims_ipsec_installed(ip) == 0);
+    /* max_verdicts bounds what is written. */
+    assert(ims_ipsec_on_challenge(ip, v, 2, CK1, IK1, rand, NOW0, verify, sizeof(verify),
+                                  vd, 1, &nv) == IMS_IPSEC_R_NO_COMMON);
+    assert(nv == 1);
+    ims_ipsec_destroy(ip);
+
+    /* lab-compat: the first two allowed or not, server order kept, and the
+     * highest q chosen. */
+    ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+    offer(ip);
+    assert(ims_ipsec_on_challenge(ip, v, 2, CK1, IK1, rand, NOW0, verify, sizeof(verify),
+                                  vd, 4, &nv) == IMS_IPSEC_R_NONE);
+    assert(nv == 3 && vd[0].allowed && vd[0].suite == IMS_SEC_SUITE_HMAC_SHA256_AES_CBC);
+    assert(!vd[1].allowed && vd[2].allowed && vd[2].suite == IMS_SEC_SUITE_HMAC_SHA1_AES_CBC);
+    assert(set_of(ip, IMS_IPSEC_ROLE_NEXT).suite == IMS_SEC_SUITE_HMAC_SHA256_AES_CBC);
+    assert(set_of(ip, IMS_IPSEC_ROLE_NEXT).spi_pc == 9000);
+    ims_ipsec_destroy(ip);
+    printf("test_no_common_verdicts_per_offer: ok\n");
+}
+
+/* --- lifetimes ------------------------------------------------------------- */
+
+static void test_registered_lifetime_max_rule(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_set_status s;
+
+    /* Initial: reg-await-auth left, expires 600 -> 630 s. */
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    s = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    assert(s.expires_at_ms == NOW0 + 630000u);
+    /* Re-authentication with 500 s left on the old set, expires 600: 630 s. */
+    register_set(ip, GCM, 2, CK2, IK2, 600, NOW0 + 130000u);
+    s = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    assert(s.expires_at_ms == NOW0 + 130000u + 630000u);
+    ims_ipsec_destroy(ip);
+
+    /* Re-authentication with 900 s left on the old set, expires 600: the
+     * new set gets the old one's 900 s (24229a.txt:5484, 33203.txt:1575). */
+    ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    register_set(ip, GCM, 1, CK1, IK1, 3600, NOW0);
+    {
+        uint64_t old_exp = set_of(ip, IMS_IPSEC_ROLE_CUR).expires_at_ms;
+        uint64_t t = old_exp - 900000u;
+
+        register_set(ip, GCM, 2, CK2, IK2, 600, t);
+        assert(set_of(ip, IMS_IPSEC_ROLE_CUR).expires_at_ms == old_exp);
+        assert(set_of(ip, IMS_IPSEC_ROLE_OLD).expires_at_ms == old_exp);
+    }
+    ims_ipsec_destroy(ip);
+    printf("test_registered_lifetime_max_rule: ok\n");
+}
+
+static void test_refresh_ok_drops_offer_keeps_spis(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_set_status a, b;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    a = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    offer(ip);
+    ims_ipsec_on_refresh_ok(ip, 600, NOW0 + 300000u);
+    assert(!strcmp(ims_ipsec_current_offer(ip), ""));
+    b = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    assert(b.id == a.id && b.spi_uc == a.spi_uc && b.spi_us == a.spi_us);
+    assert(b.port_uc == a.port_uc && b.port_us == a.port_us);
+    assert(b.expires_at_ms == NOW0 + 300000u + 630000u);
+    /* Shorter: kept. */
+    ims_ipsec_on_refresh_ok(ip, 60, NOW0 + 310000u);
+    assert(set_of(ip, IMS_IPSEC_ROLE_CUR).expires_at_ms == NOW0 + 300000u + 630000u);
+    assert(ims_ipsec_installed(ip) == 1);
+    /* A 401 now has no offer to install on. */
+    assert(challenge(ip, GCM, 2, CK2, IK2, NOW0 + 320000u) == IMS_IPSEC_R_NO_PORT);
+    ims_ipsec_destroy(ip);
+    printf("test_refresh_ok_drops_offer_keeps_spis: ok\n");
+}
+
+/* --- message selection ----------------------------------------------------- */
+
+static void test_auth_register_on_temporary_others_on_cur(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_set_status cur, next;
+    uint8_t esp[2048];
+    size_t n;
+    ims_ipsec_set_id used;
+
+    /* Initial registration: nothing but the authentication REGISTER. */
+    offer(ip);
+    assert(protect(ip, IMS_IPSEC_SEL_AUTH, 0, esp, &n, &used, NOW0) == IMS_ESP_E_NO_SA);
+    assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NONE);
+    assert(protect(ip, IMS_IPSEC_SEL_CUR, 0, esp, &n, &used, NOW0) == IMS_ESP_E_NO_SA);
+    assert(n == 0 && used == 0);
+    ims_ipsec_on_registered(ip, 600, NOW0);
+    /* No temporary set: SEL_AUTH refused. */
+    assert(protect(ip, IMS_IPSEC_SEL_AUTH, 0, esp, &n, &used, NOW0) == IMS_ESP_E_NO_SA);
+
+    /* Re-authentication in progress. */
+    offer(ip);
+    assert(challenge(ip, GCM, 2, CK2, IK2, NOW0 + 1000) == IMS_IPSEC_R_NONE);
+    cur = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    next = set_of(ip, IMS_IPSEC_ROLE_NEXT);
+    assert(protect(ip, IMS_IPSEC_SEL_AUTH, 0, esp, &n, &used, NOW0 + 1000) == IMS_ESP_OK);
+    assert(used == next.id && esp_spi(esp) == next.spi_ps);
+    assert(protect(ip, IMS_IPSEC_SEL_CUR, 0, esp, &n, &used, NOW0 + 1000) == IMS_ESP_OK);
+    assert(used == cur.id && esp_spi(esp) == cur.spi_ps);
+    ims_ipsec_destroy(ip);
+    printf("test_auth_register_on_temporary_others_on_cur: ok\n");
+}
+
+static void test_new_requests_on_new_set_after_200(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    ims_ipsec_set_id old_id, new_id, used;
+    uint8_t esp[2048];
+    size_t n;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    old_id = set_of(ip, IMS_IPSEC_ROLE_CUR).id;
+    register_set(ip, GCM, 2, CK2, IK2, 600, NOW0 + 1000);
+    new_id = set_of(ip, IMS_IPSEC_ROLE_CUR).id;
+    assert(new_id != old_id && set_of(ip, IMS_IPSEC_ROLE_OLD).id == old_id);
+    assert(protect(ip, IMS_IPSEC_SEL_CUR, 0, esp, &n, &used, NOW0 + 2000) == IMS_ESP_OK);
+    assert(used == new_id && esp_spi(esp) == set_of(ip, IMS_IPSEC_ROLE_CUR).spi_ps);
+    ims_ipsec_destroy(ip);
+    printf("test_new_requests_on_new_set_after_200: ok\n");
+}
+
+static void test_pending_transaction_stays_on_old_set(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    ims_ipsec_set_id old_id, used;
+    uint8_t esp[2048];
+    size_t n;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    old_id = set_of(ip, IMS_IPSEC_ROLE_CUR).id;
+    ims_ipsec_txn_ref(ip, old_id, +1);
+    register_set(ip, GCM, 2, CK2, IK2, 600, NOW0 + 1000);
+    assert(set_of(ip, IMS_IPSEC_ROLE_OLD).pending_txn == 1);
+    assert(protect(ip, IMS_IPSEC_SEL_SET, old_id, esp, &n, &used, NOW0 + 2000) == IMS_ESP_OK);
+    assert(used == old_id && esp_spi(esp) == set_of(ip, IMS_IPSEC_ROLE_OLD).spi_ps);
+    ims_ipsec_destroy(ip);
+    printf("test_pending_transaction_stays_on_old_set: ok\n");
+}
+
+/* The UDP checksum of an IPv4 packet is right (0 counts as none). */
+static bool udp_csum_ok(const uint8_t *pkt, size_t len)
+{
+    size_t ihl = (size_t)(pkt[0] & 0x0f) * 4, ulen = len - ihl;
+    uint32_t sum = 0;
+
+    if (pkt[ihl + 6] == 0 && pkt[ihl + 7] == 0)
+        return true;
+    for (int i = 12; i < 20; i += 2)
+        sum += (uint32_t)(pkt[i] << 8 | pkt[i + 1]);
+    sum += 17 + (uint32_t)ulen;
+    for (size_t i = 0; i < ulen; i += 2)
+        sum += (uint32_t)(pkt[ihl + i] << 8 | (i + 1 < ulen ? pkt[ihl + i + 1] : 0));
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    return sum == 0xffff;
+}
+
+static void test_response_ports_uc_to_ps_of_set(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+    struct ims_ipsec_set_status s;
+    struct ims_esp m;
+    uint8_t pkt[1024], esp[2048], in[2048];
+    size_t n, k, in_len;
+    ims_ipsec_set_id used;
+    const char *sip = "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.60.0.1:6101\r\n\r\n";
+
+    register_set(ip, CBC, 1, CK1, IK1, 600, NOW0);
+    s = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    mirror_of(&m, &s, CK1, IK1);
+    k = udp_pkt(pkt, sizeof(pkt), sip);
+    assert(udp_csum_ok(pkt, k));
+    {
+        struct ims_ipsec_tx tx = { IMS_IPSEC_SEL_SET, s.id, true, 6101 };
+
+        assert(ims_ipsec_protect(ip, &tx, pkt, k, esp, sizeof(esp), &n, &used, NOW0) ==
+               IMS_ESP_OK);
+    }
+    /* The P-CSCF opens it on its port_ps SA: ports port_uc -> port_ps. */
+    assert(ims_esp_decap(&m, esp, n, in, sizeof(in), &in_len, 1) == IMS_ESP_OK);
+    assert((in[20] << 8 | in[21]) == s.port_uc && (in[22] << 8 | in[23]) == s.port_ps);
+    assert(!memcmp(in + 28, sip, strlen(sip)));
+    assert(udp_csum_ok(in, in_len));
+    /* A request goes the same way, from port_uc to port_ps. */
+    assert(protect(ip, IMS_IPSEC_SEL_CUR, 0, esp, &n, &used, NOW0) == IMS_ESP_OK);
+    assert(ims_esp_decap(&m, esp, n, in, sizeof(in), &in_len, 1) == IMS_ESP_OK);
+    assert((in[20] << 8 | in[21]) == s.port_uc && (in[22] << 8 | in[23]) == s.port_ps);
+    assert(udp_csum_ok(in, in_len));
+    /* A zero UDP checksum stays zero. */
+    pkt[26] = pkt[27] = 0;
+    {
+        struct ims_ipsec_tx tx = { IMS_IPSEC_SEL_CUR, 0, false, 0 };
+
+        assert(ims_ipsec_protect(ip, &tx, pkt, k, esp, sizeof(esp), &n, &used, NOW0) ==
+               IMS_ESP_OK);
+    }
+    assert(ims_esp_decap(&m, esp, n, in, sizeof(in), &in_len, 1) == IMS_ESP_OK);
+    assert(in[26] == 0 && in[27] == 0);
+    /* Not an IP/UDP packet. */
+    {
+        struct ims_ipsec_tx tx = { IMS_IPSEC_SEL_CUR, 0, false, 0 };
+
+        pkt[9] = 6;
+        assert(ims_ipsec_protect(ip, &tx, pkt, k, esp, sizeof(esp), &n, &used, NOW0) ==
+               IMS_ESP_E_MALFORMED);
+        assert(n == 0 && used == 0);
+    }
+    ims_esp_destroy(&m);
+    ims_ipsec_destroy(ip);
+    printf("test_response_ports_uc_to_ps_of_set: ok\n");
+}
+
+static void test_via_mismatch_counted(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_set_status s;
+    struct ims_ipsec_status st;
+    uint8_t pkt[1024], esp[2048];
+    size_t n, k;
+    ims_ipsec_set_id used;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    s = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    k = udp_pkt(pkt, sizeof(pkt), "SIP/2.0 200 OK\r\n\r\n");
+    {
+        struct ims_ipsec_tx ok = { IMS_IPSEC_SEL_SET, s.id, true, s.port_ps };
+        struct ims_ipsec_tx bad = { IMS_IPSEC_SEL_SET, s.id, true, 5060 };
+        struct ims_ipsec_tx req = { IMS_IPSEC_SEL_CUR, 0, false, 5060 };
+
+        assert(ims_ipsec_protect(ip, &ok, pkt, k, esp, sizeof(esp), &n, &used, NOW0) == 0);
+        assert(ims_ipsec_protect(ip, &bad, pkt, k, esp, sizeof(esp), &n, &used, NOW0) == 0);
+        assert(ims_ipsec_protect(ip, &bad, pkt, k, esp, sizeof(esp), &n, &used, NOW0) == 0);
+        /* A request's via_port means nothing. */
+        assert(ims_ipsec_protect(ip, &req, pkt, k, esp, sizeof(esp), &n, &used, NOW0) == 0);
+    }
+    ims_ipsec_get_status(ip, &st);
+    assert(st.via_mismatch == 2);
+    ims_ipsec_destroy(ip);
+    printf("test_via_mismatch_counted: ok\n");
+}
+
+static void test_stale_set_id_no_sa(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_status st;
+    ims_ipsec_set_id first, used;
+    uint8_t esp[2048];
+    size_t n;
+
+    offer(ip);
+    assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NONE);
+    first = set_of(ip, IMS_IPSEC_ROLE_NEXT).id;
+    ims_ipsec_on_reauth_failed(ip);
+    assert(protect(ip, IMS_IPSEC_SEL_SET, first, esp, &n, &used, NOW0) == IMS_ESP_E_NO_SA);
+    /* A new set never takes an old id. */
+    offer(ip);
+    assert(challenge(ip, GCM, 2, CK2, IK2, NOW0) == IMS_IPSEC_R_NONE);
+    assert(set_of(ip, IMS_IPSEC_ROLE_NEXT).id != first);
+    assert(protect(ip, IMS_IPSEC_SEL_SET, first, esp, &n, &used, NOW0) == IMS_ESP_E_NO_SA);
+    assert(protect(ip, IMS_IPSEC_SEL_SET, 0, esp, &n, &used, NOW0) == IMS_ESP_E_NO_SA);
+    ims_ipsec_get_status(ip, &st);
+    assert(st.no_sa == 3);
+    ims_ipsec_destroy(ip);
+    printf("test_stale_set_id_no_sa: ok\n");
+}
+
+/* Every request kind outside a transaction goes on cur, SUBSCRIBE and its
+ * refresh included; nothing depends on the method. */
+static void test_subscribe_follows_set_rules(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    uint8_t pkt[1024], esp[2048];
+    size_t n, k;
+    ims_ipsec_set_id used, old_id;
+    struct ims_ipsec_tx cur = { IMS_IPSEC_SEL_CUR, 0, false, 0 };
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    old_id = set_of(ip, IMS_IPSEC_ROLE_CUR).id;
+    k = udp_pkt(pkt, sizeof(pkt), "SUBSCRIBE sip:u@ims.test SIP/2.0\r\nEvent: reg\r\n\r\n");
+    assert(ims_ipsec_protect(ip, &cur, pkt, k, esp, sizeof(esp), &n, &used, NOW0) == 0);
+    assert(used == old_id);
+    ims_ipsec_txn_ref(ip, used, +1);
+    /* A re-authentication while the SUBSCRIBE is pending: it stays on its
+     * set, a refresh SUBSCRIBE after the 200 goes on the new one. */
+    register_set(ip, GCM, 2, CK2, IK2, 600, NOW0 + 1000);
+    {
+        struct ims_ipsec_tx same = { IMS_IPSEC_SEL_SET, old_id, false, 0 };
+
+        assert(ims_ipsec_protect(ip, &same, pkt, k, esp, sizeof(esp), &n, &used, NOW0) == 0);
+        assert(used == old_id);
+    }
+    assert(ims_ipsec_protect(ip, &cur, pkt, k, esp, sizeof(esp), &n, &used, NOW0) == 0);
+    assert(used == set_of(ip, IMS_IPSEC_ROLE_CUR).id && used != old_id);
+    ims_ipsec_destroy(ip);
+    printf("test_subscribe_follows_set_rules: ok\n");
+}
+
+/* --- old-set retirement ---------------------------------------------------- */
+
+/* A re-authenticated pair on CBC, with the P-CSCF's mirrors of both sets. */
+struct reauth {
+    struct ims_ipsec *ip;
+    struct ims_ipsec_set_status old, cur;
+    struct ims_esp m_old, m_cur;
+};
+
+static void reauth_setup(struct reauth *r, int old_pending)
+{
+    r->ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+    register_set(r->ip, CBC, 1, CK1, IK1, 600, NOW0);
+    r->old = set_of(r->ip, IMS_IPSEC_ROLE_CUR);
+    if (old_pending)
+        ims_ipsec_txn_ref(r->ip, r->old.id, old_pending);
+    offer(r->ip);
+    assert(challenge(r->ip, CBC, 2, CK2, IK2, NOW0 + 1000) == IMS_IPSEC_R_NONE);
+    r->cur = set_of(r->ip, IMS_IPSEC_ROLE_NEXT);
+    mirror_of(&r->m_old, &r->old, CK1, IK1);
+    mirror_of(&r->m_cur, &r->cur, CK2, IK2);
+}
+
+static void reauth_done(struct reauth *r)
+{
+    ims_esp_destroy(&r->m_old);
+    ims_esp_destroy(&r->m_cur);
+    ims_ipsec_destroy(r->ip);
+}
+
+/* The 200 that concludes the authentication, received on the temporary
+ * set, then the registration. */
+static void reauth_200(struct reauth *r)
+{
+    uint8_t esp[2048];
+    size_t n = pcscf_send(&r->m_cur, &r->cur, "SIP/2.0 200 OK\r\n\r\n", esp, sizeof(esp));
+    ims_ipsec_set_id set;
+    bool temp = false;
+
+    assert(unprotect(r->ip, esp, n, &set, &temp, NOW0 + 1100) == IMS_ESP_OK);
+    assert(set == r->cur.id && temp);
+    ims_ipsec_on_registered(r->ip, 600, NOW0 + 1100);
+}
+
+static void test_old_set_kept_until_first_non_auth_on_new(void)
+{
+    struct reauth r;
+    uint8_t esp[2048];
+    size_t n;
+    ims_ipsec_set_id set;
+    bool temp;
+
+    reauth_setup(&r, 0);
+    reauth_200(&r);
+    /* The 200 alone does not retire it. */
+    assert(ims_ipsec_installed(r.ip) == 2 && has_role(r.ip, IMS_IPSEC_ROLE_OLD));
+    /* A message on the old set does not either. */
+    n = pcscf_send(&r.m_old, &r.old, "MESSAGE sip:u SIP/2.0\r\n\r\n", esp, sizeof(esp));
+    assert(unprotect(r.ip, esp, n, &set, &temp, NOW0 + 1200) == IMS_ESP_OK);
+    assert(set == r.old.id && !temp);
+    assert(ims_ipsec_installed(r.ip) == 2);
+    /* A forged packet with the new set's SPI (bad ICV) does not either. */
+    n = pcscf_send(&r.m_cur, &r.cur, "MESSAGE sip:u SIP/2.0\r\n\r\n", esp, sizeof(esp));
+    esp[n - 1] ^= 1;
+    assert(unprotect(r.ip, esp, n, &set, &temp, NOW0 + 1200) == IMS_ESP_E_ICV);
+    assert(ims_ipsec_installed(r.ip) == 2);
+    /* Nor did it count as the first message: a transaction ending on old
+     * leaves old in place. */
+    ims_ipsec_txn_ref(r.ip, r.old.id, +1);
+    ims_ipsec_txn_ref(r.ip, r.old.id, -1);
+    assert(ims_ipsec_installed(r.ip) == 2);
+    reauth_done(&r);
+    printf("test_old_set_kept_until_first_non_auth_on_new: ok\n");
+}
+
+static void test_old_set_deleted_when_idle_after_first_on_new(void)
+{
+    struct reauth r;
+    uint8_t esp[2048];
+    size_t n;
+    ims_ipsec_set_id set, used;
+    bool temp = true;
+
+    reauth_setup(&r, 0);
+    reauth_200(&r);
+    n = pcscf_send(&r.m_cur, &r.cur, "MESSAGE sip:u SIP/2.0\r\n\r\n", esp, sizeof(esp));
+    assert(unprotect(r.ip, esp, n, &set, &temp, NOW0 + 1200) == IMS_ESP_OK);
+    assert(set == r.cur.id && !temp);
+    assert(ims_ipsec_installed(r.ip) == 1 && !has_role(r.ip, IMS_IPSEC_ROLE_OLD));
+    assert(protect(r.ip, IMS_IPSEC_SEL_SET, r.old.id, esp, &n, &used, NOW0) ==
+           IMS_ESP_E_NO_SA);
+    /* Its SPIs are gone too. */
+    n = pcscf_send(&r.m_old, &r.old, "MESSAGE sip:u SIP/2.0\r\n\r\n", esp, sizeof(esp));
+    assert(unprotect(r.ip, esp, n, &set, &temp, NOW0 + 1300) == IMS_ESP_E_UNKNOWN_SPI);
+    {
+        struct ims_ipsec_status st;
+
+        ims_ipsec_get_status(r.ip, &st);
+        assert(st.unknown_spi == 1 && st.rekeys == 1);
+    }
+    reauth_done(&r);
+    printf("test_old_set_deleted_when_idle_after_first_on_new: ok\n");
+}
+
+static void test_ringing_invite_keeps_old_set(void)
+{
+    struct reauth r;
+    uint8_t esp[2048];
+    size_t n;
+    ims_ipsec_set_id set;
+    bool temp;
+
+    reauth_setup(&r, 1);                         /* an INVITE ringing on old */
+    reauth_200(&r);
+    n = pcscf_send(&r.m_cur, &r.cur, "MESSAGE sip:u SIP/2.0\r\n\r\n", esp, sizeof(esp));
+    assert(unprotect(r.ip, esp, n, &set, &temp, NOW0 + 1200) == IMS_ESP_OK);
+    assert(ims_ipsec_installed(r.ip) == 2);
+    assert(set_of(r.ip, IMS_IPSEC_ROLE_OLD).pending_txn == 1);
+    /* The INVITE ends: old goes at once. */
+    ims_ipsec_txn_ref(r.ip, r.old.id, -1);
+    assert(ims_ipsec_installed(r.ip) == 1 && !has_role(r.ip, IMS_IPSEC_ROLE_OLD));
+    reauth_done(&r);
+
+    /* Ending before the first message on the new set: old stays, and goes
+     * at that message. */
+    reauth_setup(&r, 1);
+    reauth_200(&r);
+    ims_ipsec_txn_ref(r.ip, r.old.id, -1);
+    ims_ipsec_txn_ref(r.ip, r.old.id, -1);       /* never below 0 */
+    assert(ims_ipsec_installed(r.ip) == 2);
+    assert(set_of(r.ip, IMS_IPSEC_ROLE_OLD).pending_txn == 0);
+    ims_ipsec_txn_ref(r.ip, r.old.id, +1);
+    assert(set_of(r.ip, IMS_IPSEC_ROLE_OLD).pending_txn == 1);
+    ims_ipsec_txn_ref(r.ip, r.old.id, -1);
+    n = pcscf_send(&r.m_cur, &r.cur, "MESSAGE sip:u SIP/2.0\r\n\r\n", esp, sizeof(esp));
+    assert(unprotect(r.ip, esp, n, &set, &temp, NOW0 + 1200) == IMS_ESP_OK);
+    assert(ims_ipsec_installed(r.ip) == 1);
+    reauth_done(&r);
+    printf("test_ringing_invite_keeps_old_set: ok\n");
+}
+
+static void test_old_set_deleted_at_expiry(void)
+{
+    struct reauth r;
+    uint8_t esp[2048];
+    size_t n;
+    ims_ipsec_set_id used;
+    struct ims_ipsec_status st;
+    uint64_t old_exp;
+
+    reauth_setup(&r, 1);
+    reauth_200(&r);
+    old_exp = set_of(r.ip, IMS_IPSEC_ROLE_OLD).expires_at_ms;
+    assert(ims_ipsec_next_deadline(r.ip) == old_exp);
+    ims_ipsec_tick(r.ip, old_exp - 1);
+    assert(ims_ipsec_installed(r.ip) == 2);
+    ims_ipsec_tick(r.ip, old_exp);
+    assert(ims_ipsec_installed(r.ip) == 1 && has_role(r.ip, IMS_IPSEC_ROLE_CUR));
+    /* Its pending transaction fails, counted, never falls back. */
+    assert(protect(r.ip, IMS_IPSEC_SEL_SET, r.old.id, esp, &n, &used, old_exp) ==
+           IMS_ESP_E_NO_SA);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.no_sa == 1 && st.state == IMS_IPSEC_ESTABLISHED);
+    reauth_done(&r);
+    printf("test_old_set_deleted_at_expiry: ok\n");
+}
+
+static void test_second_reauth_deletes_retiring_set(void)
+{
+    struct reauth r;
+    uint8_t esp[2048];
+    size_t n;
+    ims_ipsec_set_id used;
+    struct ims_ipsec_status st;
+
+    reauth_setup(&r, 1);
+    reauth_200(&r);
+    offer(r.ip);
+    assert(challenge(r.ip, CBC, 3, CK1, IK2, NOW0 + 5000) == IMS_IPSEC_R_NONE);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.n_sets == 2 && role_of(&st, IMS_IPSEC_ROLE_CUR)->id == r.cur.id);
+    assert(role_of(&st, IMS_IPSEC_ROLE_NEXT) && !role_of(&st, IMS_IPSEC_ROLE_OLD));
+    assert(protect(r.ip, IMS_IPSEC_SEL_SET, r.old.id, esp, &n, &used, NOW0 + 5000) ==
+           IMS_ESP_E_NO_SA);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.no_sa == 1);
+    reauth_done(&r);
+    printf("test_second_reauth_deletes_retiring_set: ok\n");
+}
+
+/* --- re-authentication outcomes -------------------------------------------- */
+
+static void test_reauth_two_sets_coexist(void)
+{
+    struct reauth r;
+    uint8_t esp[2048];
+    size_t n;
+    uint32_t spi;
+    ims_ipsec_set_id set;
+    bool temp;
+
+    reauth_setup(&r, 0);
+    assert(ims_ipsec_installed(r.ip) == 2);
+    /* Inbound SPIs never shared between the sets. */
+    assert(r.cur.spi_uc != r.old.spi_uc && r.cur.spi_uc != r.old.spi_us);
+    assert(r.cur.spi_us != r.old.spi_uc && r.cur.spi_us != r.old.spi_us);
+    n = pcscf_send(&r.m_old, &r.old, "MESSAGE sip:u SIP/2.0\r\n\r\n", esp, sizeof(esp));
+    assert(ims_esp_peek_spi(esp, n, &spi) == 0 && spi == r.old.spi_us);
+    assert(unprotect(r.ip, esp, n, &set, &temp, NOW0 + 1200) == IMS_ESP_OK);
+    assert(set == r.old.id && !temp);
+    n = pcscf_send(&r.m_cur, &r.cur, "SIP/2.0 200 OK\r\n\r\n", esp, sizeof(esp));
+    assert(ims_esp_peek_spi(esp, n, &spi) == 0 && spi == r.cur.spi_us);
+    assert(unprotect(r.ip, esp, n, &set, &temp, NOW0 + 1200) == IMS_ESP_OK);
+    assert(set == r.cur.id && temp);
+    reauth_done(&r);
+    printf("test_reauth_two_sets_coexist: ok\n");
+}
+
+static void test_temporary_set_message_flagged(void)
+{
+    struct reauth r;
+    uint8_t esp[2048];
+    size_t n;
+    ims_ipsec_set_id set;
+    bool temp = false;
+    struct ims_ipsec_status st;
+
+    reauth_setup(&r, 0);
+    n = pcscf_send(&r.m_cur, &r.cur, "MESSAGE sip:u SIP/2.0\r\n\r\n", esp, sizeof(esp));
+    assert(unprotect(r.ip, esp, n, &set, &temp, NOW0 + 1200) == IMS_ESP_OK);
+    assert(temp && set == r.cur.id);
+    ims_ipsec_count_wrong_set(r.ip);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.wrong_set_dropped == 1);
+    reauth_done(&r);
+    printf("test_temporary_set_message_flagged: ok\n");
+}
+
+static void test_reauth_failed_keeps_old(void)
+{
+    struct reauth r;
+    ims_ipsec_set_id used;
+    uint8_t esp[2048];
+    size_t n;
+    struct ims_ipsec_status st;
+
+    reauth_setup(&r, 0);
+    ims_ipsec_on_reauth_failed(r.ip);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.n_sets == 1 && st.sets[0].id == r.old.id && st.sets[0].role == IMS_IPSEC_ROLE_CUR);
+    assert(st.state == IMS_IPSEC_ESTABLISHED);
+    assert(protect(r.ip, IMS_IPSEC_SEL_CUR, 0, esp, &n, &used, NOW0 + 2000) == IMS_ESP_OK);
+    assert(used == r.old.id);
+    assert(protect(r.ip, IMS_IPSEC_SEL_AUTH, 0, esp, &n, &used, NOW0 + 2000) ==
+           IMS_ESP_E_NO_SA);
+    reauth_done(&r);
+    printf("test_reauth_failed_keeps_old: ok\n");
+}
+
+static void test_temporary_expiry_keeps_old(void)
+{
+    struct reauth r;
+    struct ims_ipsec_status st;
+
+    reauth_setup(&r, 0);
+    assert(ims_ipsec_next_deadline(r.ip) == NOW0 + 1000 + AWAIT_MS);
+    ims_ipsec_tick(r.ip, NOW0 + 1000 + AWAIT_MS);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.n_sets == 1 && st.sets[0].id == r.old.id);
+    assert(st.reason == IMS_IPSEC_R_TEMP_EXPIRED && st.state == IMS_IPSEC_ESTABLISHED);
+    reauth_done(&r);
+
+    /* Initial registration: the temporary set alone expires, nothing left. */
+    {
+        struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+
+        offer(ip);
+        assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NONE);
+        ims_ipsec_tick(ip, NOW0 + AWAIT_MS);
+        ims_ipsec_get_status(ip, &st);
+        assert(st.n_sets == 0 && st.reason == IMS_IPSEC_R_TEMP_EXPIRED);
+        ims_ipsec_destroy(ip);
+    }
+    printf("test_temporary_expiry_keeps_old: ok\n");
+}
+
+/* cur expires with no other set: NONE, the caller registers again. */
+static void test_cur_expiry_wipes(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_status st;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    ims_ipsec_tick(ip, NOW0 + 630000u);
+    ims_ipsec_get_status(ip, &st);
+    assert(st.n_sets == 0 && st.state == IMS_IPSEC_NONE);
+    assert(ims_ipsec_next_deadline(ip) == UINT64_MAX);
+    ims_ipsec_destroy(ip);
+    printf("test_cur_expiry_wipes: ok\n");
+}
+
+/* The new offer of a re-authentication draws none of the SPIs in use,
+ * outbound included (33203.txt:1318): the RNG first returns the old set's
+ * spi_pc, then its spi_ps. */
+static void test_reaka_offer_avoids_live_spis(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_set_status s;
+    uint32_t script[6];
+    char sc[512];
+    uint32_t c, us;
+    uint16_t pc, ps;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    s = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    script[0] = s.spi_pc;
+    script[1] = 3000;
+    script[2] = s.spi_ps;
+    script[3] = s.spi_uc;
+    script[4] = 4000;
+    script[5] = 0;
+    g_rng = (struct rng){ script, 6, 0, 0, 0, 0 };
+    assert(ims_ipsec_offer(ip, sc, sizeof(sc)) > 0);
+    sc_values(sc, &c, &us, &pc, &ps);
+    assert(c == 3000 && us == 4000);
+    assert(pc != s.port_uc && pc != s.port_us && ps == s.port_us);
+    ims_ipsec_destroy(ip);
+    printf("test_reaka_offer_avoids_live_spis: ok\n");
+}
+
+/* --- invariants ------------------------------------------------------------ */
+
+struct spy { unsigned calls, earlier; };
+
+static void expiry_spy(void *ud, uint64_t before, uint64_t after)
+{
+    struct spy *s = ud;
+
+    s->calls++;
+    if (after <= before)
+        s->earlier++;
+}
+
+static void test_set_expiry_never_earlier(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct spy s = { 0, 0 };
+
+    ims_ipsec_test_on_set_expiry = expiry_spy;
+    ims_ipsec_test_on_set_expiry_ud = &s;
+    register_set(ip, GCM, 1, CK1, IK1, 3600, NOW0);
+    ims_ipsec_on_refresh_ok(ip, 60, NOW0 + 1000);          /* shorter: no call */
+    ims_ipsec_on_refresh_ok(ip, 3600, NOW0 + 2000);        /* later: one */
+    register_set(ip, GCM, 2, CK2, IK2, 60, NOW0 + 3000);   /* old lifetime wins */
+    ims_ipsec_on_registered(ip, 10, NOW0 + 4000);          /* refresh, shorter */
+    assert(s.calls >= 3 && s.earlier == 0);
+    ims_ipsec_test_on_set_expiry = NULL;
+    ims_ipsec_test_on_set_expiry_ud = NULL;
+    ims_ipsec_destroy(ip);
+    printf("test_set_expiry_never_earlier: ok\n");
+}
+
+static bool all_zero(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+
+    for (size_t i = 0; i < n; i++)
+        if (b[i])
+            return false;
+    return true;
+}
+
+static void test_wipe_all_zeroes_keys(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    offer(ip);
+    assert(challenge(ip, GCM, 2, CK2, IK2, NOW0 + 1000) == IMS_IPSEC_R_NONE);
+    for (unsigned i = 0; i < 2; i++)
+        assert(!all_zero(&ims_ipsec_test_slot(ip, i)->keys,
+                         sizeof(ims_ipsec_test_slot(ip, i)->keys)));
+    ims_ipsec_wipe_all(ip);
+    for (unsigned i = 0; i < 2; i++) {
+        const struct ims_esp *e = ims_ipsec_test_slot(ip, i);
+
+        assert(!e->active && all_zero(&e->keys, sizeof(e->keys)));
+        for (unsigned k = 0; k < IMS_ESP_NSLOT; k++)
+            assert(all_zero(e->sa[k].salt, 4) && e->sa[k].spi == 0);
+    }
+    assert(ims_ipsec_installed(ip) == 0 && ims_ipsec_port_us(ip) == 0);
+    assert(!strcmp(ims_ipsec_current_offer(ip), ""));
+    {
+        uint8_t r[16];
+
+        rand_of(r, 2);
+        assert(!ims_ipsec_is_temporary_rand(ip, r));
+    }
+    /* fail() too. */
+    register_set(ip, GCM, 3, CK1, IK1, 600, NOW0);
+    ims_ipsec_fail(ip, IMS_IPSEC_R_REJECTED_494);
+    {
+        struct ims_ipsec_status st;
+
+        ims_ipsec_get_status(ip, &st);
+        assert(st.state == IMS_IPSEC_FAILED && st.reason == IMS_IPSEC_R_REJECTED_494);
+        assert(st.n_sets == 0);
+    }
+    for (unsigned i = 0; i < 2; i++)
+        assert(all_zero(&ims_ipsec_test_slot(ip, i)->keys,
+                        sizeof(ims_ipsec_test_slot(ip, i)->keys)));
+    ims_ipsec_destroy(ip);
+    printf("test_wipe_all_zeroes_keys: ok\n");
+}
+
+static void test_no_wake_without_deadline(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+
+    assert(ims_ipsec_next_deadline(ip) == UINT64_MAX);
+    offer(ip);
+    assert(ims_ipsec_next_deadline(ip) == UINT64_MAX);
+    assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NONE);
+    assert(ims_ipsec_next_deadline(ip) == NOW0 + AWAIT_MS);
+    ims_ipsec_wipe_all(ip);
+    assert(ims_ipsec_next_deadline(ip) == UINT64_MAX);
+    ims_ipsec_tick(ip, NOW0 + 10u * AWAIT_MS);              /* nothing to do */
+    assert(ims_ipsec_installed(ip) == 0);
+    ims_ipsec_destroy(ip);
+    printf("test_no_wake_without_deadline: ok\n");
+}
+
+static void test_status_per_set_and_key_free(void)
+{
+    struct reauth r;
+    struct ims_ipsec_status st;
+    struct ims_esp_keys k1, k2;
+    uint8_t esp[2048];
+    size_t n;
+    ims_ipsec_set_id used;
+
+    reauth_setup(&r, 0);
+    assert(protect(r.ip, IMS_IPSEC_SEL_AUTH, 0, esp, &n, &used, NOW0 + 1000) == 0);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.n_sets == 2);
+    assert(role_of(&st, IMS_IPSEC_ROLE_CUR)->id == r.old.id);
+    assert(role_of(&st, IMS_IPSEC_ROLE_NEXT)->temporary);
+    assert(role_of(&st, IMS_IPSEC_ROLE_NEXT)->c.packets == 1);
+    assert(st.totals.packets == 1);
+    assert(ims_ipsec_derive(IMS_ESP_SUITE_HMAC_SHA256_AES_CBC, CK1, IK1, &k1) == 0);
+    assert(ims_ipsec_derive(IMS_ESP_SUITE_HMAC_SHA256_AES_CBC, CK2, IK2, &k2) == 0);
+    assert(!memmem(&st, sizeof(st), CK1, 16) && !memmem(&st, sizeof(st), IK1, 16));
+    assert(!memmem(&st, sizeof(st), CK2, 16) && !memmem(&st, sizeof(st), IK2, 16));
+    assert(!memmem(&st, sizeof(st), k1.ik_esp, 16) && !memmem(&st, sizeof(st), k2.ik_esp, 16));
+    assert(!memmem(&st, sizeof(st), k1.ik_esp + 16, 16));
+    ims_ipsec_keys_wipe(&k1);
+    ims_ipsec_keys_wipe(&k2);
+    /* A deleted set's counters stay in the totals. */
+    ims_ipsec_on_reauth_failed(r.ip);
+    ims_ipsec_get_status(r.ip, &st);
+    assert(st.totals.packets == 1 && st.n_sets == 1);
+    assert(!strcmp(ims_ipsec_reason_name(IMS_IPSEC_R_TEMP_EXPIRED), "temp-expired"));
+    reauth_done(&r);
+    printf("test_status_per_set_and_key_free: ok\n");
+}
+
+static void test_create_args(void)
+{
+    struct ims_ipsec_cfg cfg;
+    struct ims_ipsec *ip = (struct ims_ipsec *)1;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.port_lo = 5100;
+    cfg.port_hi = 5199;
+    assert(ims_ipsec_create(&ip, &cfg) == -1 && ip == NULL);   /* reg-await-auth 0 */
+    cfg.reg_await_auth_ms = AWAIT_MS;
+    cfg.port_lo = 0;
+    assert(ims_ipsec_create(&ip, &cfg) == -1);
+    cfg.port_lo = 5200;
+    assert(ims_ipsec_create(&ip, &cfg) == -1);
+    cfg.port_lo = 5100;
+    assert(ims_ipsec_create(NULL, &cfg) == -1 && ims_ipsec_create(&ip, NULL) == -1);
+    assert(ims_ipsec_create(&ip, &cfg) == 0);
+    /* The facade's random source by default. */
+    offer(ip);
+    ims_ipsec_destroy(ip);
+    ims_ipsec_destroy(NULL);
+    printf("test_create_args: ok\n");
+}
+
 int main(void)
 {
     test_suite_mapping_identity();
@@ -368,5 +1585,39 @@ int main(void)
     test_rng_failure_fails_closed();
     test_exhaustion_returns_error();
     test_default_random_source();
+    test_create_args();
+    test_offer_value_has_fresh_params();
+    test_challenge_installs_temporary_with_reg_await_auth();
+    test_same_rand_as_cur_refused();
+    test_retransmitted_challenge_no_reinstall_counters_kept();
+    test_new_challenge_replaces_temporary();
+    test_challenge_without_offer_refused();
+    test_bad_server_is_failure();
+    test_no_server_is_failure();
+    test_no_common_verdicts_per_offer();
+    test_registered_lifetime_max_rule();
+    test_refresh_ok_drops_offer_keeps_spis();
+    test_auth_register_on_temporary_others_on_cur();
+    test_new_requests_on_new_set_after_200();
+    test_pending_transaction_stays_on_old_set();
+    test_response_ports_uc_to_ps_of_set();
+    test_via_mismatch_counted();
+    test_stale_set_id_no_sa();
+    test_subscribe_follows_set_rules();
+    test_old_set_kept_until_first_non_auth_on_new();
+    test_old_set_deleted_when_idle_after_first_on_new();
+    test_ringing_invite_keeps_old_set();
+    test_old_set_deleted_at_expiry();
+    test_second_reauth_deletes_retiring_set();
+    test_reauth_two_sets_coexist();
+    test_temporary_set_message_flagged();
+    test_reauth_failed_keeps_old();
+    test_temporary_expiry_keeps_old();
+    test_cur_expiry_wipes();
+    test_reaka_offer_avoids_live_spis();
+    test_set_expiry_never_earlier();
+    test_wipe_all_zeroes_keys();
+    test_no_wake_without_deadline();
+    test_status_per_set_and_key_free();
     return 0;
 }
