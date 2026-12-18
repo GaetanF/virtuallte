@@ -5163,14 +5163,17 @@ static const char AKAV2[] = "AKAv2-SHA-256";
 static const char AKAV1[] = "AKAv1-MD5";
 static const char URI_REG[] = "sip:ims.mnc001.mcc208.3gppnetwork.org";
 
+/* The identity's configured home realm: the key of a learned AKAv2. */
+#define HOME_REALM "ims.mnc001.mcc208.3gppnetwork.org"
+
 /* A challenge of test set 1's vector (fresh for the permissive state);
- * alg NULL: no algorithm parameter. */
+ * alg NULL: no algorithm parameter; realm NULL: the home realm. */
 static struct ims_sip_challenge ch_of(const char *alg, const char *realm)
 {
     struct ims_sip_challenge c;
 
     memset(&c, 0, sizeof(c));
-    snprintf(c.realm, sizeof(c.realm), "%s", realm ? realm : "ims.test");
+    snprintf(c.realm, sizeof(c.realm), "%s", realm ? realm : HOME_REALM);
     make_nonce(c.nonce);
     c.algorithm_present = alg != NULL;
     snprintf(c.algorithm, sizeof(c.algorithm), "%s", alg ? alg : "MD5");
@@ -5298,7 +5301,7 @@ static void test_learned_realm_skips_v1_listed_first(void)
     struct ims_reg_response r = challenges401(ch, 2);
 
     fake_init_permissive(&f);
-    assert(fake_learn_akav2(&f, identity().impi, "ims.test") == 0);
+    assert(fake_learn_akav2(&f, identity().impi, HOME_REALM) == 0);
     start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
     assert(reg.challenge_alg == IMS_REG_ALG_AKAV2 && reg.akav1_selected == 0);
@@ -5330,7 +5333,7 @@ static void test_select_v1_only_warns_standard(void)
     start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
     capture_stderr(run_on_response, &v, out, sizeof(out));
     assert(v.ev == IMS_REG_EV_SEND);
-    assert(strstr(out, "[WRN][ims] IMS AKA: AKAv1-MD5 only offered by ims.test, "
+    assert(strstr(out, "[WRN][ims] IMS AKA: AKAv1-MD5 only offered by " HOME_REALM ", "
                        "answered in AKAv1"));
     assert(reg.akav1_selected == 1);
 }
@@ -5472,7 +5475,7 @@ static void test_lab_legacy_accepts_digest_md5_with_warn(void)
     capture_stderr(run_on_response, &v, out, sizeof(out));
     assert(v.ev == IMS_REG_EV_SEND);
     assert(strstr(out, "[WRN][ims] IMS AKA: historical Digest MD5 answered for "
-                       "ims.test (aka_policy lab-legacy)"));
+                       HOME_REALM " (aka_policy lab-legacy)"));
     assert(ims_reg_build_request(&reg, &req) == 0);
     assert(sip_param_get(req.authorization, "response", got, sizeof(got)) == 0);
     expected_response(IMS_DIGEST_LEGACY_MD5, req.authorization, &ch[0], false,
@@ -5531,7 +5534,7 @@ static void test_learned_only_on_200_over_sa(void)
     fake_init_permissive(&f);
     register_akav2(&reg, &f, &ops, true);
     assert(!strcmp(f.calls, "caL") && f.results[2] == 0);
-    assert(fake_learned_find(&f, identity().impi, "ims.test") == 0);
+    assert(fake_learned_find(&f, identity().impi, HOME_REALM) == 0);
 }
 
 static void test_plain_200_not_learned_in_disabled(void)
@@ -5568,19 +5571,57 @@ static void test_downgrade_refused_after_akav2(void)
     assert(reg.akav1_selected == 0);
 }
 
-static void test_learned_scope_other_realm_unaffected(void)
+/* The realm= of a 401 is no more authenticated than its algorithm=: once
+ * AKAv2 was learned for the identity's home realm, a 401 offering AKAv1
+ * only under another realm (rewritten on path, or another case of the
+ * home one) is refused all the same. */
+static void test_learned_binds_rewritten_realm(void)
+{
+    static const char *const realms[] = {
+        "evil.example", "IMS.MNC001.MCC208.3GPPNETWORK.ORG",
+    };
+
+    for (unsigned k = 0; k < 2; k++) {
+        struct ims_registration reg;
+        struct ims_usim_fake f;
+        struct ims_usim_ops ops;
+        struct ims_sip_challenge v1[1] = { ch_of(AKAV1, realms[k]) };
+        struct ims_reg_response r = challenges401(v1, 1);
+        struct v1_run v = { &reg, &r, -1 };
+        static char out[8192];
+
+        fake_init_permissive(&f);
+        register_akav2(&reg, &f, &ops, true);
+        start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+        f.n_calls = 0;
+        f.calls[0] = '\0';
+        capture_stderr(run_on_response, &v, out, sizeof(out));
+        assert(v.ev == IMS_REG_EV_FAILED && f.n_calls == 0);
+        assert(strstr(out, "downgrade refused"));
+        assert(reg.akav1_selected == 0);
+    }
+}
+
+/* Learned under the home realm, whatever realm the answered 401 named. */
+static void test_learned_key_is_home_realm(void)
 {
     struct ims_registration reg;
     struct ims_usim_fake f;
     struct ims_usim_ops ops;
-    struct ims_sip_challenge v1[1] = { ch_of(AKAV1, "other.test") };
-    struct ims_reg_response r = challenges401(v1, 1);
+    struct ims_reg_request req;
+    struct ims_sip_challenge v2[1] = { ch_of(AKAV2, "visited.example") };
+    struct ims_reg_response r = challenges401(v2, 1), ok = response(200, 3600);
 
     fake_init_permissive(&f);
-    register_akav2(&reg, &f, &ops, true);
     start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
-    assert(reg.challenge_alg == IMS_REG_ALG_AKAV1 && reg.akav1_selected == 1);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "realm=\"visited.example\""));
+    ok.sa_protected = true;
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(f.n_learned == 1);
+    assert(fake_learned_find(&f, identity().impi, HOME_REALM) == 0);
+    assert(fake_learned_find(&f, identity().impi, "visited.example") < 0);
 }
 
 static void test_not_learned_without_200(void)
@@ -5682,7 +5723,7 @@ static void test_learned_never_weakened_by_reselection(void)
         ok.sa_protected = k == 0;       /* protected or not */
         assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
         assert(f.n_learned == 1 &&
-               fake_learned_find(&f, identity().impi, "ims.test") == 0);
+               fake_learned_find(&f, identity().impi, HOME_REALM) == 0);
     }
 }
 
@@ -5721,7 +5762,7 @@ static void test_aka_reset_clears_learned(void)
 
     fake_init_permissive(&f);
     register_akav2(&reg, &f, &ops, true);
-    fake_forget_aka(&f, "ims.test");    /* vlte usim aka-reset ims.test */
+    fake_forget_aka(&f, HOME_REALM);    /* vlte usim aka-reset REALM */
     start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
     assert(reg.challenge_alg == IMS_REG_ALG_AKAV1 && reg.akav1_selected == 1);
@@ -5749,7 +5790,7 @@ static void test_learn_write_failure_error_event_and_carried(void)
     f.learn_fails = USIM_ST_IO;
     capture_stderr(run_register_akav2_protected, &l, out, sizeof(out));
     assert(strstr(out, "[ERR][ims] IMS AKA: usim_state_io: AKAv2 learned for "
-                       "ims.test but not durable (pending, enforced in memory)"));
+                       HOME_REALM " but not durable (pending, enforced in memory)"));
     assert(reg.learn_failures == 1 && reg.n_learned_pending == 1);
     /* Kept by the USIM state, pending: written with its next write. */
     assert(f.learn_pending && f.n_learned == 1);
@@ -5818,7 +5859,7 @@ static void test_crash_after_failed_learn_write_conservative(void)
     start_pol(&reg, &after, &ops, UE_IMS_AKA_POLICY_STANDARD);
     capture_stderr(run_on_response, &v, out, sizeof(out));
     assert(v.ev == IMS_REG_EV_SEND);
-    assert(strstr(out, "[WRN][ims] IMS AKA: AKAv1-MD5 only offered by ims.test"));
+    assert(strstr(out, "[WRN][ims] IMS AKA: AKAv1-MD5 only offered by " HOME_REALM));
     assert(reg.akav1_selected == 1);
 }
 
@@ -6046,7 +6087,8 @@ int main(void)
     test_learned_only_on_200_over_sa();
     test_plain_200_not_learned_in_disabled();
     test_downgrade_refused_after_akav2();
-    test_learned_scope_other_realm_unaffected();
+    test_learned_binds_rewritten_realm();
+    test_learned_key_is_home_realm();
     test_not_learned_without_200();
     test_not_learned_from_other_transaction_200();
     test_not_learned_on_mac_failure();

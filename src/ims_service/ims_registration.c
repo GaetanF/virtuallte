@@ -1348,36 +1348,26 @@ static bool learned_pending(const struct ims_registration *reg, const char *real
     for (unsigned i = 0; i < reg->n_learned_pending &&
                          i < sizeof(reg->learned_pending) /
                              sizeof(reg->learned_pending[0]); i++)
-        if (!strcasecmp(reg->learned_pending[i], realm))
+        if (!strcmp(reg->learned_pending[i], realm))
             return true;
     return false;
 }
 
-/* 1 when AKAv2 was learned for (IMPI, realm) of any challenge offered
- * (the USIM state's table, or a learning still pending here), 0 when
- * not, < 0 when the USIM state cannot say. */
-static int akav2_learned_any(struct ims_registration *reg,
-                             const struct ims_sip_challenge *ch, int n)
+/* 1 when AKAv2 was learned for the identity: its IMPI and its configured
+ * home realm, never a realm a 401 names (realm= is no more authenticated
+ * than algorithm=, a rewritten one must not escape what was learned).
+ * The USIM state's table, or a learning still pending here; 0 when not,
+ * < 0 when the USIM state cannot say. */
+static int akav2_learned(struct ims_registration *reg)
 {
-    int i, j, r;
+    int r;
 
-    for (i = 0; i < n; i++) {
-        bool seen = false;
-
-        for (j = 0; j < i; j++)
-            if (!strcasecmp(ch[j].realm, ch[i].realm))
-                seen = true;
-        if (seen)
-            continue;
-        if (learned_pending(reg, ch[i].realm))
-            return 1;
-        if (!reg->usim || !reg->usim->akav2_learned)
-            return -1;
-        r = reg->usim->akav2_learned(reg->usim->u, reg->id.impi, ch[i].realm);
-        if (r != 0)
-            return r < 0 ? -1 : 1;
-    }
-    return 0;
+    if (learned_pending(reg, reg->id.realm))
+        return 1;
+    if (!reg->usim || !reg->usim->akav2_learned)
+        return -1;
+    r = reg->usim->akav2_learned(reg->usim->u, reg->id.impi, reg->id.realm);
+    return r < 0 ? -1 : r != 0;
 }
 
 enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE };
@@ -1416,11 +1406,11 @@ static int challenge_verdict(struct ims_registration *reg,
     /* 1. The challenge answered: the first the UE supports, in the
      *    network's order (24229a.txt:5460), under [ims] aka_policy, none
      *    weaker than one already answered in this attempt. Once AKAv2 was
-     *    learned for the realm, AKAv2 only: a 401 without it is refused,
+     *    learned for the identity, AKAv2 only: a 401 without it is refused,
      *    never answered in AKAv1. */
     idx = select_challenge(ch, n, reg->id.aka_policy, reg->attempt_alg, &why);
     if (idx >= 0 && ims_reg_challenge_alg(&ch[idx]) != IMS_REG_ALG_AKAV2) {
-        learned = akav2_learned_any(reg, ch, n);
+        learned = akav2_learned(reg);
         if (learned < 0) {
             reg->auth_fail = IMS_REG_AUTH_NO_STATE;
             LOG_ERR(IMS, "IMS AKA: no USIM state, challenge not answered");
@@ -1805,7 +1795,7 @@ int ims_reg_build_request(struct ims_registration *reg,
 }
 
 /*
- * AKAv2 learned for (IMPI, realm): only from the 2xx answering the
+ * AKAv2 learned for (IMPI, home realm): only from the 2xx answering the
  * REGISTER that answered a challenge judged valid on its 401, in AKAv2,
  * and only when that 2xx came over the security associations derived from
  * that AKA (the algorithm= of a challenge is not covered by its AUTN, and
@@ -1816,7 +1806,7 @@ int ims_reg_build_request(struct ims_registration *reg,
 static void learn_from_success(struct ims_registration *reg,
                                const struct ims_reg_response *rsp)
 {
-    const char *realm = reg->challenge.realm;
+    const char *realm = reg->id.realm;
     int rc;
 
     if (!reg->challenge_fresh)

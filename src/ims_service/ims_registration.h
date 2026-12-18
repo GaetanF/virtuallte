@@ -144,7 +144,7 @@ struct ims_reg_response {
     int n_challenges;
     struct ims_sip_challenge challenges[IMS_SIP_MAX_CHALLENGES];
     /* A 2xx that reached the UE over the security associations derived
-     * from the AKA it answers (only then is AKAv2 learned for the realm). */
+     * from the AKA it answers (only then is AKAv2 learned for the identity). */
     bool sa_protected;
     int n_service_routes;
     char service_routes[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
@@ -234,7 +234,7 @@ enum ims_reg_aka_alg {
  * The challenge answered among `n`, under `pol`: the first one in the
  * network's order whose algorithm the policy supports (TS 24.229
  * §5.1.1.5.1), none weaker than `floor` (IMS_REG_ALG_AKAV2 once AKAv2 was
- * learned for the realm). A challenge whose qop offers "auth-int" only is
+ * learned for the identity). A challenge whose qop offers "auth-int" only is
  * not supported. Returns its index, or -1 with *why (a static text).
  */
 int ims_reg_select_challenge(const struct ims_sip_challenge *ch, int n,
