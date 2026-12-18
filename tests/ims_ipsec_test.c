@@ -11,6 +11,7 @@
 
 #include "../src/ims_service/ims_ip.h"
 #include "../src/ims_service/ims_ipsec.h"
+#include "esp_test_peer.h"
 
 /* The suite the security agreement selected is the suite ESP runs. */
 static void test_suite_mapping_identity(void)
@@ -1332,6 +1333,123 @@ static void test_removed_set_fails_waiting_transactions(void)
     printf("test_removed_set_fails_waiting_transactions: ok\n");
 }
 
+/* The P-CSCF (esp_test_peer.h, which frames ESP on its own) installs the
+ * set the UE holds with role `role`. */
+static int peer_install(struct esp_peer *pe, struct ims_ipsec *ip, uint8_t role,
+                        const uint8_t ck[16], const uint8_t ik[16])
+{
+    struct ims_ipsec_set_status s = set_of(ip, role);
+    struct ims_sec_local ue = { s.spi_uc, s.spi_us, s.port_uc, s.port_us };
+
+    return esp_peer_install(pe, s.suite, ck, ik, &ue, s.spi_pc, s.spi_ps, s.port_pc,
+                            s.port_ps);
+}
+
+/* The P-CSCF sends sip on its set `set`, port_pc -> port_us. */
+static size_t peer_send(struct esp_peer *pe, int set, const char *sip, uint8_t *out,
+                        size_t cap)
+{
+    uint8_t pkt[1024];
+    size_t n;
+    int k = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), PC_IP, UE_IP,
+                                  pe->set[set].out[ESP_PEER_PC_US].src_port,
+                                  pe->set[set].out[ESP_PEER_PC_US].dst_port,
+                                  (const uint8_t *)sip, strlen(sip));
+
+    assert(k > 0);
+    esp_peer_use(pe, set);
+    assert(esp_peer_seal(pe, pkt, (size_t)k, out, cap, &n) == IMS_ESP_OK);
+    return n;
+}
+
+/* The UE sends on sel/set; the P-CSCF opens it: the set it came on. */
+static int ue_to_peer(struct ims_ipsec *ip, struct esp_peer *pe, enum ims_ipsec_sel sel,
+                      ims_ipsec_set_id set, uint64_t now)
+{
+    uint8_t esp[2048], inner[2048];
+    size_t n, m;
+    ims_ipsec_set_id used;
+
+    assert(protect(ip, sel, set, esp, &n, &used, now) == IMS_ESP_OK);
+    assert(esp_peer_open(pe, esp, n, inner, sizeof(inner), &m) == IMS_ESP_OK);
+    return pe->last_set;
+}
+
+/*
+ * The overlap and the retirement on aes-gcm-us, the standard suite, against
+ * the P-CSCF's view: two sets, each with its own direction salts, chosen by
+ * SPI at both ends. Old stays for its pending INVITE and what the P-CSCF
+ * still sends on it, then goes at the INVITE's end once a message came on
+ * the new set; a packet still in flight on old is then an unknown SPI.
+ */
+static void test_gcm_overlap_and_retirement_with_peer(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct esp_peer pe;
+    struct ims_ipsec_set_status o, c;
+    uint8_t esp[2048], late[2048];
+    size_t n, n_late;
+    ims_ipsec_set_id set, used;
+    bool temp;
+
+    esp_peer_init(&pe);
+    /* Initial registration on set 0 of the peer. */
+    offer(ip);
+    assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NONE);
+    assert(peer_install(&pe, ip, IMS_IPSEC_ROLE_NEXT, CK1, IK1) == 0);
+    assert(ue_to_peer(ip, &pe, IMS_IPSEC_SEL_AUTH, 0, NOW0) == 0);
+    n = peer_send(&pe, 0, "SIP/2.0 200 OK\r\n\r\n", esp, sizeof(esp));
+    assert(unprotect(ip, esp, n, &set, &temp, NOW0) == IMS_ESP_OK && temp);
+    ims_ipsec_on_registered(ip, 600, NOW0);
+    o = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    assert(o.suite == IMS_SEC_SUITE_AES_GCM_US);
+    ims_ipsec_txn_ref(ip, o.id, +1);             /* a ringing INVITE */
+
+    /* Re-authentication: set 1 of the peer. */
+    offer(ip);
+    assert(challenge(ip, GCM, 2, CK2, IK2, NOW0 + 1000) == IMS_IPSEC_R_NONE);
+    assert(peer_install(&pe, ip, IMS_IPSEC_ROLE_NEXT, CK2, IK2) == 1);
+    c = set_of(ip, IMS_IPSEC_ROLE_NEXT);
+    assert(ue_to_peer(ip, &pe, IMS_IPSEC_SEL_AUTH, 0, NOW0 + 1000) == 1);
+    assert(ue_to_peer(ip, &pe, IMS_IPSEC_SEL_CUR, 0, NOW0 + 1000) == 0);   /* still old */
+    n = peer_send(&pe, 1, "SIP/2.0 200 OK\r\n\r\n", esp, sizeof(esp));
+    assert(unprotect(ip, esp, n, &set, &temp, NOW0 + 1100) == IMS_ESP_OK);
+    assert(set == c.id && temp);
+    ims_ipsec_on_registered(ip, 600, NOW0 + 1100);
+
+    /* Overlap: new requests on the new set, the INVITE's on old, both
+     * opened by the P-CSCF on the set the SPI names. */
+    assert(ue_to_peer(ip, &pe, IMS_IPSEC_SEL_CUR, 0, NOW0 + 1200) == 1);
+    assert(pe.rec[pe.n_rec - 1].spi == c.spi_ps);
+    assert(pe.rec[pe.n_rec - 1].src_port == c.port_uc &&
+           pe.rec[pe.n_rec - 1].dst_port == c.port_ps);
+    assert(ue_to_peer(ip, &pe, IMS_IPSEC_SEL_SET, o.id, NOW0 + 1200) == 0);
+    assert(pe.rec[pe.n_rec - 1].spi == o.spi_ps);
+    /* The P-CSCF answers on old (the INVITE's 200), and has one more in
+     * flight there. */
+    n = peer_send(&pe, 0, "SIP/2.0 180 Ringing\r\n\r\n", esp, sizeof(esp));
+    n_late = peer_send(&pe, 0, "SIP/2.0 200 OK\r\n\r\n", late, sizeof(late));
+    assert(unprotect(ip, esp, n, &set, &temp, NOW0 + 1300) == IMS_ESP_OK);
+    assert(set == o.id && !temp);
+    /* A message on the new set: old stays while the INVITE is pending. */
+    n = peer_send(&pe, 1, "MESSAGE sip:u SIP/2.0\r\n\r\n", esp, sizeof(esp));
+    assert(unprotect(ip, esp, n, &set, &temp, NOW0 + 1400) == IMS_ESP_OK);
+    assert(set == c.id && !temp);
+    assert(ims_ipsec_installed(ip) == 2 && ims_ipsec_set_alive(ip, o.id));
+    /* The INVITE ends: old goes, at both ends. */
+    ims_ipsec_txn_ref(ip, o.id, -1);
+    assert(ims_ipsec_installed(ip) == 1 && !ims_ipsec_set_alive(ip, o.id));
+    esp_peer_remove(&pe, 0);
+    assert(unprotect(ip, late, n_late, &set, &temp, NOW0 + 1500) == IMS_ESP_E_UNKNOWN_SPI);
+    assert(protect(ip, IMS_IPSEC_SEL_SET, o.id, esp, &n, &used, NOW0 + 1500) ==
+           IMS_ESP_E_NO_SA);
+    assert(ue_to_peer(ip, &pe, IMS_IPSEC_SEL_CUR, 0, NOW0 + 1500) == 1);
+    assert(pe.refused == 0);
+    esp_peer_wipe(&pe);
+    ims_ipsec_destroy(ip);
+    printf("test_gcm_overlap_and_retirement_with_peer: ok\n");
+}
+
 /* --- re-authentication outcomes -------------------------------------------- */
 
 static void test_reauth_two_sets_coexist(void)
@@ -2078,6 +2196,7 @@ int main(void)
     test_old_set_deleted_at_expiry();
     test_second_reauth_deletes_retiring_set();
     test_removed_set_fails_waiting_transactions();
+    test_gcm_overlap_and_retirement_with_peer();
     test_reauth_two_sets_coexist();
     test_temporary_set_message_flagged();
     test_reauth_failed_keeps_old();
