@@ -24,9 +24,12 @@
 enum ims_esp_suite ims_ipsec_suite_of(enum ims_sec_suite s);
 
 /*
- * The UE's side of each Security-Client offer (TS 24.229 §5.1.1.2.1, and
- * 24229a.txt:5498-5500 for a re-registration): fresh spi_uc, spi_us and
- * port_uc for every offer, port_us kept.
+ * The UE's side of each Security-Client offer: fresh spi_uc, spi_us and
+ * port_uc for every offer (TS 24.229 §5.1.1.2.2, 24229a.txt:5166-5180, at
+ * the initial registration; §5.1.1.4.2, 24229a.txt:5388-5405, new values
+ * for the new pairs; §5.1.1.5.3, 24229a.txt:5499, after an authentication
+ * failure), port_us kept (TS 33.203 §7.1 NOTE 10, 33203.txt:1375; §7.4.0,
+ * 33203.txt:1551).
  *
  * - SPIs: drawn in [256, 2^31 - 1] (the top bit of 32 random bits dropped;
  *   1..255 are reserved, RFC 4303 §2.1, and a P-CSCF that prints SPIs as
