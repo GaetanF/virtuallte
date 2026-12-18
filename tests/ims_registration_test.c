@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "../src/common/log.h"
 #include "../src/ims_service/ims_alt_service.h"
 #include "../src/ims_service/ims_registration.h"
 #include "../src/ims_service/ims_sms.h"
@@ -4625,8 +4627,161 @@ static void test_aka_res_wipes_sqn_and_raw(void)
     ims_reg_test_set_scratch_observer(NULL, NULL);
 }
 
+/* ------------------------------------------------------------------------ */
+/* the subscriber keys, binary and wiped                                     */
+/* ------------------------------------------------------------------------ */
+
+/* stderr into a file while fn runs (this test is single-threaded); the
+ * text, each line's "[hh:mm:ss.mmm]" stamp removed, into out. */
+static void capture_stderr(void (*fn)(void *), void *ud, char *out, size_t cap)
+{
+    char path[] = "/tmp/ims_reg_test_XXXXXX";
+    int fd = mkstemp(path), saved;
+    FILE *f;
+    char line[4096];
+    size_t o = 0;
+
+    assert(fd >= 0);
+    fflush(stderr);
+    saved = dup(STDERR_FILENO);
+    assert(saved >= 0 && dup2(fd, STDERR_FILENO) == STDERR_FILENO);
+    fn(ud);
+    fflush(stderr);
+    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    close(saved);
+    close(fd);
+    f = fopen(path, "r");
+    assert(f);
+    out[0] = '\0';
+    while (fgets(line, sizeof(line), f)) {
+        const char *p = line;
+
+        if (p[0] == '[' && strchr(p, ']'))
+            p = strchr(p, ']') + 1;
+        o += (size_t)snprintf(out + o, o < cap ? cap - o : 0, "%s", p);
+        assert(o < cap);
+    }
+    fclose(f);
+    unlink(path);
+}
+
+static void test_identity_keys_binary(void)
+{
+    struct ims_reg_identity id = identity();
+    static const uint8_t k[16] = {0x46,0x5b,0x5c,0xe8,0xb1,0x99,0xb4,0x9f,
+                                  0xaa,0x5f,0x0a,0x2e,0xe2,0x38,0xa6,0xbc};
+    static const uint8_t opc[16] = {0xcd,0x63,0xcb,0x71,0x95,0x4a,0x9f,0x4e,
+                                    0x48,0xa5,0x99,0x4e,0x37,0xa0,0x2b,0xaf};
+
+    assert(id.keys_set);
+    assert(sizeof(id.k) == 16 && sizeof(id.opc) == 16);
+    assert(!memcmp(id.k, k, 16) && !memcmp(id.opc, opc, 16));
+}
+
+static void bad_key_challenge(void *ud)
+{
+    struct ims_registration *reg = ud;
+    struct ims_reg_response r = challenge(true);
+
+    assert(ims_reg_on_response(reg, &r, 0) == IMS_REG_EV_FAILED);
+}
+
+/* A key that is not 32 hex digits: no keys, and the challenge is refused
+ * as before (not answerable, the same WARN), nothing computed. */
+static void test_identity_bad_hex_refused(void)
+{
+    struct ue_instance_config cfg;
+    struct ims_reg_identity id;
+    struct ims_registration reg;
+    static char log[8192];
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(cfg.sim.key, sizeof(cfg.sim.key), "465b5ce8b199b49faa5f0a2ee238a6bX");
+    snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "cd63cb71954a9f4e48a5994e37a02baf");
+    ims_reg_identity_from_config(&id, &cfg);
+    assert(!id.keys_set);
+    assert(bytes_zero(id.k, sizeof(id.k)) && bytes_zero(id.opc, sizeof(id.opc)));
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    capture_stderr(bad_key_challenge, &reg, log, sizeof(log));
+    assert(strstr(log, "IMS AKA: cannot compute RES (SIM keys)"));
+    assert(reg.state == IMS_REG_BACKOFF);
+}
+
+static void test_identity_wiped_on_destroy(void)
+{
+    struct ims_reg_identity id = identity();
+
+    assert(id.keys_set && !bytes_zero(id.k, 16));
+    ims_reg_identity_wipe(&id);
+    assert(bytes_zero(&id, sizeof(id)));
+}
+
+static void crypto_lines_run(void *ud)
+{
+    struct ims_registration *reg = ud;
+    struct ims_reg_response r = challenge(false);
+    struct ims_reg_request req;
+
+    log_crypto_set_enabled(true);
+    assert(ims_reg_on_response(reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(reg, &req) == 0);
+    log_crypto_set_enabled(false);
+}
+
+/* The crypto diagnostic's lines for one challenge, judged then answered
+ * without qop, as the hex-keyed identity gave them (captured at the S3
+ * base, 9b082fe): the same inputs, so the same text. */
+static void test_crypto_lines_unchanged(void)
+{
+    static const char expected[] =
+    "[CRY][crypto] crypto: IMS-AKA challenge (TS 33.203 6.1.1; RFC 3310 3.2): nonce=base64(RAND||AUTN) RAND=23553cbe9637a89d218ae64dae47bf35 AUTN=55f328b43577b9b94a9ffac354dfafb3\n"
+    "[CRY][crypto] crypto: Milenage f5 AK (TS 35.206 4.1; TS 33.102 6.3.3): K=465b5ce8b199b49faa5f0a2ee238a6bc OPc=cd63cb71954a9f4e48a5994e37a02baf RAND=23553cbe9637a89d218ae64dae47bf35 -> AK=aa689c648370; SQN=(SQN^AK)^AK=55f328b43577^aa689c648370=ff9bb4d0b607\n"
+    "[CRY][crypto] crypto: Milenage f1 MAC-A (TS 35.206 4.1): SQN=ff9bb4d0b607 AMF used=b9b9 AUTN AMF=b9b9 -> XMAC-A=4a9ffac354dfafb3; MAC-A received=4a9ffac354dfafb3 (match)\n"
+    "[CRY][crypto] crypto: Milenage f2-f4 (TS 35.206 4.1): RES=a54211d5e3ba50bf CK=b40ba9a3c58b2a05bbf0d987b21bf8cb IK=f769bcd751044604127672711c6d3441\n"
+    "[CRY][crypto] crypto: IMS-AKA challenge (TS 33.203 6.1.1; RFC 3310 3.2): nonce=base64(RAND||AUTN) RAND=23553cbe9637a89d218ae64dae47bf35 AUTN=55f328b43577b9b94a9ffac354dfafb3\n"
+    "[CRY][crypto] crypto: Milenage f5 AK (TS 35.206 4.1; TS 33.102 6.3.3): K=465b5ce8b199b49faa5f0a2ee238a6bc OPc=cd63cb71954a9f4e48a5994e37a02baf RAND=23553cbe9637a89d218ae64dae47bf35 -> AK=aa689c648370; SQN=(SQN^AK)^AK=55f328b43577^aa689c648370=ff9bb4d0b607\n"
+    "[CRY][crypto] crypto: Milenage f1 MAC-A (TS 35.206 4.1): SQN=ff9bb4d0b607 AMF used=b9b9 AUTN AMF=b9b9 -> XMAC-A=4a9ffac354dfafb3; MAC-A received=4a9ffac354dfafb3 (match)\n"
+    "[CRY][crypto] crypto: Milenage f2-f4 (TS 35.206 4.1): RES=a54211d5e3ba50bf CK=b40ba9a3c58b2a05bbf0d987b21bf8cb IK=f769bcd751044604127672711c6d3441\n"
+    "[CRY][crypto] crypto: IMS digest HA1 (RFC 3310 3.3; RFC 2617 3.2.2.2): MD5(username:realm:password) username=208010123456789@ims.mnc001.mcc208.3gppnetwork.org realm=ims.test password(RES)=a54211d5e3ba50bf -> HA1=e1a409331090ec7e78886d7ebea159a9\n"
+    "[CRY][crypto] crypto: IMS digest response (RFC 2617 3.2.2.1): MD5(HA1:nonce:HA2(REGISTER:sip:ims.mnc001.mcc208.3gppnetwork.org)) nonce=I1U8vpY3qJ0hiuZNrke/NVXzKLQ1d7m5Sp/6w1Tfr7M= nc=- cnonce=- qop=- -> response=dadb564643e09bfdbe2ef88a79a2dba3\n"
+    ;
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    static char log[16384];
+    char *got, *p;
+    size_t o = 0;
+
+    ims_reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    capture_stderr(crypto_lines_run, &reg, log, sizeof(log));
+    /* Only the [CRY] lines. */
+    got = calloc(1, sizeof(log));
+    assert(got);
+    for (p = log; *p;) {
+        char *nl = strchr(p, '\n');
+        size_t n = nl ? (size_t)(nl - p) + 1 : strlen(p);
+
+        if (!strncmp(p, "[CRY]", 5)) {
+            memcpy(got + o, p, n);
+            o += n;
+        }
+        p += n;
+    }
+    if (strcmp(got, expected)) {
+        fprintf(stderr, "crypto lines differ:\n--- got\n%s--- expected\n%s", got,
+                expected);
+        assert(0);
+    }
+    free(got);
+}
+
 int main(void)
 {
+    test_identity_keys_binary();
+    test_identity_bad_hex_refused();
+    test_identity_wiped_on_destroy();
+    test_crypto_lines_unchanged();
     test_ck_ik_retained_after_challenge();
     test_ck_ik_wiped_after_take();
     test_ck_ik_wiped_on_backoff();

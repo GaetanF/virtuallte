@@ -193,8 +193,10 @@ static int aka_compute(const struct ims_reg_identity *id, const char *nonce,
                "nonce=base64(RAND||AUTN%s) RAND=%s AUTN=%s",
                len > 32 ? "||server data" : "",
                LOG_HEX(s.raw, 16), LOG_HEX(s.raw + 16, 16));
-    if (parse_hex(id->k, s.k, 16) || parse_hex(id->opc, s.opc, 16))
+    if (!id->keys_set)
         goto out;
+    memcpy(s.k, id->k, sizeof(s.k));
+    memcpy(s.opc, id->opc, sizeof(s.opc));
     memcpy(s.amf, s.raw + 16 + 6, 2);       /* AMF as sent in AUTN */
     if (ue_milenage_compute(s.opc, s.k, s.raw, s.sqn, s.amf, &s.r) < 0)
         goto out;
@@ -937,10 +939,20 @@ void ims_reg_identity_from_config(struct ims_reg_identity *id,
         snprintf(id->impu, sizeof(id->impu), "%s", id->temp_impu);
     }
     snprintf(id->contact_user, sizeof(id->contact_user), "%s", cfg->sim.imsi);
-    snprintf(id->k, sizeof(id->k), "%s", cfg->sim.key);
-    snprintf(id->opc, sizeof(id->opc), "%s", cfg->sim.opc);
+    /* Parsed once, into the identity itself: no hex copy is kept. */
+    id->keys_set = parse_hex(cfg->sim.key, id->k, sizeof(id->k)) == 0 &&
+                   parse_hex(cfg->sim.opc, id->opc, sizeof(id->opc)) == 0;
+    if (!id->keys_set) {
+        secure_zero(id->k, sizeof(id->k));
+        secure_zero(id->opc, sizeof(id->opc));
+    }
     id->opc_from_op = cfg->sim.opc_source == UE_SIM_OPC_FROM_OP;
     id->mmtel = cfg->voice.enabled;
+}
+
+void ims_reg_identity_wipe(struct ims_reg_identity *id)
+{
+    secure_zero(id, sizeof(*id));
 }
 
 static void reg_defaults(struct ims_registration *reg,

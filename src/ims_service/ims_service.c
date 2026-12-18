@@ -22,6 +22,7 @@
 
 #include "../common/log.h"
 #include "../common/mono_wait.h"
+#include "../common/secure_zero.h"
 #include "ims_alt_service.h"
 #include "ims_ip.h"
 #include "ims_registration.h"
@@ -2119,6 +2120,11 @@ int ims_service_init(struct ims_service **out,
     ims_sms_tracker_init(&svc->sms_tracker);
     ims_reg_identity_from_config(&id, cfg);
     ims_reg_init(&svc->reg, &id);
+    /* The registration holds its copy: the keys of this one go now (the
+     * public names stay for the lines below). */
+    secure_zero(id.k, sizeof(id.k));
+    secure_zero(id.opc, sizeof(id.opc));
+    id.keys_set = false;
     ims_reg_set_max_refresh(&svc->reg, cfg->ims.max_refresh_interval_s);
     ims_reg_seed(&svc->reg, retry_seed(svc));
     ims_levels_init(&svc->levels, 0, 0, retry_seed(svc));
@@ -2204,6 +2210,10 @@ void ims_service_destroy(struct ims_service *svc)
         return;
     ims_service_stop(svc);
     ims_voice_destroy(svc);
+    /* The worker is gone: the subscriber keys and any AKA keys go with
+     * the registration. */
+    ims_reg_identity_wipe(&svc->reg.id);
+    ims_reg_wipe_aka(&svc->reg);
     pthread_cond_destroy(&svc->cond);
     pthread_mutex_destroy(&svc->lock);
     free(svc);

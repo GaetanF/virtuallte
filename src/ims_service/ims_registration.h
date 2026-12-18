@@ -53,8 +53,12 @@ struct ims_reg_identity {
     char temp_impu[180];     /* sip:<IMSI>@<home domain> (TS 23.003 13.4B),
                               * used for REGISTER only */
     char contact_user[64];
-    char k[64];
-    char opc[64];
+    /* The subscriber keys ([sim] key and opc), parsed once; keys_set false
+     * when either is not 32 hex digits (no AKA is answered then). Secret:
+     * ims_reg_identity_wipe(). */
+    uint8_t k[16];
+    uint8_t opc[16];
+    bool keys_set;
     bool opc_from_op;        /* OPc converted from [sim] op= (crypto diag) */
     bool mmtel;              /* advertise MMTel (voice) in Contact */
 };
@@ -346,6 +350,8 @@ struct ims_reg_request {
 
 void ims_reg_identity_from_config(struct ims_reg_identity *id,
                                   const struct ue_instance_config *cfg);
+/* Wipes an identity (its keys with it); call it on every copy that ends. */
+void ims_reg_identity_wipe(struct ims_reg_identity *id);
 void ims_reg_init(struct ims_registration *reg,
                   const struct ims_reg_identity *id);
 
