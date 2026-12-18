@@ -1411,6 +1411,72 @@ static void test_reaka_offer_avoids_live_spis(void)
     printf("test_reaka_offer_avoids_live_spis: ok\n");
 }
 
+/* A new offer never repeats the pending one (24229a.txt:5499: new spi_uc,
+ * spi_us and port_uc), whether it was never installed or its temporary set
+ * was dropped: the RNG replays the first offer's draws. */
+static void test_new_offer_avoids_pending_offer(void)
+{
+    for (int path = 0; path < 2; path++) {
+        struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+        static const uint32_t first[] = { 3000, 4000, 5, 7 };
+        static const uint32_t again[] = { 3000, 3001, 4000, 4001, 7 };
+        char a[512], b[512];
+        uint32_t c1, s1, c2, s2;
+        uint16_t pc1, ps1, pc2, ps2;
+
+        g_rng = (struct rng){ first, 4, 0, 0, 0, 0 };
+        assert(ims_ipsec_offer(ip, a, sizeof(a)) > 0);
+        sc_values(a, &c1, &s1, &pc1, &ps1);
+        assert(c1 == 3000 && s1 == 4000 && pc1 == 5107 && ps1 == 5105);
+        if (path == 1) {
+            /* Challenged, then the authentication failed: the temporary
+             * set goes, the offer stays pending. */
+            g_rng = (struct rng){ NULL, 0, 0, 0, 0, 99 };
+            assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NONE);
+            ims_ipsec_on_reauth_failed(ip);
+            assert(ims_ipsec_installed(ip) == 0);
+        }
+        g_rng = (struct rng){ again, 5, 0, 0, 0, 0 };
+        assert(ims_ipsec_offer(ip, b, sizeof(b)) > 0);
+        sc_values(b, &c2, &s2, &pc2, &ps2);
+        assert(c2 == 3001 && s2 == 4001);
+        assert(pc2 != pc1 && pc2 == 5108 && ps2 == ps1);
+        ims_ipsec_destroy(ip);
+    }
+    printf("test_new_offer_avoids_pending_offer: ok\n");
+}
+
+/* With old and cur both held, none of either set's SPIs is drawn: the RNG
+ * returns old's spi_pc, cur's spi_ps, old's spi_us, cur's spi_uc. */
+static void test_reaka_offer_avoids_both_sets(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_set_status o, c;
+    uint32_t script[7];
+    char sc[512];
+    uint32_t cu, us;
+    uint16_t pc, ps;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    register_set(ip, GCM, 2, CK2, IK2, 600, NOW0 + 1000);
+    o = set_of(ip, IMS_IPSEC_ROLE_OLD);
+    c = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    script[0] = o.spi_pc;
+    script[1] = c.spi_ps;
+    script[2] = 3000;
+    script[3] = o.spi_us;
+    script[4] = c.spi_uc;
+    script[5] = 4000;
+    script[6] = 0;
+    g_rng = (struct rng){ script, 7, 0, 0, 0, 0 };
+    assert(ims_ipsec_offer(ip, sc, sizeof(sc)) > 0);
+    sc_values(sc, &cu, &us, &pc, &ps);
+    assert(cu == 3000 && us == 4000);
+    assert(pc != o.port_uc && pc != c.port_uc && pc != ps);
+    ims_ipsec_destroy(ip);
+    printf("test_reaka_offer_avoids_both_sets: ok\n");
+}
+
 /* --- invariants ------------------------------------------------------------ */
 
 struct spy { unsigned calls, earlier; };
@@ -1615,6 +1681,8 @@ int main(void)
     test_temporary_expiry_keeps_old();
     test_cur_expiry_wipes();
     test_reaka_offer_avoids_live_spis();
+    test_new_offer_avoids_pending_offer();
+    test_reaka_offer_avoids_both_sets();
     test_set_expiry_never_earlier();
     test_wipe_all_zeroes_keys();
     test_no_wake_without_deadline();

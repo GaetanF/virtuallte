@@ -145,9 +145,10 @@ void ims_ipsec_reset_local_ports(struct ims_ipsec *ip);
  * A new offer, for EVERY REGISTER that carries a Security-Client except the
  * authentication's own (which repeats the challenged one's, 24229a.txt:5481:
  * ims_ipsec_current_offer): fresh spi_uc, spi_us and port_uc, port_us
- * kept (24229a.txt:5499). None of its SPIs is an SPI of a set held (old,
- * cur, temporary), inbound or outbound, the P-CSCF's spi_pc/spi_ps included
- * (33203.txt:1318); none of its ports is a port of a set held. The value
+ * kept (24229a.txt:5499). None of its SPIs is an SPI of the pending offer
+ * or of a set held (old, cur, temporary), inbound or outbound, the
+ * P-CSCF's spi_pc/spi_ps included (33203.txt:1318); its port_uc is none of
+ * their ports. The value
  * (ims_secagree_client_value for the policy) goes to sc. Replaces a pending
  * offer. Length written, or -1 (reason R_NO_PORT: no SPI or port could be
  * drawn; sc empty when cap > 0).

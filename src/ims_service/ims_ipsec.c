@@ -377,7 +377,7 @@ void ims_ipsec_reset_local_ports(struct ims_ipsec *ip)
 
 int ims_ipsec_offer(struct ims_ipsec *ip, char *sc, size_t cap)
 {
-    struct ims_sec_local live[2], l;
+    struct ims_sec_local live[3], l;
     uint32_t spis[4];
     size_t n = 0, k = 0;
     int len;
@@ -386,6 +386,10 @@ int ims_ipsec_offer(struct ims_ipsec *ip, char *sc, size_t cap)
         sc[0] = '\0';
     if (!ip || !sc || cap == 0)
         return -1;
+    /* The pending offer: the new one takes new spi_uc, spi_us and port_uc
+     * (24229a.txt:5499), installed or not. */
+    if (ip->offered)
+        live[n++] = ip->offer;
     /* Every set held, its local values and the P-CSCF's SPIs: inbound and
      * outbound (33203.txt:1318). */
     for (int i = 0; i < 2; i++) {
