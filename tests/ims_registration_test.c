@@ -5820,6 +5820,56 @@ static void test_learn_write_failure_ram_blocks_downgrade(void)
     assert(reg.akav1_selected == 0);
 }
 
+/* Only an AKAv2 answer teaches AKAv2: a protected 2xx after an AKAv1
+ * answer learns nothing. */
+static void test_not_learned_from_akav1(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_sip_challenge v1[1] = { ch_of(AKAV1, NULL) };
+    struct ims_reg_response r = challenges401(v1, 1), ok = response(200, 3600);
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV1);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    ok.sa_protected = true;
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(!strchr(f.calls, 'L') && f.n_learned == 0 && !reg.akav2_held);
+}
+
+/* A 401 naming several realms, the home realm not first: what was learned
+ * for the identity binds every challenge of it, whatever realm comes
+ * first, after one query. */
+static void test_learned_multi_realm_home_not_first(void)
+{
+    struct ims_sip_challenge v1v1[2] = { ch_of(AKAV1, "visited.example"),
+                                         ch_of(AKAV1, NULL) };
+    struct ims_sip_challenge v1v2[2] = { ch_of(AKAV1, "visited.example"),
+                                         ch_of(AKAV2, NULL) };
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_response r = challenges401(v1v1, 2);
+
+    fake_init_permissive(&f);
+    assert(fake_learn_akav2(&f, identity().impi, HOME_REALM) == 0);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    f.n_calls = 0;
+    f.calls[0] = '\0';
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(f.n_calls == 0 && f.learned_queries == 1 && reg.akav1_selected == 0);
+
+    r = challenges401(v1v2, 2);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV2 && reg.akav1_selected == 0);
+    assert(!strcmp(reg.challenge.realm, HOME_REALM));
+}
+
 /* A learning the USIM state keeps, pending its write, is the state's
  * alone: vlte usim aka-reset reaches it while the instance runs. */
 static void test_aka_reset_reaches_pending_learning(void)
@@ -6155,6 +6205,8 @@ int main(void)
     test_learn_write_failure_ram_blocks_downgrade();
     test_aka_reset_reaches_pending_learning();
     test_learning_not_kept_by_state();
+    test_not_learned_from_akav1();
+    test_learned_multi_realm_home_not_first();
     test_learn_write_failure_no_reauth_loop();
     test_crash_after_failed_learn_write_conservative();
     test_learned_query_without_state_refuses();
