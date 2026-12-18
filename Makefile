@@ -69,7 +69,7 @@ pythondir      ?= $(prefix)/lib/virtuallte/python
 # IMS service sources plus the shared helpers they need outside src/ims_service.
 IMS_SRC := $(wildcard src/ims_service/*.c) src/common/sms_address.c src/voice/voice_audio.c src/voice/usb_pcm.c
 
-TESTS := ims_ip_test ue_plmn_test ims_digest_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_call_end_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test at_redact_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test uac_port_test ims_aka_conformance_test log_test ims_clock_step_test
+TESTS := ims_ip_test ue_plmn_test apn_context_test ue_rls_test mbim_ntb_test ue_nas_security_test ue_instance_config_test mbim_indications_test ue_nas_codec_test mbim_sms_store_test mbim_connect_test mbim_voice_test voice_audio_test ims_call_util_test ims_rpdata_test ims_sms_tracker_test ims_registration_test ims_media_test ue_radio_initial_test ims_shutdown_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_call_end_test ue_worker_test ue_autonomous_integration_test usb_worker_test pcap_writer_test usb_descriptors_test usb_dev_test usbip_engine_test usbip_server_test at_engine_test at_redact_test usb_pcm_test mbim_pin_test mbim_sim_identity_test mbim_subscriptions_test uac_port_test ims_aka_conformance_test log_test ims_clock_step_test
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
 TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test ue_sm_test nas_dl_builder_test ue_forbidden_test ue_rrc_test
 TESTS += ims_secagree_test ue_sm_backoff_test ue_qos_test ims_levels_test ims_rearm_test ims_regevent_test ims_regevent_corpus_test ims_regevent_nonnull_test ims_regsub_test
@@ -176,10 +176,11 @@ endif
 # OpenSSL's EVP for IMS IPsec (HMAC, AES-GCM/CBC). macOS: Homebrew's openssl
 # keg, the one pjproject already links; Linux: libssl-dev.
 HAVE_LIBCRYPTO := $(shell $(PKG_CONFIG_CMD) --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
-CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ims_ipsec_test ue_usim_state_test usim_state_bridge_prod_test
-# Engine tests listed above that link the USIM state module, so the crypto
-# facade too.
-CRYPTO_ENGINE_TESTS := ue_engine_ran_test ue_mm_test ue_radio_initial_test
+CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ims_ipsec_test ims_digest_test ue_usim_state_test usim_state_bridge_prod_test
+# Tests listed above that link the crypto facade too: the engine tests
+# through the USIM state module, the registration test through the IMS
+# digest.
+CRYPTO_ENGINE_TESTS := ue_engine_ran_test ue_mm_test ue_radio_initial_test ims_registration_test
 TESTS += $(CRYPTO_TESTS)
 ifeq ($(HAVE_LIBCRYPTO),1)
 override CPPFLAGS += $(shell $(PKG_CONFIG_CMD) --cflags libcrypto)
@@ -441,7 +442,7 @@ tests/ctl_cmd_test: tests/ctl_cmd_test.c src/ctl/ctl_cmd.c src/ctl/ctl_cmd.h src
 tests/ims_ip_test: tests/ims_ip_test.c src/ims_service/ims_ip.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_digest_test: tests/ims_digest_test.c src/ims_service/ims_digest.c src/common/log.c
+tests/ims_digest_test: tests/ims_digest_test.c src/ims_service/ims_digest.c src/common/vlte_crypto.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/vlte_crypto_test: tests/vlte_crypto_test.c src/common/vlte_crypto.c
@@ -609,7 +610,7 @@ tests/ims_clock_step_test: tests/ims_clock_step_test.c $(IMS_SRC) src/runtime/ue
 tests/ims_register_identity_test: tests/ims_register_identity_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_registration_test: tests/ims_registration_test.c src/ims_service/ims_registration.c src/ims_service/ims_alt_service.c src/ims_service/ims_sms.c src/common/sms_address.c src/ims_service/ims_rpdata.c src/ims_service/ims_digest.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_registration_test: tests/ims_registration_test.c src/ims_service/ims_registration.c src/ims_service/ims_alt_service.c src/ims_service/ims_sms.c src/common/sms_address.c src/ims_service/ims_rpdata.c src/ims_service/ims_digest.c src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_levels_test: tests/ims_levels_test.c src/ims_service/ims_levels.c src/common/log.c
