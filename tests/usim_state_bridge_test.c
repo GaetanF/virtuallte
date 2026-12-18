@@ -135,6 +135,7 @@ static int error_lines(const char *text)
 
 
 #include "../src/modem_state/modem_state.h"
+#include "../src/ims_service/ims_registration.h"
 #include "../src/state_bridge/state_bridge.h"
 #include "../src/ue_engine/ue_engine.h"
 #include "loopback_gnb.h"
@@ -594,6 +595,103 @@ static void test_host_sees_registration_failure(void)
  * needs a registration as register and connect do: refused without the USIM
  * state, nothing on the radio; once root has provisioned the USIM, the
  * attach itself opens the state and the registration starts. */
+/* --- IMS AKA through the bridge's USIM state operations ------------------- */
+
+/* The state file's bytes (its size is fixed). */
+static size_t state_bytes(uint8_t *out, size_t cap)
+{
+    char path[PATH_MAX];
+    FILE *f;
+    size_t n;
+
+    usim_tt_state_path(&tt, cfg.sim.imsi, path, sizeof(path));
+    f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    n = fread(out, 1, cap, f);
+    fclose(f);
+    return n;
+}
+
+/*
+ * The operations the bridge gives its IMS service run on the engine
+ * thread, on the open state: a fresh challenge is checked, recorded
+ * durably (the state file changed when accept returns), and the same one
+ * again is behind (SYNC_FAILURE, SQN_MS given).
+ */
+static void test_ims_usim_ops_run_on_engine_thread(void)
+{
+    struct ims_usim_ops ops;
+    uint8_t rnd[16], sqn[6] = {0, 0, 0, 0, 0, 0x20}, ms[6];
+    static uint8_t before[8192], after[8192];
+    size_t nb, na;
+    bool on_engine = false;
+
+    prepare(SC_OK);
+    (void)start_bridge();
+    CHECK(state_bridge_set_radio(true) == 0);   /* opens the state */
+    CHECK_STR(state_bridge_usim_state(), "ok");
+    state_bridge_test_ims_usim_ops(&ops);
+    CHECK(ops.check && ops.accept);
+    memset(rnd, 0x5c, sizeof(rnd));
+    CHECK(ops.check(ops.u, rnd, sqn, ms) == USIM_CHAL_FRESH);
+    nb = state_bytes(before, sizeof(before));
+    CHECK(ops.accept(ops.u, rnd, sqn, false) == USIM_ST_OK);
+    na = state_bytes(after, sizeof(after));
+    CHECK(nb > 0 && na == nb && memcmp(before, after, nb) != 0);
+    CHECK(ops.check(ops.u, rnd, sqn, ms) == USIM_CHAL_SYNC_FAILURE);
+    CHECK(ms[5] == 0x20);                       /* SQN_MS: SEQ 1, IND 0 */
+    CHECK(state_bridge_test_usim_cmds(&on_engine) == 3);
+    CHECK(on_engine);
+    stop_bridge();
+}
+
+/* No state open: every operation is refused (-ENODEV), so IMS answers no
+ * AKA challenge (TS 33.102 annex C needs the array). */
+static void expect_ims_aka_refused(enum scenario sc, bool corrupt_state)
+{
+    struct ims_usim_ops ops;
+    uint8_t rnd[16], sqn[6] = {0, 0, 0, 0, 0, 0x20}, ms[6];
+
+    prepare(sc);
+    if (corrupt_state) {
+        char path[PATH_MAX];
+        uint8_t b;
+        int fd;
+
+        usim_tt_state_path(&tt, cfg.sim.imsi, path, sizeof(path));
+        fd = open(path, O_RDWR);
+        assert(fd >= 0);
+        assert(pread(fd, &b, 1, 40) == 1);
+        b ^= 0xff;
+        assert(pwrite(fd, &b, 1, 40) == 1);
+        close(fd);
+    }
+    (void)start_bridge();
+    CHECK(state_bridge_set_radio(true) == 0);
+    CHECK(strcmp(state_bridge_usim_state(), "ok") != 0);
+    state_bridge_test_ims_usim_ops(&ops);
+    memset(rnd, 0x5c, sizeof(rnd));
+    CHECK(ops.check(ops.u, rnd, sqn, ms) == -ENODEV);
+    CHECK(ops.accept(ops.u, rnd, sqn, false) == -ENODEV);
+    stop_bridge();
+}
+
+static void test_missing_state_refuses_ims_aka_never_provisioned(void)
+{
+    expect_ims_aka_refused(SC_NEVER_PROVISIONED, false);
+}
+
+static void test_missing_state_refuses_ims_aka_lost(void)
+{
+    expect_ims_aka_refused(SC_LOST, false);
+}
+
+static void test_corrupt_state_refuses_ims_aka(void)
+{
+    expect_ims_aka_refused(SC_OK, true);
+}
+
 static void test_attach_needs_usim_state(void)
 {
     struct wire w;
@@ -763,6 +861,10 @@ int main(void)
     RUN(test_bridge_new_error_when_command_changes);
     RUN(test_usim_provisioned_by_root_then_aka_allowed);
     RUN(test_attach_needs_usim_state);
+    RUN(test_ims_usim_ops_run_on_engine_thread);
+    RUN(test_missing_state_refuses_ims_aka_never_provisioned);
+    RUN(test_missing_state_refuses_ims_aka_lost);
+    RUN(test_corrupt_state_refuses_ims_aka);
     if (failures) {
         fprintf(stderr, "usim_state_bridge_test: %d failure(s)\n", failures);
         return 1;

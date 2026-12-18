@@ -16,6 +16,7 @@
 #include <time.h>
 
 #include "../modem_state/modem_state.h"
+#include "../ims_service/ims_registration.h"
 #include "../ims_service/ims_service.h"
 #include "../ue_engine/ue_engine.h"
 #include "../ue_engine/ue_network_adapter.h"
@@ -29,7 +30,8 @@
 
 enum bridge_command_type {
     BRIDGE_RADIO, BRIDGE_REGISTER, BRIDGE_CONNECT, BRIDGE_DISCONNECT,
-    BRIDGE_IMS_RECYCLE, BRIDGE_ATTACH, BRIDGE_ADMIN_DATA, BRIDGE_END_ONCE
+    BRIDGE_IMS_RECYCLE, BRIDGE_ATTACH, BRIDGE_ADMIN_DATA, BRIDGE_END_ONCE,
+    BRIDGE_USIM_CHECK, BRIDGE_USIM_ACCEPT
 };
 
 struct bridge_command {
@@ -38,6 +40,11 @@ struct bridge_command {
     bool end_data_wish;
     bool once;          /* BRIDGE_CONNECT: the wish holds for one session */
     const char *apn;
+    /* BRIDGE_USIM_CHECK, BRIDGE_USIM_ACCEPT (IMS AKA): the challenge's
+     * RAND and SQN, SQN_MS out (check), the use (accept). */
+    const uint8_t *rand, *sqn;
+    uint8_t *sqn_ms;
+    bool with_sa;
     int result;
     bool done;
     pthread_cond_t done_cond;
@@ -127,6 +134,10 @@ struct state_bridge {
     atomic_uint usim_gen;
     bool usim_opened;               /* usim_code holds a result */
     char usim_cmd[256];             /* the command the last refusal named */
+#ifdef VLTE_TEST_HOOKS
+    unsigned usim_cmds;             /* IMS USIM commands run (engine_lock) */
+    bool usim_cmd_off_engine;       /* one of them ran off the engine thread */
+#endif
 };
 
 #define USIM_CODE_NO_SIM (-1)
@@ -233,6 +244,19 @@ static void bridge_publish_baseline(struct state_bridge *b,
 static void bridge_queue_indications(struct state_bridge *b,
                                      const struct ue_engine_snapshot *s);
 static void bridge_usim_open(struct state_bridge *b);
+
+/* Tests: count the USIM state commands, and whether each ran on the
+ * engine thread (engine_lock held). */
+static void usim_cmd_ran_here(struct state_bridge *b)
+{
+#ifdef VLTE_TEST_HOOKS
+    b->usim_cmds++;
+    if (!pthread_equal(pthread_self(), b->engine_thread))
+        b->usim_cmd_off_engine = true;
+#else
+    (void)b;
+#endif
+}
 
 static void bridge_execute_commands(struct state_bridge *b)
 {
@@ -343,6 +367,23 @@ static void bridge_execute_commands(struct state_bridge *b)
             cmd->result = ue_engine_set_admin_data(&b->engine, cmd->on) == 0
                               ? 0 : -ENODEV;
             break;
+        case BRIDGE_USIM_CHECK:
+            /* IMS AKA, here as every other use of the USIM state (engine
+             * thread, engine_lock held): no state, never opened or closed
+             * by a recover, is -ENODEV. */
+            cmd->result = b->usim ? (int)usim_state_check(b->usim, cmd->rand,
+                                                          cmd->sqn, cmd->sqn_ms)
+                                  : -ENODEV;
+            usim_cmd_ran_here(b);
+            break;
+        case BRIDGE_USIM_ACCEPT:
+            cmd->result = b->usim
+                ? (int)usim_state_accept(b->usim, cmd->rand, cmd->sqn,
+                                         cmd->with_sa ? USIM_USE_IMS_SA
+                                                      : USIM_USE_IMS)
+                : -ENODEV;
+            usim_cmd_ran_here(b);
+            break;
         case BRIDGE_DISCONNECT:
             /* Data only: the radio, the registration and the IMS PDU stay. */
             cmd->result = ue_engine_set_desired(&b->engine, UE_SESS_INTERNET,
@@ -413,6 +454,30 @@ static int bridge_ims_recycle_cb(void *ud)
             rc == 0 ? "accepted" : rc == -EBUSY ? "busy"
             : rc == -ENOTCONN ? "nothing to recycle" : "refused");
     return rc;
+}
+
+/*
+ * The IMS service's way to the USIM state (IMS worker, no IMS lock held):
+ * each call is a command run on this bridge's engine thread, under
+ * engine_lock, as NAS uses the state and as recover and aka-reset change
+ * it; the worker waits for its result. -ENODEV once the engine stopped.
+ */
+static int bridge_ims_usim_check(void *ud, const uint8_t rand[16],
+                                 const uint8_t sqn[6], uint8_t sqn_ms[6])
+{
+    struct bridge_command cmd = { .type = BRIDGE_USIM_CHECK, .rand = rand,
+                                  .sqn = sqn, .sqn_ms = sqn_ms };
+
+    return bridge_submit(ud, &cmd);
+}
+
+static int bridge_ims_usim_accept(void *ud, const uint8_t rand[16],
+                                  const uint8_t sqn[6], bool with_sa)
+{
+    struct bridge_command cmd = { .type = BRIDGE_USIM_ACCEPT, .rand = rand,
+                                  .sqn = sqn, .with_sa = with_sa };
+
+    return bridge_submit(ud, &cmd);
 }
 
 /*
@@ -983,7 +1048,6 @@ static void bridge_usim_open(struct state_bridge *b)
     }
     b->usim = st;
     ue_engine_set_usim(&b->engine, st);
-    ims_service_set_usim(b->ims, st);
     /* The command that resolves the refusal, as the module named it: from
      * its first "vlte usim " or "systemd-tmpfiles" to the end. */
     char cmd[sizeof(b->usim_cmd)] = "";
@@ -1097,7 +1161,6 @@ int state_bridge_usim_admin(enum state_bridge_usim_op op, const char *arg, char 
 
         if (b->usim) {
             ue_engine_set_usim(&b->engine, NULL);
-            ims_service_set_usim(b->ims, NULL);
             usim_state_close(b->usim);
             b->usim = NULL;
         }
@@ -1204,6 +1267,13 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
     ims_service_set_sms_downlink_callback(bridge->ims, bridge_sms_downlink_cb, bridge);
     ims_service_set_notify_callback(bridge->ims, bridge_ims_notify_cb, bridge);
     ims_service_set_recycle_callback(bridge->ims, bridge_ims_recycle_cb, bridge);
+    {
+        const struct ims_usim_ops ops = { .check = bridge_ims_usim_check,
+                                          .accept = bridge_ims_usim_accept,
+                                          .u = bridge };
+
+        ims_service_set_usim(bridge->ims, &ops);
+    }
     /* IMS-only: downlink IMS IP packets routed from the RLS rx thread. */
     ue_up_set_internal_downlink_callback(&bridge->engine.ctx.up,
                                          bridge_ims_ip_downlink_cb,
@@ -2061,6 +2131,31 @@ int state_bridge_test_set_ims_enabled(bool enabled)
     engine_wake_locked(b);
     pthread_mutex_unlock(&b->engine_lock);
     return 0;
+}
+
+void state_bridge_test_ims_usim_ops(struct ims_usim_ops *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!g_default_bridge)
+        return;
+    out->check = bridge_ims_usim_check;
+    out->accept = bridge_ims_usim_accept;
+    out->u = g_default_bridge;
+}
+
+unsigned state_bridge_test_usim_cmds(bool *all_on_engine_thread)
+{
+    struct state_bridge *b = g_default_bridge;
+    unsigned n = 0;
+
+    *all_on_engine_thread = true;
+    if (!b)
+        return 0;
+    pthread_mutex_lock(&b->engine_lock);
+    n = b->usim_cmds;
+    *all_on_engine_thread = !b->usim_cmd_off_engine;
+    pthread_mutex_unlock(&b->engine_lock);
+    return n;
 }
 
 void state_bridge_test_ims_info(struct ims_service_reg_info *out)

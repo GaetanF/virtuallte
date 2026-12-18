@@ -9,7 +9,9 @@
 
 #include "../common/log.h"
 #include "../common/secure_zero.h"
+#include "../common/vlte_crypto.h"
 #include "../ue_engine/ue_nas_security.h"
+#include "../ue_engine/ue_usim_sqn.h"
 #include "ims_digest.h"
 
 #define IMS_REG_MAX_AUTH_ROUNDS     2
@@ -452,6 +454,7 @@ static void forget_binding(struct ims_registration *reg)
     reg->keep_binding = false;
     reg->refresh_at_ms = 0;
     reg->have_challenge = false;
+    reg->challenge_accepted = false;
     ims_reg_wipe_aka(reg);
     reg->n_service_routes = 0;
     reg->n_paths = 0;
@@ -709,6 +712,7 @@ static int new_binding(struct ims_registration *reg)
     snprintf(reg->call_id, sizeof(reg->call_id), "%s@virtuallte", rnd);
     reg->cseq = 0;
     reg->have_challenge = false;
+    reg->challenge_accepted = false;
     ims_reg_wipe_aka(reg);
     reg->challenge_refused = false;
     reg->nc = 0;
@@ -970,6 +974,12 @@ static void reg_defaults(struct ims_registration *reg,
     pick_public_uri(reg);
 }
 
+void ims_reg_set_usim(struct ims_registration *reg,
+                      const struct ims_usim_ops *ops)
+{
+    reg->usim = ops;
+}
+
 void ims_reg_init(struct ims_registration *reg,
                   const struct ims_reg_identity *id)
 {
@@ -1045,6 +1055,8 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->rng = keep.rng;
     reg->random = keep.random;
     reg->random_ud = keep.random_ud;
+    reg->usim = keep.usim;
+    reg->rand_seen_refused = keep.rand_seen_refused;
     /* The access is the radio's, not the session's. */
     reg->access = keep.access;
     /* The copy held the identity and the AKA keys: none of it outlives
@@ -1232,43 +1244,185 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
 enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE };
 
 /*
- * TS 24.229 §5.1.1.5.1 (24229a.txt:5462-5464): RAND and AUTN extracted,
- * the MAC checked. INVALID: the network is not authenticated (the MAC
- * does not verify, or the nonce holds no RAND || AUTN); UNANSWERABLE: an
- * algorithm the UE does not support, or SIM keys it cannot use. VALID:
- * CK and IK are kept in reg->aka (ims_reg_take_aka_keys); RES is wiped at
- * once, the answer computes it again.
+ * The judgement of a challenge, when its 401 arrives: the one place where
+ * the MAC, the SQN and the durable record are decided, in the order of
+ * TS 24.229 §5.1.1.5.1 (24229a.txt:5460-5466) and of the authentication
+ * sequence of the USIM state (verify, check freshness, record durably,
+ * only then answer). Nothing answers a challenge but through it: the
+ * REGISTER built afterwards only formats what it decided.
+ *
+ * VALID: authenticated, fresh and recorded; CK and IK in reg->aka for the
+ * security associations (ims_reg_take_aka_keys), RES wiped (the answer
+ * computes it again, from the same nonce and keys). INVALID: answered as
+ * invalid, §5.1.1.5.3 (24229a.txt:5492-5500): an empty response (MAC), or
+ * AUTS (SQN). UNANSWERABLE: no REGISTER answers it, the attempt ends.
  */
 static int challenge_verdict(struct ims_registration *reg,
                              const struct ims_sip_challenge *c)
 {
     struct aka_out a;
-    int rc;
+    uint8_t sqn_ms[6];
+    int rc, chal, st;
 
+    memset(sqn_ms, 0, sizeof(sqn_ms));
+    reg->auth_fail = IMS_REG_AUTH_OK;
+    /* 1. An algorithm the UE supports (24229a.txt:5460). */
     if (strcasecmp(c->algorithm, "AKAv1-MD5") && strcasecmp(c->algorithm, "MD5")) {
         LOG_WRN(IMS, "IMS REGISTER: unsupported algorithm %s", c->algorithm);
         return CHALLENGE_UNANSWERABLE;
     }
+    /* 2. RAND and AUTN extracted, XMAC against MAC (24229a.txt:5462-5463;
+     *    TS 33.102 6.3.3). A MAC failure records nothing and asks nothing
+     *    of the USIM state: an empty response (24229a.txt:5493-5494). */
+    memset(&a, 0, sizeof(a));
     rc = aka_compute(&reg->id, c->nonce, &a);
-    if (rc == 0) {
-        reg->aka.valid = true;
-        memcpy(reg->aka.rand, a.rand, sizeof(reg->aka.rand));
-        memcpy(reg->aka.ck, a.ck, sizeof(reg->aka.ck));
-        memcpy(reg->aka.ik, a.ik, sizeof(reg->aka.ik));
-    }
-    secure_zero(&a, sizeof(a));
-    if (rc == 0)
-        return CHALLENGE_VALID;
     if (rc == -2) {
+        reg->auth_fail = IMS_REG_AUTH_MAC;
         LOG_WRN(IMS, "IMS AKA: MAC mismatch, network not authenticated");
-        return CHALLENGE_INVALID;
+        rc = CHALLENGE_INVALID;
+        goto out;
     }
     if (rc == -3) {
+        reg->auth_fail = IMS_REG_AUTH_MAC;
         LOG_WRN(IMS, "IMS AKA: nonce carries no RAND and AUTN");
-        return CHALLENGE_INVALID;
+        rc = CHALLENGE_INVALID;
+        goto out;
     }
-    LOG_WRN(IMS, "IMS AKA: cannot compute RES (SIM keys)");
-    return CHALLENGE_UNANSWERABLE;
+    if (rc < 0) {
+        LOG_WRN(IMS, "IMS AKA: cannot compute RES (SIM keys)");
+        rc = CHALLENGE_UNANSWERABLE;
+        goto out;
+    }
+    /* 3. "the SQN ... must be within the correct range" (24229a.txt:5463):
+     *    the USIM state's array (TS 33.102 C.2.1, C.2.2), then its ring of
+     *    accepted RANDs. Records nothing. */
+    if (!reg->usim || !reg->usim->check) {
+        reg->auth_fail = IMS_REG_AUTH_NO_STATE;
+        LOG_ERR(IMS, "IMS AKA: no USIM state, challenge not answered");
+        rc = CHALLENGE_UNANSWERABLE;
+        goto out;
+    }
+    chal = reg->usim->check(reg->usim->u, a.rand, a.sqn, sqn_ms);
+    if (chal < 0) {
+        reg->auth_fail = IMS_REG_AUTH_NO_STATE;
+        LOG_ERR(IMS, "IMS AKA: no USIM state, challenge not answered");
+        rc = CHALLENGE_UNANSWERABLE;
+        goto out;
+    }
+    if (chal == USIM_CHAL_SYNC_FAILURE) {
+        /* Out of range: AUTS = Conc(SQN_MS) || MAC-S (TS 33.102 6.3.3),
+         *    the next REGISTER carries it (24229a.txt:5495-5496). */
+        if (usim_auts(reg->id.k, reg->id.opc, a.rand, sqn_ms,
+                      reg->aka.auts) != 0) {
+            LOG_ERR(IMS, "IMS AKA: SQN out of range, no AUTS computed: "
+                    "challenge not answered");
+            rc = CHALLENGE_UNANSWERABLE;
+            goto out;
+        }
+        reg->aka.resync = true;
+        reg->auth_fail = IMS_REG_AUTH_SQN;
+        LOG_WRN(IMS, "IMS AKA: SQN out of range, resynchronisation (AUTS)");
+        rc = CHALLENGE_INVALID;
+        goto out;
+    }
+    if (chal == USIM_CHAL_RAND_SEEN) {
+        /* A RAND the USIM accepted once already, under a fresh SQN: a
+         *    network fault or a forgery, never answered (the USIM state's
+         *    hardening, as for NAS). */
+        reg->auth_fail = IMS_REG_AUTH_RAND_SEEN;
+        reg->rand_seen_refused++;
+        LOG_WRN(IMS, "IMS AKA: RAND already accepted once, challenge refused, "
+                "not answered (%u so far)", reg->rand_seen_refused);
+        rc = CHALLENGE_UNANSWERABLE;
+        goto out;
+    }
+    if (chal != USIM_CHAL_FRESH) {
+        /* NOT_DURABLE, LOCK_REPLACED: the module logged why. */
+        reg->auth_fail = IMS_REG_AUTH_STATE_IO;
+        LOG_ERR(IMS, "IMS AKA: the USIM state cannot record a challenge, "
+                "not answered");
+        rc = CHALLENGE_UNANSWERABLE;
+        goto out;
+    }
+    /* 4. (With IPsec, the Security-Server is read here, 24229a.txt:5464.)
+     * 5. The new SQN state recorded durably before anything of this
+     *    challenge is answered or used: without IPsec, USIM_USE_IMS. The
+     *    state checks freshness again (BASE when no longer FRESH). */
+    st = reg->usim->accept ? reg->usim->accept(reg->usim->u, a.rand, a.sqn,
+                                               false)
+                           : -1;
+    if (st != 0) {
+        reg->auth_fail = st < 0 ? IMS_REG_AUTH_NO_STATE : IMS_REG_AUTH_STATE_IO;
+        LOG_ERR(IMS, "IMS AKA: the USIM state was not recorded, challenge "
+                "not answered");
+        rc = CHALLENGE_UNANSWERABLE;
+        goto out;
+    }
+    /* 6. Recorded: the keys of this challenge, and the answer may go. */
+    reg->aka.valid = true;
+    memcpy(reg->aka.rand, a.rand, sizeof(reg->aka.rand));
+    memcpy(reg->aka.ck, a.ck, sizeof(reg->aka.ck));
+    memcpy(reg->aka.ik, a.ik, sizeof(reg->aka.ik));
+    rc = CHALLENGE_VALID;
+out:
+    secure_zero(&a, sizeof(a));
+    secure_zero(sqn_ms, sizeof(sqn_ms));
+    return rc;
+}
+
+/*
+ * SQN out of range (TS 24.229 §5.1.1.5.3, 24229a.txt:5495-5496): "auts",
+ * and a "response" computed with the empty password, as RFC 3310 §3.4
+ * asks once auts is present (rfc3310.txt:404-409). The AUTS is wiped with
+ * the keys once the REGISTER is built.
+ */
+static int build_resync(struct ims_registration *reg, char *out, size_t cap,
+                        const char *uri)
+{
+    const struct ims_sip_challenge *c = &reg->challenge;
+    char response[65], auts[32], cnonce[17], nc[9], qop_part[96];
+    char opaque_part[160];
+    struct ims_digest_in in;
+    int rc;
+
+    if (vlte_crypto_base64_encode(reg->aka.auts, sizeof(reg->aka.auts), auts,
+                                  sizeof(auts)) != 0)
+        return -1;
+    if (c->qop_auth && random_hex(cnonce, sizeof(cnonce), 8) != 0)
+        return -1;
+    reg->nc++;
+    snprintf(nc, sizeof(nc), "%08x", reg->nc);
+    memset(&in, 0, sizeof(in));
+    in.alg = IMS_DIGEST_AKAV1_MD5;
+    in.res = NULL;
+    in.res_len = 0;                     /* the empty password */
+    in.username = reg->id.impi;
+    in.realm = c->realm;
+    in.nonce = c->nonce;
+    in.method = "REGISTER";
+    in.uri = uri;
+    in.qop_auth = c->qop_auth;
+    in.nc = c->qop_auth ? nc : NULL;
+    in.cnonce = c->qop_auth ? cnonce : NULL;
+    if (ims_digest_response(&in, response, sizeof(response)) < 0)
+        return -1;
+    LOG_CRYPTO("IMS AKA resynchronisation", "TS 33.102 6.3.3; RFC 3310 3.4",
+               "auts=%s (password \"\") -> response=%s", auts, response);
+    if (c->qop_auth)
+        snprintf(qop_part, sizeof(qop_part),
+                 ", qop=auth, nc=%s, cnonce=\"%s\"", nc, cnonce);
+    else
+        qop_part[0] = '\0';
+    if (c->opaque[0])
+        snprintf(opaque_part, sizeof(opaque_part), ", opaque=\"%s\"", c->opaque);
+    else
+        opaque_part[0] = '\0';
+    rc = snprintf(out, cap,
+                  "Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", "
+                  "uri=\"%s\", response=\"%s\", algorithm=%s%s%s, auts=\"%s\"",
+                  reg->id.impi, c->realm, c->nonce, uri, response,
+                  c->algorithm, qop_part, opaque_part, auts);
+    return (rc > 0 && (size_t)rc < cap) ? 0 : -1;
 }
 
 static int build_authorization(struct ims_registration *reg, char *out,
@@ -1292,6 +1446,8 @@ static int build_authorization(struct ims_registration *reg, char *out,
         return 0;
     }
 
+    if (reg->challenge_refused && reg->aka.resync)
+        return build_resync(reg, out, cap, uri);
     if (reg->challenge_refused) {
         /* TS 24.229 §5.1.1.5.3 (24229a.txt:5493-5494): the challenge is
          * deemed invalid, said with no "auts" and an empty "response". */
@@ -1300,6 +1456,13 @@ static int build_authorization(struct ims_registration *reg, char *out,
                       "uri=\"%s\", response=\"\", algorithm=%s",
                       reg->id.impi, c->realm, c->nonce, uri, c->algorithm);
         return (rc > 0 && (size_t)rc < cap) ? 0 : -1;
+    }
+    /* Only a challenge the USIM state recorded is answered (its judgement,
+     * challenge_verdict): never one merely computed again here. */
+    if (!reg->challenge_accepted) {
+        LOG_ERR(IMS, "IMS AKA: challenge not recorded in the USIM state, "
+                "not answered");
+        return -1;
     }
     if (strcasecmp(c->algorithm, "AKAv1-MD5") && strcasecmp(c->algorithm, "MD5")) {
         LOG_WRN(IMS, "IMS REGISTER: unsupported algorithm %s", c->algorithm);
@@ -1458,6 +1621,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     if (reg->challenge_refused) {
         reg->challenge_refused = false;
         reg->have_challenge = false;
+        reg->challenge_accepted = false;
     }
     reg->failures = 0;
     reg->local_failures = 0;
@@ -1638,6 +1802,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
             reg->challenge = rsp->challenge;
             reg->have_challenge = true;
             reg->challenge_refused = true;
+            reg->challenge_accepted = false;
             reg->nc = 0;
             return resend(reg, rereg);
         }
@@ -1647,6 +1812,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
             reg->challenge = rsp->challenge;
             reg->have_challenge = true;
             reg->challenge_refused = false;
+            reg->challenge_accepted = true;     /* recorded by the verdict */
             reg->nc = 0;
             return resend(reg, rereg);
         }
@@ -1838,6 +2004,7 @@ enum ims_reg_event ims_reg_on_local_failure(struct ims_registration *reg,
         reg->retry_at_ms = local_wait_until(reg, now_ms);
         reg->refresh_at_ms = 0;
         reg->have_challenge = false;
+        reg->challenge_accepted = false;
         return IMS_REG_EV_FAILED;
     case IMS_REG_DEREGISTERING:
         reg->state = IMS_REG_IDLE;

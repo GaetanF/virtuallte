@@ -132,13 +132,15 @@ struct ims_service {
     bool thread_started;
     pthread_mutex_t lock;
     pthread_cond_t cond;
-    /* The durable USIM state handed over by the state bridge (S3-5d),
-     * NULL while it is not open. Not used yet: the per-challenge IMS
-     * checks come with S3-6, which also defines how its use is serialised
-     * with the engine thread. */
-    _Atomic(struct usim_state *) usim;
+    /* The registration's way to the USIM state (set at init, read by the
+     * worker only): each call copies usim_ops under the lock and runs it
+     * without, as the state's owner wants (see ims_service_set_usim). */
+    struct ims_usim_ops usim_thunk;
 
     /* --- shared, protected by lock --- */
+    /* The USIM state's operations, from its owner (the state bridge);
+     * none set: no AKA challenge is answered. */
+    struct ims_usim_ops usim_ops;
     bool running;
     bool registered;
     uint32_t registered_gen;    /* bumped on every change of `registered` */

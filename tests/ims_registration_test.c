@@ -14,8 +14,27 @@
 #include "../src/ims_service/ims_sms.h"
 #include "../src/common/sms_address.h"
 #include "../src/ue_engine/ue_nas_security.h"
+#include "../src/ue_engine/ue_usim_sqn.h"
+#include "../src/ims_service/ims_digest.h"
+#include "aka_test_vectors.h"
+#include "ims_usim_fake.h"
 
 static const uint8_t IP[4] = {10, 60, 0, 2};
+
+/* Every registration of this file starts on a permissive USIM state (each
+ * challenge fresh, each accept durable): the sequence-number tests below
+ * install their own. */
+static struct ims_usim_fake g_usim;
+static struct ims_usim_ops g_usim_ops;
+
+static void reg_init(struct ims_registration *reg,
+                     const struct ims_reg_identity *id)
+{
+    ims_reg_init(reg, id);
+    fake_init_permissive(&g_usim);
+    g_usim_ops = fake_ops(&g_usim);
+    ims_reg_set_usim(reg, &g_usim_ops);
+}
 
 /* ------------------------------------------------------------------------ */
 /* entropy seam                                                              */
@@ -134,7 +153,7 @@ static void test_identity(void)
 
     /* Derived identity: the first P-Associated-URI entry, whatever its
      * scheme, is the identity of MO requests. */
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_start(&reg, IP, 5062, 0);
     r.n_pau = 2;
     snprintf(r.pau[0], sizeof(r.pau[0]), "tel:+33600000001");
@@ -148,7 +167,7 @@ static void test_identity(void)
     cfg.voice.enabled = true;
     ims_reg_identity_from_config(&id, &cfg);
     assert(id.impu_configured && id.mmtel);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_start(&reg, IP, 5062, 0);
     assert(strstr(reg.contact, "+g.3gpp.icsi-ref"));
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
@@ -231,7 +250,7 @@ static void expect_identity(const char *pau, const char *want)
     struct ims_reg_response r = response_pau(pau);
     const char *got;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_start(&reg, IP, 5062, 0);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
     got = ims_reg_mo_identity(&reg);
@@ -276,7 +295,7 @@ static void test_pau_lifecycle(void)
     struct ims_reg_response r;
     uint64_t at;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(!ims_reg_mo_identity(&reg));
     ims_reg_start(&reg, IP, 5062, 0);
     r = response_pau("<sip:+33600000001@ims.test>");
@@ -364,7 +383,7 @@ static void check_home_domain(const char *imsi, uint8_t mnc_length,
     snprintf(want, sizeof(want), "sip:%s@%s", imsi, domain);
     assert(!strcmp(id.impu, want));
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
     snprintf(want, sizeof(want), "sip:%s", domain);
@@ -394,7 +413,7 @@ static void test_home_domain(void)
     cfg.sim.sim_present = false;
     ims_reg_identity_from_config(&id, &cfg);
     assert(!id.realm[0] && !id.impi[0] && !id.impu[0]);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_start(&reg, IP, 5062, 0);
     assert(ims_reg_build_request(&reg, &req) != 0);
 
@@ -404,7 +423,7 @@ static void test_home_domain(void)
     ims_reg_identity_from_config(&id, &cfg);
     assert(!strcmp(id.realm, "ims.example.org"));
     assert(!id.impi[0] && !id.impu[0]);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_start(&reg, IP, 5062, 0);
     assert(ims_reg_build_request(&reg, &req) != 0);
     /* With explicit [ims] impi and impu too, IMS registers without a SIM
@@ -412,7 +431,7 @@ static void test_home_domain(void)
     snprintf(cfg.ims.impi, sizeof(cfg.ims.impi), "user@ims.example.org");
     snprintf(cfg.ims.impu, sizeof(cfg.ims.impu), "sip:user@ims.example.org");
     ims_reg_identity_from_config(&id, &cfg);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_start(&reg, IP, 5062, 0);
     assert(ims_reg_build_request(&reg, &req) == 0);
 }
@@ -426,7 +445,7 @@ static void test_build_and_refresh_timing(void)
     char call_id[64];
     uint64_t at;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 1000) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
     assert(req.req.cseq == 1 && req.req.call_id && req.req.call_id[0]);
@@ -460,7 +479,7 @@ static void test_backoff(void)
     char first[64];
     uint64_t at;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     /* The shortest draw: 50 % of W, W = 60 s after one failure, 120 s
      * after two (RFC 5626 §4.5). */
     ims_reg_set_random(&reg, draw_min, NULL);
@@ -513,7 +532,7 @@ static void test_local_send_failure(void)
     uint64_t at, refresh;
 
     /* Initial: back to an initial attempt, no failure counted. */
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 1000) == IMS_REG_EV_SEND);
     assert(ims_reg_on_local_failure(&reg, 1000) == IMS_REG_EV_FAILED);
     assert(reg.failures == 0 && !ims_reg_is_registered(&reg));
@@ -568,7 +587,7 @@ static void registered(struct ims_registration *reg, uint64_t now,
     r.n_service_routes = 1;
     snprintf(r.service_routes[0], IMS_SIP_URI_MAX,
              "<sip:orig@scscf.ims.test;lr>");
-    ims_reg_init(reg, &id);
+    reg_init(reg, &id);
     assert(ims_reg_start(reg, IP, 5062, now) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(reg, &req) == 0);
     snprintf(call_id, 64, "%s", req.req.call_id);
@@ -702,7 +721,7 @@ static void test_register_failure_reason(void)
         assert(ims_reg_is_registered(&reg) && reg.failures == 0);
         assert(reg.loss.reason == IMS_REG_LOSS_NONE);
 
-        ims_reg_init(&reg, &id);
+        reg_init(&reg, &id);
         assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
         assert(ims_reg_on_response(&reg, &none, 0) == IMS_REG_EV_FAILED);
         assert(!ims_reg_is_registered(&reg) && reg.failures == 0);
@@ -1042,7 +1061,7 @@ static void test_challenge_loop_and_mac(void)
     struct ims_reg_request req;
     struct ims_reg_response r = response(401, 0);
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_start(&reg, IP, 5062, 0);
     r.has_challenge = true;
     snprintf(r.challenge.realm, sizeof(r.challenge.realm), "x");
@@ -1062,7 +1081,7 @@ static void test_challenge_loop_and_mac(void)
     assert(reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION);
 
     /* Valid challenges: answered twice, a third gives up too. */
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_start(&reg, IP, 5062, 0);
     r = challenge(true);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
@@ -1078,7 +1097,7 @@ static void test_deregistration(void)
     struct ims_reg_request req;
     struct ims_reg_response r = response(200, 3600);
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_stop(&reg, 0) == IMS_REG_EV_NONE);   /* nothing bound */
     ims_reg_start(&reg, IP, 5062, 0);
     assert(ims_reg_build_request(&reg, &req) == 0);
@@ -1184,42 +1203,6 @@ static void test_sms_addressing(void)
 /* entropy failure                                                          */
 /* ------------------------------------------------------------------------ */
 
-/* base64(RAND || SQN^AK || AMF || MAC-A) for the identity() keys (TS 35.208
- * test set 1): a challenge the UE accepts. */
-static void make_nonce(char *out)
-{
-    static const char t[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    static const uint8_t k[16] = {0x46,0x5b,0x5c,0xe8,0xb1,0x99,0xb4,0x9f,
-                                  0xaa,0x5f,0x0a,0x2e,0xe2,0x38,0xa6,0xbc};
-    static const uint8_t opc[16] = {0xcd,0x63,0xcb,0x71,0x95,0x4a,0x9f,0x4e,
-                                    0x48,0xa5,0x99,0x4e,0x37,0xa0,0x2b,0xaf};
-    static const uint8_t rnd[16] = {0x23,0x55,0x3c,0xbe,0x96,0x37,0xa8,0x9d,
-                                    0x21,0x8a,0xe6,0x4d,0xae,0x47,0xbf,0x35};
-    static const uint8_t sqn[6] = {0xff,0x9b,0xb4,0xd0,0xb6,0x07};
-    static const uint8_t amf[2] = {0xb9,0xb9};
-    struct ue_milenage_result r;
-    uint8_t raw[33];
-    size_t o = 0, i;
-
-    assert(ue_milenage_compute(opc, k, rnd, sqn, amf, &r) == 0);
-    memcpy(raw, rnd, 16);
-    for (i = 0; i < 6; i++)
-        raw[16 + i] = sqn[i] ^ r.ak[i];
-    memcpy(raw + 22, amf, 2);
-    memcpy(raw + 24, r.mac_a, 8);
-    raw[32] = 0;
-    for (i = 0; i < 32; i += 3) {
-        uint32_t v = (uint32_t)raw[i] << 16 | (uint32_t)raw[i + 1] << 8 |
-                     (i + 2 < 32 ? raw[i + 2] : 0);
-        out[o++] = t[v >> 18];
-        out[o++] = t[(v >> 12) & 63];
-        out[o++] = i + 1 < 32 ? t[(v >> 6) & 63] : '=';
-        out[o++] = i + 2 < 32 ? t[v & 63] : '=';
-    }
-    out[o] = '\0';
-}
-
 static struct ims_reg_response challenge(bool qop_auth)
 {
     struct ims_reg_response r = response(401, 0);
@@ -1239,7 +1222,7 @@ static bool probe_entropy_seam(void)
     struct ims_registration reg;
 
     entropy_reset();
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     (void)ims_reg_start(&reg, IP, 5062, 0);
     return g_entropy_calls > 0;
 }
@@ -1267,7 +1250,7 @@ static void test_no_entropy_fails_explicitly(void)
     enum ims_reg_event ev;
 
     entropy_reset();
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     g_entropy_fail = true;
     ev = ims_reg_start(&reg, IP, 5062, 1000);
     printf("  no entropy: ims_reg_start=%d state=%d retry_at=%llu call_id='%s' "
@@ -1291,7 +1274,7 @@ static void test_no_entropy_no_half_binding(void)
     struct ims_registration reg;
 
     entropy_reset();
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     g_entropy_fail_at = 2;
     assert(ims_reg_start(&reg, IP, 5062, 1000) == IMS_REG_EV_FAILED);
     assert(g_entropy_calls == 2);
@@ -1307,7 +1290,7 @@ static void test_backoff_retry_recovers(void)
     uint64_t at;
 
     entropy_reset();
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     g_entropy_fail = true;
     assert(ims_reg_start(&reg, IP, 5062, 1000) == IMS_REG_EV_FAILED);
     assert(ims_reg_next_deadline(&reg, &at) && at == reg.retry_at_ms);
@@ -1330,7 +1313,7 @@ static void test_backoff_grows_without_entropy(void)
     struct ims_registration reg;
 
     entropy_reset();
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     g_entropy_fail = true;
     assert(ims_reg_start(&reg, IP, 5062, 1000) == IMS_REG_EV_FAILED);
     assert(reg.failures == 0 && reg.retry_at_ms == 1000 + 2000);
@@ -1362,7 +1345,7 @@ static void test_no_entropy_no_cnonce(void)
     struct ims_reg_response none = response(0, 0);
 
     entropy_reset();
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
 
@@ -1397,7 +1380,7 @@ static void test_no_qop_draws_no_cnonce(void)
     struct ims_reg_response r = challenge(false);
 
     entropy_reset();
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
     g_entropy_fail = true;
@@ -1454,7 +1437,7 @@ static void test_backoff_sequence_bounds(void)
     uint64_t now = 1000, d[9], w;
     int n;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_seed(&reg, 42);
     for (n = 0; n < 9; n++) {
         d[n] = fail_attempt(&reg, now, statuses[n]);
@@ -1482,13 +1465,13 @@ static void test_backoff_sequence_bounds(void)
     for (n = 0; n < 9; n++) {
         uint64_t t = 0;
 
-        ims_reg_init(&reg, &id);
+        reg_init(&reg, &id);
         ims_reg_set_random(&reg, draw_min, NULL);
         for (int k = 0; k <= n; k++)
             t += (w = fail_attempt(&reg, t, 500));
         assert(w == upper_wait((unsigned)n + 1) / 2);
         /* From a fresh registration (a session reset keeps the count). */
-        ims_reg_init(&reg, &id);
+        reg_init(&reg, &id);
         ims_reg_set_random(&reg, draw_max, NULL);
         for (int k = 0; k <= n; k++)
             t += (w = fail_attempt(&reg, t, 500));
@@ -1502,9 +1485,9 @@ static void test_backoff_sequence_bounds(void)
         struct ims_registration a, b;
         uint64_t a1, a2, b1;
 
-        ims_reg_init(&a, &id);
+        reg_init(&a, &id);
         ims_reg_seed(&a, 0);
-        ims_reg_init(&b, &id);
+        reg_init(&b, &id);
         ims_reg_seed(&b, 0);
         a1 = fail_attempt(&a, 0, 500);
         ims_reg_reset(&a);
@@ -1517,9 +1500,9 @@ static void test_backoff_sequence_bounds(void)
     }
 
     /* Seeded: the same seed, the same delays; another seed, others. */
-    ims_reg_init(&again, &id);
+    reg_init(&again, &id);
     ims_reg_seed(&again, 42);
-    ims_reg_init(&other, &id);
+    reg_init(&other, &id);
     ims_reg_seed(&other, 43);
     now = 1000;
     {
@@ -1554,7 +1537,7 @@ static void test_100_instances_desynchronised(void)
     uint64_t now = 5000;
 
     for (int i = 0; i < 100; i++) {
-        ims_reg_init(&regs[i], &id);
+        reg_init(&regs[i], &id);
         ims_reg_seed(&regs[i], (uint64_t)i + 1);
     }
     for (unsigned round = 1; round <= 2; round++) {
@@ -1600,7 +1583,7 @@ static void test_local_send_failure_moves_no_counter(void)
     char cid[64];
 
     memset(&none, 0, sizeof(none));
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_max, NULL);
     now += fail_attempt(&reg, now, 500);
     now += fail_attempt(&reg, now, 0);
@@ -1726,7 +1709,7 @@ static enum ims_reg_class register_answer_class(int status, bool retry_after)
     struct ims_registration reg;
     struct ims_reg_response r = response(status, 0);
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     if (status == 0)
         r.outcome = IMS_SIP_OUTCOME_TIMEOUT, r.sent = true;
@@ -1761,7 +1744,7 @@ static void test_initial_register_403_is_authentication_class(void)
     struct ims_reg_response r = challenge(true);
     uint64_t at;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_min, NULL);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
@@ -1807,7 +1790,7 @@ static void test_disabled_ims_no_register_during_backoff(void)
     struct ims_registration reg;
     uint64_t d, at;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     d = fail_attempt(&reg, 0, 503);
     assert(reg.state == IMS_REG_BACKOFF);
     ims_reg_reset(&reg);
@@ -1866,7 +1849,7 @@ static void test_retry_after_honoured(void)
     for (size_t k = 0; k < 2; k++) {
         int st = statuses[k];
 
-        ims_reg_init(&reg, &id);
+        reg_init(&reg, &id);
         ims_reg_seed(&reg, 7 + k);
         for (int i = 0; i < 20; i++) {
             d = fail_with_retry_after(&reg, 1000, st, 100);
@@ -1882,30 +1865,30 @@ static void test_retry_after_honoured(void)
             {
                 uint64_t rng = reg.rng;
 
-                ims_reg_init(&reg, &id);
+                reg_init(&reg, &id);
                 reg.rng = rng;
             }
         }
         /* The count after a 500 with Retry-After: back to 0, so the next
          * failure is a first one again; after a 503 it goes on. */
-        ims_reg_init(&reg, &id);
+        reg_init(&reg, &id);
         ims_reg_set_random(&reg, draw_max, NULL);
         d = fail_with_retry_after(&reg, 0, st, 100);
         d = fail_attempt(&reg, d, 0);
         assert(d == upper_wait(st == 503 ? 2 : 1));
-        ims_reg_init(&reg, &id);
+        reg_init(&reg, &id);
         ims_reg_set_random(&reg, draw_min, NULL);
         assert(fail_with_retry_after(&reg, 1000, st, 100) == 100000);
-        ims_reg_init(&reg, &id);
+        reg_init(&reg, &id);
         ims_reg_set_random(&reg, draw_max, NULL);
         assert(fail_with_retry_after(&reg, 1000, st, 100) == 110000);
         printf("  %d Retry-After 100 s: next attempt 100..110 s later\n", st);
     }
     /* Other 4xx and 6xx carrying one: the same. */
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_min, NULL);
     assert(fail_with_retry_after(&reg, 0, 404, 90) == 90000);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_max, NULL);
     assert(fail_with_retry_after(&reg, 0, 603, 90) == 99000);
     assert(reg.failures == 1 && reg.count_reset_at_ms == 90000);
@@ -1915,21 +1898,21 @@ static void test_retry_after_honoured(void)
      * no attempt before 7200 s, at most 7920 s. Up to the largest value
      * the RFC 3261 §20.33 parser hands over (2^31 - 1 s; PJSIP drops a
      * message with a larger one): exact too, no overflow. */
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_min, NULL);
     assert(fail_with_retry_after(&reg, 0, 500, 7200) == 7200000);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_max, NULL);
     assert(fail_with_retry_after(&reg, 0, 500, 7200) == 7920000);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_seed(&reg, 11);
     d = fail_with_retry_after(&reg, 0, 503, 7200);
     assert(d >= 7200000 && d <= 7920000);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_min, NULL);
     assert(fail_with_retry_after(&reg, 0, 503, 2147483647u) ==
            2147483647000ull);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_max, NULL);
     assert(fail_with_retry_after(&reg, 0, 503, 2147483647u) ==
            2147483647000ull + 214748364700ull);
@@ -1947,14 +1930,14 @@ static void test_retry_after_shorter_than_backoff(void)
     struct ims_registration reg;
     uint64_t now = 0, d;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_min, NULL);
     now += fail_attempt(&reg, now, 0);
     now += fail_attempt(&reg, now, 500);
     /* The third failure in a row: W 480 s, the shortest draw 240 s. */
     d = fail_with_retry_after(&reg, now, 503, 10);
     assert(reg.failures == 3 && d == upper_wait(3) / 2);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_seed(&reg, 99);
     now = 0;
     now += fail_attempt(&reg, now, 0);
@@ -1962,7 +1945,7 @@ static void test_retry_after_shorter_than_backoff(void)
     d = fail_with_retry_after(&reg, now, 503, 10);
     assert(d >= upper_wait(3) / 2 && d <= upper_wait(3));
     /* The first failure, a Retry-After of 1 s: the retry delay too. */
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_seed(&reg, 100);
     d = fail_with_retry_after(&reg, 0, 503, 1);
     assert(d >= upper_wait(1) / 2 && d <= upper_wait(1));
@@ -1993,7 +1976,7 @@ static void test_423_uses_min_expires(void)
     struct ims_reg_response r = interval_too_brief(true, 700000);
     char cid[64];
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
     snprintf(cid, sizeof(cid), "%s", req.req.call_id);
@@ -2037,7 +2020,7 @@ static uint64_t refresh_after(struct ims_registration *reg, uint32_t cap_s,
     struct ims_reg_response r = response(200, exp);
     uint64_t at;
 
-    ims_reg_init(reg, &id);
+    reg_init(reg, &id);
     ims_reg_set_max_refresh(reg, cap_s);
     assert(ims_reg_start(reg, IP, 5062, now) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(reg, &r, now) == IMS_REG_EV_REGISTERED);
@@ -2056,7 +2039,7 @@ static void test_refresh_cap_default_off(void)
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     assert(cfg.ims.max_refresh_interval_s == 0);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(reg.max_refresh_ms == 0);
     assert(refresh_after(&reg, 0, 1000, 3600) == 1000 + 3000000);
     assert(refresh_after(&reg, 0, 1000, 600000) == 1000 + 599400000ull);
@@ -2117,7 +2100,7 @@ static void test_refresh_cap_respects_min_expires_and_retry_after(void)
     struct ims_reg_response r;
     uint64_t at;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_max_refresh(&reg, 60);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     r = interval_too_brief(true, 700000);
@@ -2159,7 +2142,7 @@ static void test_423_without_min_expires_is_permanent(void)
     struct ims_registration reg;
     struct ims_reg_response r = interval_too_brief(false, 0);
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     assert(reg.failures == 1 && reg.loss.status == 423 &&
@@ -2180,13 +2163,13 @@ static void test_423_twice_is_permanent(void)
     struct ims_reg_request req;
     struct ims_reg_response r = interval_too_brief(true, 700000);
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     assert(reg.failures == 1 && reg.loss.cls == IMS_REG_CLASS_PERMANENT);
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
     r = interval_too_brief(true, 650000);
@@ -2194,7 +2177,7 @@ static void test_423_twice_is_permanent(void)
     assert(reg.loss.cls == IMS_REG_CLASS_PERMANENT);
 
     /* Not above what was asked: once with the same Expires, then lost. */
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     r = interval_too_brief(true, 3600);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
@@ -2203,7 +2186,7 @@ static void test_423_twice_is_permanent(void)
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
 
     /* Raised every time: two re-sends at most. */
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     r = interval_too_brief(true, 700000);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
@@ -2240,7 +2223,7 @@ static void registered_pau(struct ims_registration *reg, char call_id[64])
     r.n_service_routes = 1;
     snprintf(r.service_routes[0], IMS_SIP_URI_MAX,
              "<sip:orig@scscf.ims.test;lr>");
-    ims_reg_init(reg, &id);
+    reg_init(reg, &id);
     assert(ims_reg_start(reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(reg, &req) == 0);
     snprintf(call_id, 64, "%s", req.req.call_id);
@@ -2330,7 +2313,7 @@ static void reregister_answer(int status)
     {
         struct ims_reg_identity id = identity();
 
-        ims_reg_init(&reg, &id);
+        reg_init(&reg, &id);
         ims_reg_set_random(&reg, draw_min, NULL);
         assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
         r = response(status, 0);
@@ -2626,7 +2609,7 @@ static void test_two_invalid_challenges_stop(void)
     char cid[64];
     uint64_t at;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_min, NULL);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
@@ -2661,7 +2644,7 @@ static void test_two_invalid_challenges_stop(void)
     assert(reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION && reg.failures == 2);
 
     /* Not answerable: an algorithm the UE does not support. */
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     snprintf(good.challenge.algorithm, sizeof(good.challenge.algorithm),
              "SHA-512-256");
@@ -2673,7 +2656,7 @@ static void test_two_invalid_challenges_stop(void)
     {
         struct ims_reg_response ok = response(200, 3600);
 
-        ims_reg_init(&reg, &id);
+        reg_init(&reg, &id);
         assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
         assert(ims_reg_build_request(&reg, &req) == 0);
         assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
@@ -2745,13 +2728,13 @@ static void test_seams_taken_at_start_only(void)
 
     ims_reg_test_set_backoff(100, 1000);
     ims_reg_test_set_mark_extra(250);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_test_set_backoff(0, 0);
     ims_reg_test_set_mark_extra(0);
     ims_reg_reset(&reg);
     assert(reg.backoff_base_ms == 100 && reg.backoff_max_ms == 1000);
     assert(reg.mark_extra_ms == 250);
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(reg.backoff_base_ms == IMS_REG_BACKOFF_BASE_MS &&
            reg.backoff_max_ms == IMS_REG_BACKOFF_MAX_MS &&
            reg.mark_extra_ms == 300000u);       /* 5 min, the default */
@@ -2770,7 +2753,7 @@ static void test_return_release_at(void)
     char cid[64];
     uint64_t t;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_max, NULL);
     assert(ims_reg_return_release_at(&reg, 1000) ==
            1000 + IMS_REG_RETURN_SPREAD_MS);
@@ -2806,7 +2789,7 @@ static void test_refused_challenge_cleared_by_2xx(void)
     struct ims_reg_response bad = bad_challenge(), ok = response(200, 3600);
     char cid[64];
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
     snprintf(cid, sizeof(cid), "%s", req.req.call_id);
@@ -2836,7 +2819,7 @@ static void test_local_delay_ends_at_access_return(void)
     struct ims_reg_response ok = response(200, 3600);
     uint64_t at, refresh;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_min, NULL);      /* spread 0 */
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_on_local_failure(&reg, 0) == IMS_REG_EV_FAILED);
@@ -3174,7 +3157,7 @@ static void test_unsent_attempt_moves_no_counter(void)
     char cid[64];
     uint64_t at;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
     assert(reg.failures == 1);
@@ -3529,7 +3512,7 @@ static void start_with_list(struct ims_registration *reg,
 {
     struct ims_reg_identity id = identity();
 
-    ims_reg_init(reg, &id);
+    reg_init(reg, &id);
     ims_reg_set_random(reg, draw_min, NULL);
     ims_reg_set_pcscf_list(reg, list, n, 1);
     assert(ims_reg_start(reg, IP, 5062, now) == IMS_REG_EV_SEND);
@@ -4238,7 +4221,7 @@ static void test_backoff_exponent_survives_pdu_generation(void)
     struct ims_registration reg;
     uint64_t d;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     ims_reg_set_random(&reg, draw_min, NULL);
     d = fail_attempt(&reg, 0, 500);
     d = fail_attempt(&reg, d, 500);
@@ -4387,7 +4370,7 @@ static void test_shorten(void)
         struct ims_registration none;
         struct ims_reg_identity id = identity();
 
-        ims_reg_init(&none, &id);
+        reg_init(&none, &id);
         assert(!ims_reg_shorten(&none, 10, 1));
     }
     printf("test_shorten: ok\n");
@@ -4422,7 +4405,7 @@ static void challenged(struct ims_registration *reg,
 {
     struct ims_reg_response r = challenge(true);
 
-    ims_reg_init(reg, id);
+    reg_init(reg, id);
     assert(ims_reg_start(reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(reg, &r, 0) == IMS_REG_EV_SEND);
 }
@@ -4560,7 +4543,7 @@ static void test_ck_ik_none_for_refused_challenge(void)
     uint8_t ck[16], ik[16], rnd[16];
 
     bad.challenge.nonce[10] ^= 0x01;        /* RAND changed: MAC mismatch */
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
     assert(reg.challenge_refused);
@@ -4613,13 +4596,13 @@ static void test_aka_res_wipes_sqn_and_raw(void)
     assert(seen.before == 2 && seen.after == 2);
 
     bad.challenge.nonce[10] ^= 0x01;
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
     assert(seen.before == 3 && seen.after == 3);
 
     snprintf(shorty.challenge.nonce, sizeof(shorty.challenge.nonce), "AAAA");
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     (void)ims_reg_on_response(&reg, &shorty, 0);
     assert(seen.before == 4 && seen.after == 4);
@@ -4701,7 +4684,7 @@ static void test_identity_bad_hex_refused(void)
     ims_reg_identity_from_config(&id, &cfg);
     assert(!id.keys_set);
     assert(bytes_zero(id.k, sizeof(id.k)) && bytes_zero(id.opc, sizeof(id.opc)));
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     capture_stderr(bad_key_challenge, &reg, log, sizeof(log));
     assert(strstr(log, "IMS AKA: cannot compute RES (SIM keys)"));
@@ -4752,7 +4735,7 @@ static void test_crypto_lines_unchanged(void)
     char *got, *p;
     size_t o = 0;
 
-    ims_reg_init(&reg, &id);
+    reg_init(&reg, &id);
     assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
     capture_stderr(crypto_lines_run, &reg, log, sizeof(log));
     /* Only the [CRY] lines. */
@@ -4776,8 +4759,414 @@ static void test_crypto_lines_unchanged(void)
     free(got);
 }
 
+/* ------------------------------------------------------------------------ */
+/* the sequence number: check, AUTS, durable accept                          */
+/* ------------------------------------------------------------------------ */
+
+/* The value of `name` in an Authorization value (quoted or a token). */
+static int sip_param_get(const char *authz, const char *name, char *out,
+                         size_t cap)
+{
+    size_t n = strlen(name);
+    const char *p = authz;
+
+    while ((p = strstr(p, name)) != NULL) {
+        if ((p == authz || p[-1] == ' ' || p[-1] == ',') && p[n] == '=') {
+            const char *v = p + n + 1, *e;
+
+            if (*v == '"') {
+                v++;
+                e = strchr(v, '"');
+            } else {
+                e = v + strcspn(v, ", ");
+            }
+            if (!e || (size_t)(e - v) >= cap)
+                return -1;
+            memcpy(out, v, (size_t)(e - v));
+            out[e - v] = '\0';
+            return 0;
+        }
+        p += n;
+    }
+    return -1;
+}
+
+/* A sequenced USIM state whose SQN_MS is one SEQ below test set 1's SQN:
+ * the challenge of make_nonce() is fresh (TS 33.102 C.2.2). */
+static void seq_usim(struct ims_usim_fake *f, struct ims_usim_ops *ops)
+{
+    uint8_t ms[6];
+    uint64_t v = 0;
+    int i;
+
+    for (i = 0; i < 6; i++)
+        v = v << 8 | SQN[i];
+    v -= 32;                            /* SEQ - 1, the same IND */
+    for (i = 5; i >= 0; i--, v >>= 8)
+        ms[i] = (uint8_t)v;
+    fake_init_seq(f, ms);
+    *ops = fake_ops(f);
+}
+
+static struct ims_reg_response challenge_nonce(const char *nonce, bool qop_auth)
+{
+    struct ims_reg_response r = challenge(qop_auth);
+
+    snprintf(r.challenge.nonce, sizeof(r.challenge.nonce), "%s", nonce);
+    return r;
+}
+
+/* A registration on `ops`, its initial REGISTER sent and built. */
+static void start_on(struct ims_registration *reg,
+                     const struct ims_reg_identity *id,
+                     const struct ims_usim_ops *ops)
+{
+    struct ims_reg_request req;
+
+    ims_reg_init(reg, id);
+    ims_reg_set_usim(reg, ops);
+    assert(ims_reg_start(reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(reg, &req) == 0);
+}
+
+static void test_fresh_sqn_still_registers(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true), ok = response(200, 3600);
+
+    seq_usim(&f, &ops);
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(!strcmp(f.calls, "ca") && f.results[1] == USIM_ST_OK);
+    assert(reg.auth_fail == IMS_REG_AUTH_OK && reg.challenge_accepted);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strstr(req.authorization, "response=\"\"") &&
+           !strstr(req.authorization, "auts="));
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(f.accepts == 1 && f.accepts_with_sa == 0);
+}
+
+/* The same AUTN twice (the network replays it, or its SQN is behind): the
+ * second is out of range, answered with AUTS, never accepted again. */
+static void test_same_autn_twice_sends_auts(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true);
+
+    seq_usim(&f, &ops);
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    /* Challenged again with the very same nonce. */
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(!strcmp(f.calls, "cac"));
+    assert(f.results[2] == USIM_CHAL_SYNC_FAILURE && f.accepts == 1);
+    assert(reg.auth_fail == IMS_REG_AUTH_SQN && !reg.challenge_accepted);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "auts=\""));
+    /* The AUTS went with the REGISTER that carried it. */
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+}
+
+/* RFC 3310 §3.4 (rfc3310.txt:404-409): with auts, the response is computed
+ * with the empty password; AUTS = Conc(SQN_MS) || MAC-S (TS 33.102 6.3.3)
+ * for the USIM's SQN_MS. */
+static void test_auts_response_uses_empty_password(void)
+{
+    static const char URI[] = "sip:ims.mnc001.mcc208.3gppnetwork.org";
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(false);
+    uint8_t k[16], opc[16], ms[6], auts[14];
+    char a1[256], a2[128], ha1[33], ha2[33], all[512], expect[33];
+    char got[64], auts_b64[32], got_auts[64];
+
+    /* SQN_MS = the challenge's own SQN: it is behind (not above SEQ_MS). */
+    fake_init_seq(&f, SQN);
+    ops = fake_ops(&f);
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(!strcmp(f.calls, "c") && reg.auth_fail == IMS_REG_AUTH_SQN);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+
+    /* RFC 2617 §3.2.2 without qop, password "". */
+    snprintf(a1, sizeof(a1), "%s:%s:", id.impi, "ims.test");
+    ims_md5_hex((const uint8_t *)a1, strlen(a1), ha1);
+    snprintf(a2, sizeof(a2), "REGISTER:%s", URI);
+    ims_md5_hex((const uint8_t *)a2, strlen(a2), ha2);
+    snprintf(all, sizeof(all), "%s:%s:%s", ha1, r.challenge.nonce, ha2);
+    ims_md5_hex((const uint8_t *)all, strlen(all), expect);
+    assert(sip_param_get(req.authorization, "response", got, sizeof(got)) == 0);
+    assert(!strcmp(got, expect));
+
+    hex_to(K_HEX, k, 16);
+    hex_to(OPC_HEX, opc, 16);
+    usim_sqn_ms(&f.sqn, ms);
+    assert(usim_auts(k, opc, RAND, ms, auts) == 0);
+    b64(auts, sizeof(auts), auts_b64);
+    assert(sip_param_get(req.authorization, "auts", got_auts, sizeof(got_auts)) == 0);
+    assert(!strcmp(got_auts, auts_b64));
+}
+
+/* SQN_MS provisioned ahead: 401 (stale), REGISTER with AUTS, 401 with a
+ * fresh vector (the network resynchronised), REGISTER, 200. */
+static void test_resync_completes_registration(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response stale = challenge(true), ok = response(200, 3600);
+    struct ims_reg_response fresh;
+    uint8_t next[6];
+    char nonce[64];
+
+    fake_init_seq(&f, SQN);
+    ops = fake_ops(&f);
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &stale, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "auts=\""));
+    sqn_add(SQN, 32, next);             /* SEQ_MS + 1, the same IND */
+    make_nonce_rand_sqn(RAND, next, false, nonce);
+    fresh = challenge_nonce(nonce, true);
+    assert(ims_reg_on_response(&reg, &fresh, 0) == IMS_REG_EV_SEND);
+    assert(reg.auth_fail == IMS_REG_AUTH_OK && reg.challenge_accepted);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strstr(req.authorization, "auts=") &&
+           !strstr(req.authorization, "response=\"\""));
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(!strcmp(f.calls, "cca") && f.accepts == 1);
+}
+
+/* A MAC failure asks nothing of the USIM state and records nothing: the
+ * same vector, correct afterwards, is still fresh. */
+static void test_mac_failure_does_not_record_sqn(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response bad, good = challenge(true);
+    char nonce[64];
+
+    seq_usim(&f, &ops);
+    start_on(&reg, &id, &ops);
+    make_nonce_vector(0, true, nonce);
+    bad = challenge_nonce(nonce, true);
+    assert(ims_reg_on_response(&reg, &bad, 0) == IMS_REG_EV_SEND);
+    assert(reg.auth_fail == IMS_REG_AUTH_MAC && f.n_calls == 0);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "response=\"\"") &&
+           !strstr(req.authorization, "auts="));
+    assert(ims_reg_on_response(&reg, &good, 0) == IMS_REG_EV_SEND);
+    assert(!strcmp(f.calls, "ca") && reg.challenge_accepted);
+}
+
+/* The order of the judgement: check, then the durable accept, and only
+ * then may a REGISTER answer it; nothing answers before the accept. */
+static void test_ims_sequence_order(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true);
+
+    seq_usim(&f, &ops);
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(!strcmp(f.calls, "ca"));
+    /* White-box: a stored challenge without its durable record is never
+     * answered, whoever asks for the REGISTER. */
+    reg.challenge_accepted = false;
+    assert(ims_reg_build_request(&reg, &req) == -1);
+}
+
+static void test_accept_failure_sends_nothing(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true);
+
+    seq_usim(&f, &ops);
+    f.accept_fails = USIM_ST_IO;
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(!strcmp(f.calls, "ca") && f.accepts == 0);
+    assert(reg.auth_fail == IMS_REG_AUTH_STATE_IO);
+    assert(reg.state == IMS_REG_BACKOFF && !reg.challenge_accepted);
+    assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
+    assert(reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION);
+    assert(ims_reg_build_request(&reg, &req) == -1);  /* nothing to send */
+}
+
+/* A state that cannot be written again (not durable) answers nothing. */
+static void test_state_not_durable_sends_nothing(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_response r = challenge(true);
+
+    seq_usim(&f, &ops);
+    f.check_not_durable = true;
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(!strcmp(f.calls, "c") && reg.auth_fail == IMS_REG_AUTH_STATE_IO);
+}
+
+/* A RAND accepted once, under a fresh SQN: refused, not answered. */
+static void test_rand_seen_new_sqn_refused(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true), again;
+    uint8_t next[6];
+    char nonce[64];
+
+    seq_usim(&f, &ops);
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    sqn_add(SQN, 32, next);
+    make_nonce_rand_sqn(RAND, next, false, nonce);
+    again = challenge_nonce(nonce, true);
+    assert(ims_reg_on_response(&reg, &again, 0) == IMS_REG_EV_FAILED);
+    assert(!strcmp(f.calls, "cac") && f.results[2] == USIM_CHAL_RAND_SEEN);
+    assert(reg.auth_fail == IMS_REG_AUTH_RAND_SEEN && reg.rand_seen_refused == 1);
+    assert(f.accepts == 1);
+}
+
+/* No USIM state (none given, or the owner has none open): no AKA answer. */
+static void test_no_usim_state_refuses_aka(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_response r = challenge(true);
+    struct ims_reg_request req;
+
+    ims_reg_init(&reg, &id);
+    ims_reg_set_usim(&reg, NULL);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.auth_fail == IMS_REG_AUTH_NO_STATE);
+
+    seq_usim(&f, &ops);
+    f.no_state = true;
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_FAILED);
+    assert(reg.auth_fail == IMS_REG_AUTH_NO_STATE && !strcmp(f.calls, "c"));
+}
+
+/*
+ * No stored result answers a new challenge: the same RAND in a later
+ * REGISTER transaction (here a re-authentication on a refresh) is checked
+ * again; with its old AUTN it is behind (AUTS), with a fresh SQN its RAND
+ * was seen (refused). The stored response is never sent for it.
+ */
+static void test_ims_shortcut_needs_same_transaction_and_nonce(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true), ok = response(200, 3600);
+    struct ims_reg_response again;
+    uint8_t next[6];
+    char nonce[64];
+
+    seq_usim(&f, &ops);
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    /* The refresh, challenged with the same nonce. */
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.auth_fail == IMS_REG_AUTH_SQN);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "auts=\""));
+    /* Then with the same RAND and a fresh SQN. */
+    sqn_add(SQN, 32, next);
+    make_nonce_rand_sqn(RAND, next, false, nonce);
+    again = challenge_nonce(nonce, true);
+    assert(ims_reg_on_response(&reg, &again, 0) == IMS_REG_EV_FAILED);
+    assert(reg.auth_fail == IMS_REG_AUTH_RAND_SEEN);
+    assert(f.accepts == 1);
+}
+
+/*
+ * An abandoned authentication (its answer ended with no 2xx: the attempt
+ * failed) is never answered from: the next attempt starts with no
+ * challenge, and the old one sent again is checked like any other.
+ */
+static void test_ims_no_answer_from_invalidated_context(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true), timeout = response(0, 0);
+
+    seq_usim(&f, &ops);
+    start_on(&reg, &id, &ops);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    timeout.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    timeout.sent = true;
+    assert(ims_reg_on_response(&reg, &timeout, 0) == IMS_REG_EV_FAILED);
+    assert(!reg.have_challenge && !reg.challenge_accepted);
+    assert(ims_reg_tick(&reg, reg.retry_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "nonce=\"\", response=\"\""));
+    assert(ims_reg_on_response(&reg, &r, reg.retry_at_ms) == IMS_REG_EV_SEND);
+    assert(reg.auth_fail == IMS_REG_AUTH_SQN);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "auts=\""));
+}
+
 int main(void)
 {
+    test_fresh_sqn_still_registers();
+    test_same_autn_twice_sends_auts();
+    test_auts_response_uses_empty_password();
+    test_resync_completes_registration();
+    test_mac_failure_does_not_record_sqn();
+    test_ims_sequence_order();
+    test_accept_failure_sends_nothing();
+    test_state_not_durable_sends_nothing();
+    test_rand_seen_new_sqn_refused();
+    test_no_usim_state_refuses_aka();
+    test_ims_shortcut_needs_same_transaction_and_nonce();
+    test_ims_no_answer_from_invalidated_context();
     test_identity_keys_binary();
     test_identity_bad_hex_refused();
     test_identity_wiped_on_destroy();

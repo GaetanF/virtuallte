@@ -602,16 +602,16 @@ tests/ue_forbidden_test: tests/ue_forbidden_test.c src/ue_engine/ue_forbidden.c 
 tests/ue_rrc_test: tests/ue_rrc_test.c tests/rrc_ul_reader.h src/ue_engine/ue_rrc.c src/ue_engine/ue_guti.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_shutdown_test: tests/ims_shutdown_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_shutdown_test: tests/ims_shutdown_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_clock_step_test: tests/ims_clock_step_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_clock_step_test: tests/ims_clock_step_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_register_identity_test: tests/ims_register_identity_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_register_identity_test: tests/ims_register_identity_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_registration_test: tests/ims_registration_test.c src/ims_service/ims_registration.c src/ims_service/ims_alt_service.c src/ims_service/ims_sms.c src/common/sms_address.c src/ims_service/ims_rpdata.c src/ims_service/ims_digest.c src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_registration_test: tests/ims_registration_test.c tests/aka_test_vectors.h tests/ims_usim_fake.h src/ims_service/ims_registration.c src/ims_service/ims_alt_service.c src/ims_service/ims_sms.c src/common/sms_address.c src/ims_service/ims_rpdata.c src/ims_service/ims_digest.c src/common/vlte_crypto.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_levels_test: tests/ims_levels_test.c src/ims_service/ims_levels.c src/common/log.c
@@ -658,31 +658,31 @@ tests/ims_rearm_test: tests/ims_rearm_test.c src/state_bridge/ims_rearm.c src/st
 tests/ims_call_util_test: tests/ims_call_util_test.c src/ims_service/ims_call_util.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_media_test: tests/ims_media_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_media_test: tests/ims_media_test.c $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
 
-tests/ims_sip_flow_test: tests/ims_sip_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_sip_flow_test: tests/ims_sip_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_aka_conformance_test: tests/ims_aka_conformance_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/common/pcap_writer.c
+tests/ims_aka_conformance_test: tests/ims_aka_conformance_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c src/common/pcap_writer.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_sip_tools_test: tests/ims_sip_tools_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_sip_tools_test: tests/ims_sip_tools_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_sip_recovery_test: tests/ims_sip_recovery_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_sip_recovery_test: tests/ims_sip_recovery_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_regevent_flow_test: tests/ims_regevent_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_regevent_flow_test: tests/ims_regevent_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_cireg_test: tests/ims_cireg_test.c tests/sip_test_peer.h $(IMS_SRC) src/at/at_engine.c src/at/at_redact.c src/at/sms_codec.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_cireg_test: tests/ims_cireg_test.c tests/sip_test_peer.h $(IMS_SRC) src/at/at_engine.c src/at/at_redact.c src/at/sms_codec.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ims_call_flow_test: tests/ims_call_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
+tests/ims_call_flow_test: tests/ims_call_flow_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
 
-tests/ims_call_end_test: tests/ims_call_end_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_wire.c src/at/at_redact.c src/common/utils.c
+tests/ims_call_end_test: tests/ims_call_end_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_wire.c src/at/at_redact.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # Both register through a real state bridge: a provisioned USIM state on

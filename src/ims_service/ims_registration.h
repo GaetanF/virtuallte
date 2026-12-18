@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "../runtime/ue_instance_config.h"
+#include "../ue_engine/ue_usim_state.h"
 #include "ims_sip_engine.h"
 
 #define IMS_REG_MAX_ROUTES  4
@@ -186,6 +187,40 @@ struct ims_aka_vec {
     bool valid;
     uint8_t rand[16];         /* public, kept for the fresh-RAND guard */
     uint8_t ck[16], ik[16];
+    /* SQN out of range (TS 33.102 6.3.3): the next REGISTER says so with
+     * this AUTS (TS 24.229 §5.1.1.5.3), wiped once it is built. */
+    bool resync;
+    uint8_t auts[14];
+};
+
+/*
+ * What IMS needs of the USIM state it shares with NAS (one SQN array per
+ * USIM, TS 33.102 annex C). The instance's owner of that state implements
+ * it (the state bridge runs every call on its engine thread, where each
+ * other use of the state runs); tests, an in-memory fake. A negative
+ * return is "no state": never opened, closed by a recover, or the
+ * instance stopping. No AKA is answered then.
+ */
+struct ims_usim_ops {
+    /* usim_state_check(): an enum usim_chal (>= 0), or < 0. sqn_ms gets
+     * SQN_MS on USIM_CHAL_SYNC_FAILURE. Records nothing. */
+    int (*check)(void *u, const uint8_t rand[16], const uint8_t sqn[6],
+                 uint8_t sqn_ms[6]);
+    /* usim_state_accept(), USIM_USE_IMS_SA with_sa, else USIM_USE_IMS:
+     * USIM_ST_OK (0) once durable, another enum usim_st_err (> 0), or < 0. */
+    int (*accept)(void *u, const uint8_t rand[16], const uint8_t sqn[6],
+                  bool with_sa);
+    void *u;
+};
+
+/* Why the last challenge was not answered with a response (OK: it was). */
+enum ims_reg_auth_fail {
+    IMS_REG_AUTH_OK = 0,
+    IMS_REG_AUTH_MAC,           /* MAC (f1) invalid: an empty response */
+    IMS_REG_AUTH_SQN,           /* SQN out of range: AUTS */
+    IMS_REG_AUTH_RAND_SEEN,     /* RAND accepted once already: no answer */
+    IMS_REG_AUTH_STATE_IO,      /* the state not durable: no answer */
+    IMS_REG_AUTH_NO_STATE,      /* no USIM state: no answer */
 };
 
 struct ims_registration {
@@ -217,6 +252,13 @@ struct ims_registration {
     /* CK and IK of the last valid challenge (see ims_reg_take_aka_keys):
      * wiped on every exit, and once the REGISTER answering it is built. */
     struct ims_aka_vec aka;
+    /* The USIM state (ims_reg_set_usim; NULL: none, no AKA answered). */
+    const struct ims_usim_ops *usim;
+    enum ims_reg_auth_fail auth_fail;   /* the last challenge's verdict */
+    /* The stored challenge was recorded durably in the USIM state: only
+     * then is a response computed from it (refreshes included). */
+    bool challenge_accepted;
+    unsigned rand_seen_refused;         /* challenges refused for it */
 
     uint32_t granted_expires;
     /* When the binding of the last 2xx ends (0: no binding, or its expiry
@@ -354,6 +396,10 @@ void ims_reg_identity_from_config(struct ims_reg_identity *id,
 void ims_reg_identity_wipe(struct ims_reg_identity *id);
 void ims_reg_init(struct ims_registration *reg,
                   const struct ims_reg_identity *id);
+/* The USIM state the challenges are checked and recorded in (kept by
+ * ims_reg_reset()); NULL: none, every AKA challenge is refused. */
+void ims_reg_set_usim(struct ims_registration *reg,
+                      const struct ims_usim_ops *ops);
 
 /*
  * The operator's cap on the time from a 2xx to its refresh, in s (0: none,

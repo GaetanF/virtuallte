@@ -129,6 +129,12 @@ void state_bridge_test_ims_info(struct ims_service_reg_info *out);
  * IMS session follows, and the IMS service is told. -ENODEV without a
  * bridge. */
 int state_bridge_test_set_ims_enabled(bool enabled);
+/* Tests: the USIM state operations the bridge gave its IMS service (zeroed
+ * without a bridge), to call as the IMS worker does; and the count of those
+ * that ran so far, with whether every one ran on the engine thread. */
+struct ims_usim_ops;
+void state_bridge_test_ims_usim_ops(struct ims_usim_ops *out);
+unsigned state_bridge_test_usim_cmds(bool *all_on_engine_thread);
 #endif
 
 /* The engine worker's wake-ups since the process started (every bridge of

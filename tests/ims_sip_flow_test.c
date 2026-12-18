@@ -15,6 +15,23 @@
 
 #include "aka_test_vectors.h"
 #include "sip_test_peer.h"
+#include "ims_usim_fake.h"
+
+/* The USIM state a service checks and records its AKA challenges in: the
+ * state bridge's in the daemon; here a permissive in-memory one (every
+ * challenge fresh, every accept durable), one per service alive. */
+static struct ims_usim_fake g_usims[8];
+static unsigned g_n_usims;
+
+static void permissive_usim(struct ims_service *svc)
+{
+    struct ims_usim_fake *f = &g_usims[g_n_usims++ % 8];
+    struct ims_usim_ops ops;
+
+    fake_init_permissive(f);
+    ops = fake_ops(f);
+    ims_service_set_usim(svc, &ops);
+}
 
 #include "../src/common/log.h"
 #include "../src/ims_service/ims_digest.h"
@@ -293,6 +310,7 @@ static void test_challenges_parse_only_first_used(void)
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
     assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
     peer_init(&peer, svc);
     peer_activate(&peer);
     make_nonce(nonce);
@@ -318,6 +336,66 @@ static void test_challenges_parse_only_first_used(void)
     printf("test_challenges_parse_only_first_used: ok\n");
 }
 
+/* What the peer had received when the USIM state recorded the challenge. */
+struct accept_probe {
+    struct sip_peer *peer;
+    int registers_at_accept;
+};
+
+static void probe_accept(void *ud)
+{
+    struct accept_probe *pr = ud;
+
+    pr->registers_at_accept = peer_count(pr->peer, "REGISTER");
+}
+
+/*
+ * The challenge is recorded in the USIM state, durably, before any
+ * REGISTER answers it (TS 33.102 C.2.2: SQN_MS is updated once the
+ * challenge is accepted; the answer goes out after): at the accept the
+ * peer has seen the initial REGISTER only.
+ */
+static void test_accept_before_response(void)
+{
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct ims_service_reg_info info;
+    struct sip_peer peer;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct accept_probe pr = { .peer = &peer, .registers_at_accept = -1 };
+    char nonce[64], www[256];
+    int k;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
+    snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
+    assert(ims_service_init(&svc, &cfg) == 0);
+    fake_init_permissive(&f);
+    f.on_accept = probe_accept;
+    f.on_accept_ud = &pr;
+    ops = fake_ops(&f);
+    ims_service_set_usim(svc, &ops);
+    peer_init(&peer, svc);
+    make_nonce(nonce);
+    make_www(nonce, www, sizeof(www));
+    peer_set_challenge(&peer, www, nonce);
+    peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
+                                            .act = PEER_ACT_ACCEPT });
+    peer_activate(&peer);
+    for (k = 0; k < 60; k++) {
+        ims_service_registration_info(svc, &info);
+        if (info.registered)
+            break;
+        usleep(50 * 1000);
+    }
+    assert(info.registered);
+    assert(f.accepts == 1 && pr.registers_at_accept == 1);
+    assert(peer_count(&peer, "REGISTER") == 2);
+    ims_service_destroy(svc);
+    printf("test_accept_before_response: ok\n");
+}
+
 int main(void)
 {
     static const char REALM[] = "ims.mnc001.mcc208.3gppnetwork.org";
@@ -336,6 +414,7 @@ int main(void)
     test_two_processes_distinct_branches();
     test_two_engines_distinct_branches();
     test_challenges_parse_only_first_used();
+    test_accept_before_response();
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     /* No subscriber number anywhere: SMS never needs one. */
@@ -343,6 +422,7 @@ int main(void)
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
     assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
     peer_init(&peer, svc);
     ims_service_set_sms_downlink_callback(svc, sms_dl, &mt);
     peer_activate(&peer);
@@ -587,6 +667,8 @@ int main(void)
         uint32_t ref = 0;
 
         assert(ims_service_init(&svc, &cfg) == 0);
+
+        permissive_usim(svc);
         peer_init(&peer, svc);
         ims_service_set_sms_downlink_callback(svc, sms_dl, &mt);
         peer_activate(&peer);
@@ -627,6 +709,7 @@ int main(void)
         snprintf(hdrs + n, sizeof(hdrs) - n,
                  "\" <sip:long@ims.test>\r\nP-Associated-URI: <tel:+33600000003>\r\n");
         assert(ims_service_init(&svc, &cfg) == 0);
+        permissive_usim(svc);
         peer_init(&peer, svc);
         peer_activate(&peer);
         assert(peer_wait(&peer, "REGISTER ", 3000, &m) == 0);
@@ -655,6 +738,7 @@ int main(void)
         memset(body, 'S', sizeof(body));
         log_init();                         /* default levels: warnings shown */
         assert(ims_service_init(&svc, &cfg) == 0);
+        permissive_usim(svc);
         peer_init(&peer, svc);
         big_n = ims_ip_build_udp_ipv4(big, sizeof(big), peer.pcscf_ip, peer.ue_ip, 5060,
                                       5062, body, sizeof(body));
@@ -698,6 +782,7 @@ int main(void)
 
         /* A fragment alone is reported with its flags and offset. */
         assert(ims_service_init(&svc, &cfg) == 0);
+        permissive_usim(svc);
         f = tmpfile();
         assert(f);
         fflush(stderr);

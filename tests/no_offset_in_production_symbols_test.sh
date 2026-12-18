@@ -62,6 +62,8 @@ fi
 for sym in ue_timers_test_advance_ms g_test_offset_ms \
            ue_ran_transport_test_set_hb_timeout \
            state_bridge_test_set_usim_paths g_usim_test_paths usim_test_ \
+           state_bridge_test_ims_usim_ops state_bridge_test_usim_cmds \
+           ims_reg_test_ \
            ims_sip_engine_test_set_timers \
            ue_instance_config_test_ ue_instance_config_load_with_buffer \
            ims_digest_test_; do

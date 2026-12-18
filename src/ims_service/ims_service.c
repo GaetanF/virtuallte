@@ -2085,6 +2085,11 @@ static void *ims_worker(void *arg)
 /* public API                                                                */
 /* ------------------------------------------------------------------------ */
 
+static int svc_usim_check(void *u, const uint8_t rand[16], const uint8_t sqn[6],
+                          uint8_t sqn_ms[6]);
+static int svc_usim_accept(void *u, const uint8_t rand[16], const uint8_t sqn[6],
+                           bool with_sa);
+
 int ims_service_init(struct ims_service **out,
                      const struct ue_instance_config *cfg)
 {
@@ -2120,6 +2125,10 @@ int ims_service_init(struct ims_service **out,
     ims_sms_tracker_init(&svc->sms_tracker);
     ims_reg_identity_from_config(&id, cfg);
     ims_reg_init(&svc->reg, &id);
+    svc->usim_thunk.check = svc_usim_check;
+    svc->usim_thunk.accept = svc_usim_accept;
+    svc->usim_thunk.u = svc;
+    ims_reg_set_usim(&svc->reg, &svc->usim_thunk);
     /* The registration holds its copy: the keys of this one go now (the
      * public names stay for the lines below). */
     secure_zero(id.k, sizeof(id.k));
@@ -2457,10 +2466,43 @@ void ims_service_set_recycle_callback(struct ims_service *svc,
     pthread_mutex_unlock(&svc->lock);
 }
 
-void ims_service_set_usim(struct ims_service *svc, struct usim_state *st)
+void ims_service_set_usim(struct ims_service *svc,
+                          const struct ims_usim_ops *ops)
 {
-    if (svc)
-        atomic_store(&svc->usim, st);
+    if (!svc)
+        return;
+    pthread_mutex_lock(&svc->lock);
+    if (ops)
+        svc->usim_ops = *ops;
+    else
+        memset(&svc->usim_ops, 0, sizeof(svc->usim_ops));
+    pthread_mutex_unlock(&svc->lock);
+}
+
+/* The registration's operations (worker): the owner's, copied under the
+ * lock, run without it. */
+static int svc_usim_check(void *u, const uint8_t rand[16], const uint8_t sqn[6],
+                          uint8_t sqn_ms[6])
+{
+    struct ims_service *svc = u;
+    struct ims_usim_ops ops;
+
+    pthread_mutex_lock(&svc->lock);
+    ops = svc->usim_ops;
+    pthread_mutex_unlock(&svc->lock);
+    return ops.check ? ops.check(ops.u, rand, sqn, sqn_ms) : -ENODEV;
+}
+
+static int svc_usim_accept(void *u, const uint8_t rand[16], const uint8_t sqn[6],
+                           bool with_sa)
+{
+    struct ims_service *svc = u;
+    struct ims_usim_ops ops;
+
+    pthread_mutex_lock(&svc->lock);
+    ops = svc->usim_ops;
+    pthread_mutex_unlock(&svc->lock);
+    return ops.accept ? ops.accept(ops.u, rand, sqn, with_sa) : -ENODEV;
 }
 
 void ims_service_set_sms_downlink_callback(struct ims_service *svc,

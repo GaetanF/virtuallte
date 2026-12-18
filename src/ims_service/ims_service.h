@@ -200,10 +200,17 @@ typedef void (*ims_service_notify_cb)(void *user_data);
 void ims_service_set_notify_callback(struct ims_service *svc,
                                      ims_service_notify_cb cb, void *user_data);
 
-/* The durable USIM state (or NULL), from the state bridge (S3-5d). Takes
- * no lock: callable with the engine lock held. Not used before S3-6. */
-struct usim_state;
-void ims_service_set_usim(struct ims_service *svc, struct usim_state *st);
+/*
+ * The USIM state's operations (struct ims_usim_ops, ims_registration.h),
+ * copied; NULL removes them. Every IMS AKA challenge is checked and
+ * recorded through them, on the IMS worker, with no IMS lock held: they may
+ * block (the state bridge runs each one on its engine thread and waits).
+ * Without them no AKA challenge is answered. Takes the service lock: never
+ * called with a lock an operation waits for.
+ */
+struct ims_usim_ops;
+void ims_service_set_usim(struct ims_service *svc,
+                          const struct ims_usim_ops *ops);
 
 void ims_service_set_sms_downlink_callback(struct ims_service *svc,
                                            ims_service_sms_downlink_cb cb,

@@ -12,6 +12,23 @@
 
 #include "aka_test_vectors.h"
 #include "sip_test_peer.h"
+#include "ims_usim_fake.h"
+
+/* The USIM state a service checks and records its AKA challenges in: the
+ * state bridge's in the daemon; here a permissive in-memory one (every
+ * challenge fresh, every accept durable), one per service alive. */
+static struct ims_usim_fake g_usims[8];
+static unsigned g_n_usims;
+
+static void permissive_usim(struct ims_service *svc)
+{
+    struct ims_usim_fake *f = &g_usims[g_n_usims++ % 8];
+    struct ims_usim_ops ops;
+
+    fake_init_permissive(f);
+    ops = fake_ops(f);
+    ims_service_set_usim(svc, &ops);
+}
 
 #include "../src/ims_service/ims_sip_engine.h"
 #include "../src/runtime/ue_instance_config.h"
@@ -701,6 +718,7 @@ static struct ims_service *start_service(struct sip_peer *peer)
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
     assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
     peer_init(peer, svc);
     return svc;
 }

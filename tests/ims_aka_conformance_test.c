@@ -17,6 +17,23 @@
 #include <unistd.h>
 
 #include "sip_test_peer.h"
+#include "ims_usim_fake.h"
+
+/* The USIM state a service checks and records its AKA challenges in: the
+ * state bridge's in the daemon; here a permissive in-memory one (every
+ * challenge fresh, every accept durable), one per service alive. */
+static struct ims_usim_fake g_usims[8];
+static unsigned g_n_usims;
+
+static void permissive_usim(struct ims_service *svc)
+{
+    struct ims_usim_fake *f = &g_usims[g_n_usims++ % 8];
+    struct ims_usim_ops ops;
+
+    fake_init_permissive(f);
+    ops = fake_ops(f);
+    ims_service_set_usim(svc, &ops);
+}
 
 #include "../src/common/log.h"
 #include "../src/common/pcap_writer.h"
@@ -178,6 +195,7 @@ static void run_register(bool keys, enum log_level lvl, bool malformed,
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
     assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
     peer_init(&peer, svc);
     peer_activate(&peer);
 
@@ -492,6 +510,7 @@ static void test_ims_aka_crypto_lines_mac_failure(void)
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
     assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
     peer_init(&peer, svc);
     peer_activate(&peer);
     assert(peer_wait(&peer, "REGISTER ", 3000, &reg1) == 0);

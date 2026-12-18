@@ -18,6 +18,23 @@
  */
 
 #include "sip_test_peer.h"
+#include "ims_usim_fake.h"
+
+/* The USIM state a service checks and records its AKA challenges in: the
+ * state bridge's in the daemon; here a permissive in-memory one (every
+ * challenge fresh, every accept durable), one per service alive. */
+static struct ims_usim_fake g_usims[8];
+static unsigned g_n_usims;
+
+static void permissive_usim(struct ims_service *svc)
+{
+    struct ims_usim_fake *f = &g_usims[g_n_usims++ % 8];
+    struct ims_usim_ops ops;
+
+    fake_init_permissive(f);
+    ops = fake_ops(f);
+    ims_service_set_usim(svc, &ops);
+}
 #include "aka_test_vectors.h"
 
 #include <errno.h>
@@ -99,6 +116,7 @@ static struct ims_service *start(struct sip_peer *peer, bool voice,
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
     assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
     peer_init(peer, svc);
     peer_script(peer, &(struct peer_rule){ .method = "REGISTER",
                                            .act = PEER_ACT_ACCEPT,
@@ -567,6 +585,7 @@ static void test_loss_abandons_the_refresh_in_flight(void)
     ims_reg_test_set_backoff(TEST_BACKOFF_BASE_MS, TEST_BACKOFF_MAX_MS);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
     peer_init(&peer, svc);
     /* Granted 6 s: the refresh goes at 3 s, and is never answered. */
     peer_script(&peer, &(struct peer_rule){ .method = "REGISTER", .count = 1,
@@ -1477,9 +1496,11 @@ static void test_instances_seeded_apart(void)
     /* One SIP engine per process: one service after the other. */
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     assert(ims_service_init(&a, &cfg) == 0);
+    permissive_usim(a);
     sa = a->reg.rng;
     ims_service_destroy(a);
     assert(ims_service_init(&b, &cfg) == 0);
+    permissive_usim(b);
     sb = b->reg.rng;
     ims_service_destroy(b);
     printf("  two services: seeds %s, %s\n", sa && sb ? "set" : "zero",
@@ -1827,6 +1848,7 @@ static void test_register_in_flight_survives_short_outage(void)
     ims_sip_engine_test_set_timers(&rfc);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
     peer_init(&peer, svc);
     peer_script(&peer, &(struct peer_rule){ .method = "REGISTER",
                                             .act = PEER_ACT_ACCEPT,
@@ -3105,6 +3127,7 @@ static void test_disabled_ims_no_recycle(void)
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.enabled = false;
     assert(ims_service_init(&off, &cfg) == 0);
+    permissive_usim(off);
     assert(!ims_service_enabled(off));
     ims_service_set_recycle_callback(off, fake_recycle, off);
     ms_sleep(100);
@@ -3177,6 +3200,7 @@ static struct ims_service *start_capped(struct sip_peer *peer,
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.max_refresh_interval_s = cap_s;
     assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
     peer_init(peer, svc);
     peer_script(peer, &(struct peer_rule){ .method = "REGISTER",
                                            .act = PEER_ACT_ACCEPT,

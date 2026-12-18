@@ -68,6 +68,42 @@ AKA_FN void b64(const uint8_t *in, size_t n, char *out)
  * other idx. With `bad_mac`, one bit of MAC-A flipped: a challenge the UE
  * must refuse (TS 33.102 6.3.3, "XMAC ... different from MAC").
  */
+/* sqn + n (48 bits), into out. */
+AKA_FN void sqn_add(const uint8_t sqn[6], uint64_t n, uint8_t out[6])
+{
+    uint64_t v = 0;
+    int i;
+
+    for (i = 0; i < 6; i++)
+        v = v << 8 | sqn[i];
+    v = (v + n) & 0xffffffffffffull;
+    for (i = 5; i >= 0; i--, v >>= 8)
+        out[i] = (uint8_t)v;
+}
+
+/* The nonce of a challenge with this RAND and SQN (test set 1's K, OPc and
+ * AMF): MAC-A and AK computed for them (TS 35.206 f1, f5); with `bad_mac`
+ * one bit of MAC-A flipped. */
+AKA_FN void make_nonce_rand_sqn(const uint8_t rnd[16], const uint8_t sqn[6],
+                                bool bad_mac, char *out)
+{
+    uint8_t k[16], opc[16], raw[32];
+    struct ue_milenage_result r;
+    int i;
+
+    hex_to(K_HEX, k, 16);
+    hex_to(OPC_HEX, opc, 16);
+    assert(ue_milenage_compute(opc, k, rnd, sqn, AMF, &r) == 0);
+    memcpy(raw, rnd, 16);
+    for (i = 0; i < 6; i++)
+        raw[16 + i] = sqn[i] ^ r.ak[i];
+    memcpy(raw + 22, AMF, 2);
+    memcpy(raw + 24, r.mac_a, 8);
+    if (bad_mac)
+        raw[31] ^= 0x01;
+    b64(raw, sizeof(raw), out);
+}
+
 AKA_FN void make_nonce_vector(unsigned idx, bool bad_mac, char *out)
 {
     uint8_t k[16], opc[16], rnd[16], sqn[6], raw[32];
