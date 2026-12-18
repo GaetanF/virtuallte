@@ -84,17 +84,66 @@ TESTS += ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_fl
 # dependent tests SKIP -- they are never reported as passing -- and the product
 # binary stops with an actionable message, since it cannot be built without its
 # SIP engine.
-# tools/build-pjproject.sh installs the pinned release here (Linux: no
-# distribution ships libpjproject-dev); it is preferred when present.
+# Which libpjproject: PJPROJECT_PREFIX (make or environment variable, the
+# prefix tools/build-pjproject.sh takes) names one explicitly; else the tree's
+# own, third_party/pjproject (tools/build-pjproject.sh's default: no Linux
+# distribution ships libpjproject-dev), comes first when it is built for this
+# build's target; else whatever pkg-config finds (PKG_CONFIG_PATH, Homebrew's
+# on macOS).
+# An install's target is in its library names (-lpj-<GNU triplet> in
+# libpjproject.pc). The build's is DEB_HOST_GNU_TYPE under dpkg-buildpackage,
+# else what $(CC) -dumpmachine reports, so a cross compiler is honoured. Two
+# triplets match on the architecture (arm64 = aarch64, amd64 = x86_64) and the
+# kernel (linux, darwin), not on the vendor or the OS version. A tree install
+# built for another target (a copy from another machine) is left out, with one
+# line saying so; one selected otherwise (PJPROJECT_PREFIX, PKG_CONFIG_PATH,
+# the system's) stops the build: it could not link.
+# (tests/makefile_pjproject_local_test.sh)
+PKG_CONFIG ?= pkg-config
+PJPROJECT_TARGET := $(or $(DEB_HOST_GNU_TYPE),$(shell $(CC) -dumpmachine 2>/dev/null))
+vlte_pj_arch = $(if $(filter arm64 aarch64,$(1)),aarch64,$(if $(filter amd64 x86_64,$(1)),x86_64,$(1)))
+vlte_pj_kernel = $(if $(findstring -linux,$(1)),linux,$(if $(findstring -darwin,$(1)),darwin,$(1)))
+vlte_pj_key = $(call vlte_pj_arch,$(firstword $(subst -, ,$(1))))-$(call vlte_pj_kernel,$(1))
+# Non-empty when the triplet $(1) is known and matches the build's target.
+vlte_pj_matches = $(and $(1),$(PJPROJECT_TARGET),$(filter $(call vlte_pj_key,$(PJPROJECT_TARGET)),$(call vlte_pj_key,$(1))))
+# The triplet in a .pc file's, or pkg-config --libs's, -lpj-<triplet>.
+VLTE_PJ_TARGET_SED := s/.*-lpj-\([^ ]*\).*/\1/p
+# The goals that compile or link something: `make clean` never stops here.
+VLTE_PJ_ENFORCE := $(if $(MAKECMDGOALS),$(filter-out clean clean-test-logs,$(MAKECMDGOALS)),all)
 PJPROJECT_LOCAL := $(CURDIR)/third_party/pjproject/lib/pkgconfig
-ifneq ($(wildcard $(PJPROJECT_LOCAL)/libpjproject.pc),)
-export PKG_CONFIG_PATH := $(PJPROJECT_LOCAL)$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
+ifneq ($(PJPROJECT_PREFIX),)
+VLTE_PJ_PC_DIR := $(PJPROJECT_PREFIX)/lib/pkgconfig
+ifeq ($(wildcard $(VLTE_PJ_PC_DIR)/libpjproject.pc),)
+ifneq ($(VLTE_PJ_ENFORCE),)
+$(error PJPROJECT_PREFIX=$(PJPROJECT_PREFIX) holds no lib/pkgconfig/libpjproject.pc (tools/build-pjproject.sh installs one with PJPROJECT_PREFIX set))
+endif
+endif
+else ifneq ($(wildcard $(PJPROJECT_LOCAL)/libpjproject.pc),)
+VLTE_PJ_TREE_TARGET := $(shell sed -n '$(VLTE_PJ_TARGET_SED)' '$(PJPROJECT_LOCAL)/libpjproject.pc' 2>/dev/null)
+ifneq ($(call vlte_pj_matches,$(VLTE_PJ_TREE_TARGET)),)
+VLTE_PJ_PC_DIR := $(PJPROJECT_LOCAL)
+else ifeq ($(MAKELEVEL),0)
+$(info make: third_party/pjproject left out: built for $(or $(VLTE_PJ_TREE_TARGET),an unrecorded target), not for this build's $(or $(PJPROJECT_TARGET),unknown target) ($(if $(DEB_HOST_GNU_TYPE),DEB_HOST_GNU_TYPE,$(CC) -dumpmachine)); PJPROJECT_PREFIX selects an install explicitly)
+endif
+endif
+ifneq ($(VLTE_PJ_PC_DIR),)
+export PKG_CONFIG_PATH := $(VLTE_PJ_PC_DIR)$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
 endif
 # GNU make before 4.4 (3.81 on macOS, 4.3 on Ubuntu 24.04) does not hand
 # the variables it exports to $(shell ...): every pkg-config call made from
 # this Makefile carries the path itself (tests/makefile_pjproject_local_test.sh).
-PKG_CONFIG_CMD := $(if $(PKG_CONFIG_PATH),PKG_CONFIG_PATH='$(PKG_CONFIG_PATH)' )pkg-config
+PKG_CONFIG_CMD := $(if $(PKG_CONFIG_PATH),PKG_CONFIG_PATH='$(PKG_CONFIG_PATH)' )$(PKG_CONFIG)
 HAVE_PJSIP := $(shell $(PKG_CONFIG_CMD) --exists libpjproject 2>/dev/null && echo 1 || echo 0)
+# The install pkg-config found must be built for this build's target; one
+# that records no target, or a build target unknown, is not judged.
+ifeq ($(HAVE_PJSIP),1)
+VLTE_PJ_FOUND_TARGET := $(shell $(PKG_CONFIG_CMD) --libs libpjproject 2>/dev/null | sed -n '$(VLTE_PJ_TARGET_SED)')
+ifneq ($(and $(VLTE_PJ_ENFORCE),$(VLTE_PJ_FOUND_TARGET),$(PJPROJECT_TARGET)),)
+ifeq ($(call vlte_pj_matches,$(VLTE_PJ_FOUND_TARGET)),)
+$(error the libpjproject selected ($(shell $(PKG_CONFIG_CMD) --variable=pcfiledir libpjproject 2>/dev/null)/libpjproject.pc, through $(if $(PJPROJECT_PREFIX),PJPROJECT_PREFIX,PKG_CONFIG_PATH or the system's pkg-config path)) is built for $(VLTE_PJ_FOUND_TARGET), but this build targets $(PJPROJECT_TARGET) ($(if $(DEB_HOST_GNU_TYPE),DEB_HOST_GNU_TYPE,$(CC) -dumpmachine)): name one built for $(PJPROJECT_TARGET) with PJPROJECT_PREFIX, or rebuild it with tools/build-pjproject.sh where $(PJPROJECT_TARGET) is native)
+endif
+endif
+endif
 
 # Tests whose sources pull in $(wildcard src/ims_service/*.c), and therefore
 # PJSIP at both compile and link time.
