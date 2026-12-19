@@ -85,6 +85,7 @@ struct ims_svc_ipsec {
     ims_service_ipsec_test_fn test_fn;
     void *test_ud;
     bool test_pending, test_done;
+    bool test_running;             /* the worker is in test_fn */
 #endif
 };
 
@@ -367,7 +368,8 @@ void ims_svc_ipsec_publish(struct ims_service *svc);
 bool ims_svc_ipsec_has_work_locked(const struct ims_service *svc);
 #ifdef IMS_IPSEC_TESTING
 /* Test builds only: fn(ims_ipsec, ud) on the worker, then
- * ims_svc_ipsec_after; returns once done, 0, or -ESRCH without a worker. */
+ * ims_svc_ipsec_after; returns once done, 0, or -ESRCH without a worker,
+ * or when it stops before fn started (fn never runs then). */
 int ims_service_test_ipsec(struct ims_service *svc, ims_service_ipsec_test_fn fn,
                            void *ud);
 #endif

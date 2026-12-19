@@ -476,12 +476,15 @@ static void run_test_fn(struct ims_service *svc)
     pthread_mutex_lock(&svc->lock);
     fn = svc->ips.test_pending ? svc->ips.test_fn : NULL;
     ud = svc->ips.test_ud;
+    if (fn)
+        svc->ips.test_running = true;
     pthread_mutex_unlock(&svc->lock);
     if (!fn)
         return;
     fn(svc->ips.ip, ud);
     ims_svc_ipsec_after(svc);
     pthread_mutex_lock(&svc->lock);
+    svc->ips.test_running = false;
     svc->ips.test_pending = false;
     svc->ips.test_done = true;
     pthread_cond_broadcast(&svc->cond);
@@ -503,8 +506,16 @@ int ims_service_test_ipsec(struct ims_service *svc, ims_service_ipsec_test_fn fn
     svc->ips.test_done = false;
     svc->ips.test_pending = true;
     pthread_cond_broadcast(&svc->cond);
-    while (!svc->ips.test_done)
+    /* A stop wakes this (ims_service_stop broadcasts): fn not started then
+     * never will be; one running is waited for, `ud` is still in use. */
+    while (!svc->ips.test_done && (svc->running || svc->ips.test_running))
         pthread_cond_wait(&svc->cond, &svc->lock);
+    if (!svc->ips.test_done) {
+        svc->ips.test_pending = false;
+        svc->ips.test_fn = NULL;
+        pthread_mutex_unlock(&svc->lock);
+        return -ESRCH;
+    }
     svc->ips.test_fn = NULL;
     pthread_mutex_unlock(&svc->lock);
     return 0;

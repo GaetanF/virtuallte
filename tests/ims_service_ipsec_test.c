@@ -9,6 +9,7 @@
  */
 
 #include <assert.h>
+#include <pthread.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -1498,6 +1499,104 @@ static void test_ipsec_change_notifies(void)
     printf("test_ipsec_change_notifies: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* the seam                                                                  */
+/* ------------------------------------------------------------------------ */
+
+/* A USIM whose check blocks the worker until released. */
+static pthread_mutex_t g_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_gate_cond = PTHREAD_COND_INITIALIZER;
+static bool g_gate_in, g_gate_open;
+static struct ims_usim_ops g_gate_inner;
+
+static int gate_check(void *u, const uint8_t rand[16], const uint8_t sqn[6],
+                      uint8_t sqn_ms[6])
+{
+    pthread_mutex_lock(&g_gate_lock);
+    g_gate_in = true;
+    pthread_cond_broadcast(&g_gate_cond);
+    while (!g_gate_open)
+        pthread_cond_wait(&g_gate_cond, &g_gate_lock);
+    pthread_mutex_unlock(&g_gate_lock);
+    return g_gate_inner.check(u, rand, sqn, sqn_ms);
+}
+
+struct seam_call {
+    struct ims_service *svc;
+    struct seam s;
+    int rc;
+};
+
+static void *seam_thread(void *ud)
+{
+    struct seam_call *c = ud;
+
+    __atomic_store_n(&c->rc, ims_service_test_ipsec(c->svc, seam_fn, &c->s),
+                     __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+static void *stop_thread(void *ud)
+{
+    ims_service_stop(ud);
+    return NULL;
+}
+
+/* A seam call the worker never reached (it stopped first) returns
+ * -ESRCH instead of waiting forever. */
+static void test_seam_returns_when_worker_stops(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_DISABLED, k_accept, 2);
+    struct ims_usim_fake *f = &g_usims[g_n_usims++ % 16];
+    struct seam_call c = { .svc = svc, .s = { .op = SEAM_STATUS }, .rc = 1 };
+    struct ims_usim_ops ops;
+    char nonce[128], www[256];
+    pthread_t seam_t, stop_t;
+    uint64_t end;
+    bool done;
+
+    fake_init_permissive(f);
+    g_gate_inner = fake_ops(f);
+    ops = g_gate_inner;
+    ops.check = gate_check;
+    ims_service_set_usim(svc, &ops);
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    g_gate_in = g_gate_open = false;
+    peer_activate(&peer);
+    /* The worker held in the USIM by the 401. */
+    pthread_mutex_lock(&g_gate_lock);
+    end = test_now_ms() + 2000;
+    while (!g_gate_in && test_now_ms() < end) {
+        pthread_mutex_unlock(&g_gate_lock);
+        ms_sleep(5);
+        pthread_mutex_lock(&g_gate_lock);
+    }
+    assert(g_gate_in);
+    pthread_mutex_unlock(&g_gate_lock);
+    assert(pthread_create(&seam_t, NULL, seam_thread, &c) == 0);
+    ms_sleep(50);
+    assert(pthread_create(&stop_t, NULL, stop_thread, svc) == 0);
+    /* The seam call returns while the worker is still held. */
+    end = test_now_ms() + 2000;
+    do {
+        ms_sleep(5);
+        done = __atomic_load_n(&c.rc, __ATOMIC_SEQ_CST) != 1;
+    } while (!done && test_now_ms() < end);
+    pthread_mutex_lock(&g_gate_lock);
+    g_gate_open = true;
+    pthread_cond_broadcast(&g_gate_cond);
+    pthread_mutex_unlock(&g_gate_lock);
+    assert(pthread_join(stop_t, NULL) == 0);
+    assert(pthread_join(seam_t, NULL) == 0);
+    assert(done && __atomic_load_n(&c.rc, __ATOMIC_SEQ_CST) == -ESRCH);
+    finish(svc, NULL);
+    printf("test_seam_returns_when_worker_stops: ok\n");
+}
+
 /* TEST_ONLY=name[,name...] runs those alone. */
 static bool selected(const char *name)
 {
@@ -1552,6 +1651,7 @@ int main(void)
     RUN(test_auth_register_egress_on_its_tag);
     RUN(test_egress_expired_and_too_big_refused);
     RUN(test_ipsec_change_notifies);
+    RUN(test_seam_returns_when_worker_stops);
     printf("ims_service_ipsec_test: OK\n");
     return 0;
 }
