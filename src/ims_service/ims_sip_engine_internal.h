@@ -36,6 +36,16 @@ struct ims_sip_msg {
     pjsip_msg *msg;
 };
 
+/* Transactions carrying a security tag, followed to their end. */
+#define IMS_SIP_MAX_SEC_TXN 64
+
+struct ims_sec_txn {
+    pjsip_transaction *tsx;      /* a reference held on its group lock */
+    pj_grp_lock_t *lock;
+    ims_sip_set_tag tag;
+    bool auth_register;
+};
+
 struct ims_sip_engine {
     pj_caching_pool cp;
     bool cp_init;
@@ -63,6 +73,23 @@ struct ims_sip_engine {
     void *invite_user;
 
     struct ims_uac uac[IMS_SIP_MAX_UAC];
+
+    /* Security (ims_sip_engine_set_security). sec_mod only lends its
+     * mod_data slot: the tag of a tx data and of a transaction. */
+    pjsip_module sec_mod;
+    uint16_t port_us;
+    struct ims_sip_sec_ops sec_ops;
+    struct ims_sec_txn sec[IMS_SIP_MAX_SEC_TXN];
+    unsigned n_sec;
+    /* Within ims_sip_engine_send(): its transaction, and whether it is an
+     * authentication REGISTER. */
+    pjsip_transaction *sending_tsx;
+    bool sending_auth;
+    /* Within the dispatch of a received datagram: its tag and data. */
+    bool in_rx;
+    ims_sip_set_tag rx_tag;
+    pjsip_rx_data *rx_rdata;
+    bool sweeping;
 };
 
 /*

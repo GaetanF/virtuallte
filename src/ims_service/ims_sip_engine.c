@@ -195,6 +195,179 @@ static pjsip_transaction *first_uac_send(pjsip_tx_data *tdata)
     return tsx;
 }
 
+/* ------------------------------------------------------------------------ */
+/* security tags                                                             */
+/* ------------------------------------------------------------------------ */
+
+/* A tag in a mod_data slot of the security module: bit 0 says one was
+ * assigned (0 included), bit 1 an authentication REGISTER. */
+static void *tag_word(ims_sip_set_tag tag, bool auth)
+{
+    return (void *)(((uintptr_t)tag << 2) | (auth ? 2u : 0u) | 1u);
+}
+
+static bool tag_read(void *word, ims_sip_set_tag *tag, bool *auth)
+{
+    uintptr_t w = (uintptr_t)word;
+
+    if (!(w & 1u))
+        return false;
+    *tag = (ims_sip_set_tag)(w >> 2);
+    *auth = (w & 2u) != 0;
+    return true;
+}
+
+static int sec_index(const struct ims_sip_engine *eng,
+                     const pjsip_transaction *tsx)
+{
+    for (unsigned i = 0; i < eng->n_sec; i++)
+        if (eng->sec[i].tsx == tsx)
+            return (int)i;
+    return -1;
+}
+
+/* Follows a transaction carrying a non-zero tag to its end. -1 when the
+ * table is full: the caller refuses what would go out untracked. */
+static int sec_track(struct ims_sip_engine *eng, pjsip_transaction *tsx,
+                     ims_sip_set_tag tag, bool auth)
+{
+    struct ims_sec_txn *t;
+
+    if (sec_index(eng, tsx) >= 0)
+        return 0;
+    if (eng->n_sec >= IMS_SIP_MAX_SEC_TXN) {
+        LOG_WRN(IMS, "IMS SIP: %u protected transactions already, %.*s refused",
+                eng->n_sec, (int)tsx->method.name.slen, tsx->method.name.ptr);
+        return -1;
+    }
+    t = &eng->sec[eng->n_sec++];
+    t->tsx = tsx;
+    t->lock = tsx->grp_lock;
+    t->tag = tag;
+    t->auth_register = auth;
+    pj_grp_lock_add_ref(t->lock);
+    tsx->mod_data[eng->sec_mod.id] = tag_word(tag, auth);
+    if (eng->sec_ops.txn)
+        eng->sec_ops.txn(eng->sec_ops.user, tag, +1);
+    return 0;
+}
+
+static void sec_untrack(struct ims_sip_engine *eng, unsigned i)
+{
+    struct ims_sec_txn t = eng->sec[i];
+
+    eng->sec[i] = eng->sec[--eng->n_sec];
+    memset(&eng->sec[eng->n_sec], 0, sizeof(eng->sec[0]));
+    if (eng->sec_ops.txn)
+        eng->sec_ops.txn(eng->sec_ops.user, t.tag, -1);
+    pj_grp_lock_dec_ref(t.lock);
+}
+
+/* The transactions that terminated since: their end reported once. */
+static void sec_reap(struct ims_sip_engine *eng)
+{
+    unsigned i = 0;
+
+    while (i < eng->n_sec) {
+        if (eng->sec[i].tsx->state >= PJSIP_TSX_STATE_TERMINATED)
+            sec_untrack(eng, i);
+        else
+            i++;
+    }
+}
+
+/* The tracked transaction a request (role UAC: an ACK of a non-2xx) or a
+ * response (role UAS) belongs to, by its top Via branch and CSeq method. */
+static struct ims_sec_txn *sec_match(struct ims_sip_engine *eng,
+                                     const pjsip_tx_data *tdata,
+                                     pjsip_role_e role)
+{
+    const pjsip_via_hdr *via;
+    const pjsip_cseq_hdr *cseq;
+
+    via = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
+    cseq = PJSIP_MSG_CSEQ_HDR(tdata->msg);
+    if (!via || !cseq || via->branch_param.slen == 0)
+        return NULL;
+    for (unsigned i = 0; i < eng->n_sec; i++) {
+        pjsip_transaction *tsx = eng->sec[i].tsx;
+        bool same_method;
+
+        if (tsx->role != role || pj_strcmp(&tsx->branch, &via->branch_param))
+            continue;
+        same_method = !pj_stricmp(&tsx->method.name, &cseq->method.name) ||
+                      (cseq->method.id == PJSIP_ACK_METHOD &&
+                       tsx->method.id == PJSIP_INVITE_METHOD);
+        if (same_method)
+            return &eng->sec[i];
+    }
+    return NULL;
+}
+
+/*
+ * The tag of a datagram the transport is about to send, assigned on its
+ * first transmission and kept on its tx data for the others. -1: it must
+ * not leave (a transaction that could not be followed).
+ */
+static int sec_tag_of(struct ims_sip_engine *eng, pjsip_tx_data *tdata,
+                      pjsip_transaction *first, ims_sip_set_tag *tag,
+                      bool *auth)
+{
+    bool request = tdata->msg->type == PJSIP_REQUEST_MSG;
+    struct ims_sec_txn *t;
+
+    *tag = 0;
+    *auth = false;
+    if (!first && tag_read(tdata->mod_data[eng->sec_mod.id], tag, auth))
+        return 0;
+    if (first) {
+        bool want_auth = first == eng->sending_tsx && eng->sending_auth;
+
+        *tag = eng->sec_ops.pick ? eng->sec_ops.pick(eng->sec_ops.user, want_auth)
+                                 : 0;
+        *auth = *tag != 0 && want_auth;
+        if (*tag != 0 && sec_track(eng, first, *tag, *auth) != 0)
+            return -1;
+    } else if (request) {
+        t = sec_match(eng, tdata, PJSIP_ROLE_UAC);
+        if (t)
+            *tag = t->tag;          /* the ACK of a non-2xx final response */
+        else if (eng->sec_ops.pick)
+            *tag = eng->sec_ops.pick(eng->sec_ops.user, false);
+    } else {
+        t = sec_match(eng, tdata, PJSIP_ROLE_UAS);
+        if (t) {
+            *tag = t->tag;
+        } else if (eng->in_rx) {
+            /* Answering the datagram being received: its set, and its
+             * server transaction followed from now on. */
+            pjsip_transaction *uas = pjsip_rdata_get_tsx(eng->rx_rdata);
+
+            *tag = eng->rx_tag;
+            if (*tag != 0 && uas && uas->role == PJSIP_ROLE_UAS &&
+                uas->state < PJSIP_TSX_STATE_TERMINATED &&
+                sec_track(eng, uas, *tag, false) != 0)
+                return -1;
+        }
+    }
+    tdata->mod_data[eng->sec_mod.id] = tag_word(*tag, *auth);
+    return 0;
+}
+
+/* The port a response goes to by its top Via (RFC 3261 §18.2.2 for UDP,
+ * RFC 3581's rport first). `remote` cannot say it: the resolver always
+ * answers with the P-CSCF's SIP port. */
+static uint16_t response_via_port(const pjsip_tx_data *tdata)
+{
+    const pjsip_via_hdr *via = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
+
+    if (!via)
+        return 0;
+    if (via->rport_param > 0)
+        return (uint16_t)via->rport_param;
+    return via->sent_by.port > 0 ? (uint16_t)via->sent_by.port : 5060;
+}
+
 static pj_status_t tp_send_msg(pjsip_transport *transport,
                                pjsip_tx_data *tdata,
                                const pj_sockaddr_t *remote,
@@ -207,6 +380,7 @@ static pj_status_t tp_send_msg(pjsip_transport *transport,
     uint8_t packet[IMS_SIP_MAX_PKT + 64];
     long payload_len = (long)(tdata->buf.cur - tdata->buf.start);
     pjsip_transaction *first;
+    struct ims_sip_tx_meta meta;
     int packet_len, rc = -1;
 
     PJ_UNUSED_ARG(remote);
@@ -219,6 +393,13 @@ static pj_status_t tp_send_msg(pjsip_transport *transport,
     first = first_uac_send(tdata);
     if (first)          /* a request sent again in a new transaction */
         tdata->mod_data[eng->mod.id] = NULL;
+    memset(&meta, 0, sizeof(meta));
+    meta.is_response = tdata->msg && tdata->msg->type == PJSIP_RESPONSE_MSG;
+    if (meta.is_response)
+        meta.via_port = response_via_port(tdata);
+    if (tdata->msg &&
+        sec_tag_of(eng, tdata, first, &meta.tag, &meta.auth_register) != 0)
+        payload_len = 0;    /* refused below */
     if (payload_len > 0 && payload_len <= IMS_SIP_MAX_PKT) {
         packet_len = ims_ip_build_udp_ipv4(packet, sizeof(packet),
                                            eng->local_ip, eng->peer_ip,
@@ -228,7 +409,7 @@ static pj_status_t tp_send_msg(pjsip_transport *transport,
         if (packet_len > 0) {
             LOG_TRC(IMS, "IMS SIP TX %ld bytes:\n%.*s", payload_len,
                     (int)payload_len, tdata->buf.start);
-            rc = eng->tx_cb ? eng->tx_cb(packet, (size_t)packet_len,
+            rc = eng->tx_cb ? eng->tx_cb(packet, (size_t)packet_len, &meta,
                                          eng->tx_user)
                             : -1;
         }
@@ -325,7 +506,7 @@ static int tp_create(struct ims_sip_engine *eng)
     tp->base.endpt = eng->endpt;
     tp->base.tpmgr = eng->tpmgr;
     tp->base.local_name.host = pj_str(tp->local_str);
-    tp->base.local_name.port = eng->local_port;
+    tp->base.local_name.port = eng->port_us ? eng->port_us : eng->local_port;
     tp->base.remote_name.host = pj_str(tp->peer_str);
     tp->base.remote_name.port = eng->peer_port;
     tp->base.send_msg = &tp_send_msg;
@@ -638,6 +819,11 @@ int ims_sip_engine_create(struct ims_sip_engine **out)
     eng->notify_mod.on_rx_request = &on_rx_notify;
     if (pjsip_endpt_register_module(eng->endpt, &eng->notify_mod) != PJ_SUCCESS)
         goto fail;
+    eng->sec_mod.name = pj_str((char *)"virtuallte-ims-sec");
+    eng->sec_mod.id = -1;
+    eng->sec_mod.priority = PJSIP_MOD_PRIORITY_APPLICATION;
+    if (pjsip_endpt_register_module(eng->endpt, &eng->sec_mod) != PJ_SUCCESS)
+        goto fail;
 
     eng->resolver.resolve = &eng_resolve;
     pjsip_endpt_set_ext_resolver(eng->endpt, &eng->resolver);
@@ -742,6 +928,9 @@ void ims_sip_engine_destroy(struct ims_sip_engine *eng)
         /* Let terminated transactions release before the endpoint goes. */
         for (n = 0; n < 4; n++)
             pjsip_endpt_handle_events(eng->endpt, &(pj_time_val){0, 0});
+        /* What is still followed goes with the endpoint. */
+        while (eng->n_sec > 0)
+            sec_untrack(eng, eng->n_sec - 1);
         tp_release(eng);
         pjsip_endpt_destroy(eng->endpt);
         eng->endpt = NULL;
@@ -945,7 +1134,11 @@ int ims_sip_engine_send(struct ims_sip_engine *eng,
     slot->cb = cb;
     slot->user_data = user_data;
     slot->sending = true;
+    eng->sending_tsx = tsx;
+    eng->sending_auth = req->auth_register;
     status = pjsip_tsx_send_msg(tsx, tdata);
+    eng->sending_tsx = NULL;
+    eng->sending_auth = false;
     slot->sending = false;
     if (slot->ended_while_sending) {
         /* PJSIP ended it from within the send (on_tsx_state freed the slot):
@@ -1009,21 +1202,44 @@ int ims_sip_engine_respond(struct ims_sip_engine *eng,
 /* inbound                                                                   */
 /* ------------------------------------------------------------------------ */
 
+static int rx_dispatch(struct ims_sip_engine *eng,
+                       const struct ims_udp_packet *udp, ims_sip_set_tag tag);
+
 int ims_sip_engine_rx(struct ims_sip_engine *eng,
                       const uint8_t *packet,
                       size_t packet_len)
 {
     struct ims_udp_packet udp;
-    pj_pool_t *pool;
-    pjsip_rx_data *rdata;
-    char ip_str[PJ_INET6_ADDRSTRLEN];
-    pj_str_t host;
 
     if (!eng || !eng->tp || !packet)
         return -1;
     if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) != 0 ||
         udp.dst_port != eng->local_port)
         return -1;
+    return rx_dispatch(eng, &udp, 0);
+}
+
+int ims_sip_engine_rx_inner(struct ims_sip_engine *eng, const uint8_t *ip,
+                            size_t len, ims_sip_set_tag tag)
+{
+    struct ims_udp_packet udp;
+
+    if (!eng || !eng->tp || !ip)
+        return -1;
+    if (ims_ip_parse_udp_ipv4(ip, len, &udp) != 0)
+        return -1;
+    return rx_dispatch(eng, &udp, tag);
+}
+
+static int rx_dispatch(struct ims_sip_engine *eng,
+                       const struct ims_udp_packet *pkt, ims_sip_set_tag tag)
+{
+    const struct ims_udp_packet udp = *pkt;
+    pj_pool_t *pool;
+    pjsip_rx_data *rdata;
+    char ip_str[PJ_INET6_ADDRSTRLEN];
+    pj_str_t host;
+
     if (udp.payload_len == 0 || udp.payload_len >= PJSIP_MAX_PKT_LEN)
         return -1;
 
@@ -1047,11 +1263,63 @@ int ims_sip_engine_rx(struct ims_sip_engine *eng,
 
     LOG_TRC(IMS, "IMS SIP RX %zu bytes:\n%.*s", udp.payload_len,
             (int)udp.payload_len, (const char *)udp.payload);
+    eng->in_rx = true;
+    eng->rx_tag = tag;
+    eng->rx_rdata = rdata;
+    /* A server transaction it creates is followed from its first response,
+     * which every request handler sends within this dispatch (sec_tag_of).
+     * One answered only later would carry no tag: plaintext, which a
+     * protected service refuses to send. */
     pjsip_tpmgr_receive_packet(eng->tpmgr, rdata);
+    eng->in_rx = false;
+    eng->rx_tag = 0;
+    eng->rx_rdata = NULL;
     /* Like upstream datagram transports: everything that must outlive the
      * dispatch was cloned by the transaction layer. */
     pj_pool_release(pool);
+    sec_reap(eng);
     return 0;
+}
+
+void ims_sip_engine_set_security(struct ims_sip_engine *eng, uint16_t port_us,
+                                 const struct ims_sip_sec_ops *ops)
+{
+    if (!eng)
+        return;
+    eng->port_us = port_us;
+    if (ops)
+        eng->sec_ops = *ops;
+    else
+        memset(&eng->sec_ops, 0, sizeof(eng->sec_ops));
+    /* The Via sent-by of what is built from now on; what is in flight was
+     * printed already and keeps its bytes. */
+    if (eng->tp)
+        eng->tp->base.local_name.port = port_us ? port_us : eng->local_port;
+}
+
+unsigned ims_sip_engine_sec_sweep(struct ims_sip_engine *eng)
+{
+    unsigned n = 0;
+
+    if (!eng || eng->sweeping || !eng->sec_ops.alive)
+        return 0;
+    eng->sweeping = true;
+    /* Ending one may start others (on live sets): only those present now
+     * are looked at, the reap below removes the ended ones. */
+    for (unsigned i = 0, count = eng->n_sec; i < count && i < eng->n_sec; i++) {
+        pjsip_transaction *tsx = eng->sec[i].tsx;
+
+        if (tsx->state >= PJSIP_TSX_STATE_TERMINATED ||
+            eng->sec_ops.alive(eng->sec_ops.user, eng->sec[i].tag))
+            continue;
+        LOG_DBG(IMS, "IMS SIP %.*s ended: its security set is gone",
+                (int)tsx->method.name.slen, tsx->method.name.ptr);
+        pjsip_tsx_terminate(tsx, PJSIP_SC_REQUEST_TERMINATED);
+        n++;
+    }
+    eng->sweeping = false;
+    sec_reap(eng);
+    return n;
 }
 
 int ims_sip_engine_poll(struct ims_sip_engine *eng)
@@ -1061,6 +1329,7 @@ int ims_sip_engine_poll(struct ims_sip_engine *eng)
     if (!eng || !eng->endpt)
         return -1;
     pj_timer_heap_poll(pjsip_endpt_get_timer_heap(eng->endpt), &next);
+    sec_reap(eng);
     if (pj_timer_heap_count(pjsip_endpt_get_timer_heap(eng->endpt)) == 0)
         return -1;
     return (int)PJ_TIME_VAL_MSEC(next);

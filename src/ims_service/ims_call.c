@@ -110,8 +110,9 @@ int ims_call_live_count(const struct ims_call_mgr *mgr)
 static int media_tx(const uint8_t *packet, size_t len, void *ud)
 {
     struct ims_sip_engine *eng = ud;
+    const struct ims_sip_tx_meta meta = { .media = true };
 
-    return eng->tx_cb ? eng->tx_cb(packet, len, eng->tx_user) : -1;
+    return eng->tx_cb ? eng->tx_cb(packet, len, &meta, eng->tx_user) : -1;
 }
 
 /* Claim a slot: a free one, else the one released the longest ago (its

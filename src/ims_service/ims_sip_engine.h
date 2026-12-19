@@ -46,7 +46,30 @@ int ims_sip_runtime_thread_enter(void);
 void ims_sip_runtime_thread_leave(void);
 
 /*
- * Wire-level datagram sink: a complete IPv4/UDP packet for the RLS tx path.
+ * The security set a SIP message belongs to, as an opaque tag the engine
+ * carries for its user (ims_sip_engine_set_security); 0: plaintext.
+ */
+typedef uint32_t ims_sip_set_tag;
+
+/* What the engine knows of one outgoing datagram. */
+struct ims_sip_tx_meta {
+    /* The set of the message's transaction (0: plaintext). A
+     * retransmission carries the tag of its first transmission. */
+    ims_sip_set_tag tag;
+    /* A REGISTER answering a challenge (ims_sip_request.auth_register). */
+    bool auth_register;
+    bool is_response;
+    /* Responses: the port their top Via sends them to (RFC 3581's rport,
+     * else the sent-by port, else 5060: RFC 3261 §18.2.2); 0 for requests. */
+    uint16_t via_port;
+    /* Not SIP: a call's RTP or RTCP (ims_call), which no SA carries (the
+     * SAs cover the SIP ports only, TS 33.203 §7.1); tag 0. */
+    bool media;
+};
+
+/*
+ * Wire-level datagram sink: a complete IPv4/UDP packet for the RLS tx path,
+ * and its meta (never NULL).
  * Returns 0 when the datagram left the UE, > 0 when it was accepted but not
  * sent (held for the connection the user plane is asking for: only a later
  * retransmission of the request can carry it), < 0 when it was refused.
@@ -58,7 +81,24 @@ void ims_sip_runtime_thread_leave(void);
  */
 typedef int (*ims_sip_engine_tx_cb)(const uint8_t *packet,
                                     size_t packet_len,
+                                    const struct ims_sip_tx_meta *meta,
                                     void *user_data);
+
+/*
+ * The user's view of the security sets, by tag (worker thread).
+ *  - pick: the tag of a new client transaction, or of a datagram sent
+ *    outside a transaction (the ACK of a 2xx); auth_register: the REGISTER
+ *    answering a challenge, which goes on the set that challenge created.
+ *    0: plaintext.
+ *  - txn: a transaction carrying `tag` (never 0) started (+1) or ended (-1).
+ *  - alive: whether `tag` still names a set (ims_sip_engine_sec_sweep).
+ */
+struct ims_sip_sec_ops {
+    ims_sip_set_tag (*pick)(void *user, bool auth_register);
+    void (*txn)(void *user, ims_sip_set_tag tag, int delta);
+    bool (*alive)(void *user, ims_sip_set_tag tag);
+    void *user;
+};
 
 struct ims_sip_header {
     const char *name;
@@ -87,6 +127,9 @@ struct ims_sip_request {
     const char *content_type;   /* "type/subtype"; NULL without body */
     const uint8_t *body;
     size_t body_len;
+    /* A REGISTER answering a challenge (its transaction picks the set the
+     * challenge created). */
+    bool auth_register;
 };
 
 /*
@@ -244,10 +287,47 @@ int ims_sip_engine_respond(struct ims_sip_engine *eng,
                            const struct ims_sip_header *headers,
                            size_t n_headers);
 
-/* Inject one IPv4/UDP datagram addressed to the SIP port. */
+/* Inject one plaintext IPv4/UDP datagram addressed to the SIP port (the
+ * local port of ims_sip_engine_set_addresses(): never port_us). */
 int ims_sip_engine_rx(struct ims_sip_engine *eng,
                       const uint8_t *packet,
                       size_t packet_len);
+
+/*
+ * Security of the SIP traffic (TS 33.203 §7, TS 24.229 §5.1.1.2.2).
+ *
+ * port_us 0: unprotected, the bytes are those of an engine without it.
+ * Otherwise the Via sent-by of the requests built from now on carries
+ * port_us (24229a.txt:5190-5191); the Contact is the caller's (the
+ * registration builds it). Each transaction then carries a tag: a client
+ * transaction takes ops->pick() when it first sends, a server transaction
+ * the tag of the datagram that created it (ims_sip_engine_rx_inner(); 0
+ * through ims_sip_engine_rx()), and every datagram of a transaction,
+ * retransmissions included, carries its transaction's tag whatever changed
+ * since. A response outside a known transaction carries the tag of the
+ * datagram being received, a request outside one ops->pick(false).
+ *
+ * Never cancels a transaction. ops is copied; NULL with port_us 0. Worker
+ * thread only.
+ */
+void ims_sip_engine_set_security(struct ims_sip_engine *eng, uint16_t port_us,
+                                 const struct ims_sip_sec_ops *ops);
+
+/*
+ * One decapsulated IPv4/UDP datagram that arrived on the set `tag`. The SA
+ * already checked its ports, so none is checked here. 0 when handed to
+ * PJSIP, -1 when it is not a datagram the engine takes.
+ */
+int ims_sip_engine_rx_inner(struct ims_sip_engine *eng, const uint8_t *ip,
+                            size_t len, ims_sip_set_tag tag);
+
+/*
+ * Ends, at once and with no further transmission, every transaction whose
+ * tag ops->alive() no longer names (a client transaction of the engine
+ * then reports IMS_SIP_OUTCOME_ABANDONED). Returns how many. Called by the
+ * user after anything that may end a set.
+ */
+unsigned ims_sip_engine_sec_sweep(struct ims_sip_engine *eng);
 
 /* Drive PJSIP timers (retransmissions, transaction timeouts). Returns the
  * delay in ms until the next timer, or -1 when none is scheduled. */

@@ -78,9 +78,12 @@ struct eng_obs {
     int due_ms;
 };
 
-static int eng_tx(const uint8_t *packet, size_t len, void *ud)
+static int eng_tx(const uint8_t *packet, size_t len,
+                  const struct ims_sip_tx_meta *meta, void *ud)
 {
     struct eng_obs *o = ud;
+
+    assert(meta && meta->tag == 0 && !meta->media);
 
     unsigned n = o->sends + o->refused;
 

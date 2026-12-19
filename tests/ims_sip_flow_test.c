@@ -35,7 +35,9 @@ static void permissive_usim(struct ims_service *svc)
 
 #include "../src/common/log.h"
 #include "../src/ims_service/ims_digest.h"
+#include "../src/ims_service/ims_call.h"
 #include "../src/ims_service/ims_service_internal.h"
+#include "../src/ims_service/ims_sip_engine_internal.h"
 #include "../src/runtime/ue_instance_config.h"
 #include "../src/ue_engine/ue_nas_security.h"
 
@@ -547,6 +549,596 @@ static void test_dl_item_4096(void)
     printf("test_dl_item_4096: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* the engine's security tags (a bare engine on this thread)                 */
+/* ------------------------------------------------------------------------ */
+
+#define SEC_OUT 48
+
+struct sec_obs {
+    int n;
+    struct {
+        char text[4200];
+        size_t len;
+        uint16_t sport, dport;
+        struct ims_sip_tx_meta meta;
+    } out[SEC_OUT];
+    ims_sip_set_tag cur, auth;   /* what pick() returns */
+    int ref[8];                  /* txn() sum per tag */
+    int starts, ends;
+    bool dead[8];
+    /* The engine's requests that ended, and how. */
+    int ended;
+    struct ims_sip_result last;
+};
+
+static struct sec_obs g_sec;
+static struct ims_sip_engine *g_sec_eng;
+
+static int sec_tx(const uint8_t *p, size_t n, const struct ims_sip_tx_meta *meta,
+                  void *ud)
+{
+    struct sec_obs *o = ud;
+    struct ims_udp_packet u;
+
+    assert(meta);
+    assert(ims_ip_parse_udp_ipv4(p, n, &u) == 0);
+    assert(o->n < SEC_OUT && u.payload_len < sizeof(o->out[0].text));
+    memcpy(o->out[o->n].text, u.payload, u.payload_len);
+    o->out[o->n].text[u.payload_len] = '\0';
+    o->out[o->n].len = u.payload_len;
+    o->out[o->n].sport = u.src_port;
+    o->out[o->n].dport = u.dst_port;
+    o->out[o->n].meta = *meta;
+    o->n++;
+    return 0;
+}
+
+static ims_sip_set_tag sec_pick(void *user, bool auth_register)
+{
+    struct sec_obs *o = user;
+
+    return auth_register ? o->auth : o->cur;
+}
+
+static void sec_txn(void *user, ims_sip_set_tag tag, int delta)
+{
+    struct sec_obs *o = user;
+
+    assert(tag != 0 && tag < 8 && (delta == 1 || delta == -1));
+    o->ref[tag] += delta;
+    assert(o->ref[tag] >= 0);
+    if (delta > 0)
+        o->starts++;
+    else
+        o->ends++;
+}
+
+static bool sec_alive(void *user, ims_sip_set_tag tag)
+{
+    struct sec_obs *o = user;
+
+    return tag < 8 && !o->dead[tag];
+}
+
+static const struct ims_sip_sec_ops SEC_OPS = {
+    .pick = sec_pick, .txn = sec_txn, .alive = sec_alive, .user = &g_sec,
+};
+
+static void sec_answer_200(void *ud, struct ims_sip_uas *uas,
+                           const struct ims_sip_msg *m)
+{
+    (void)ud;
+    (void)m;
+    assert(ims_sip_engine_respond(g_sec_eng, uas, 200, NULL, 0) == 0);
+}
+
+static void sec_ended(void *ud, const struct ims_sip_result *res,
+                      const struct ims_sip_msg *rsp)
+{
+    struct sec_obs *o = ud;
+
+    (void)rsp;
+    o->ended++;
+    o->last = *res;
+}
+
+/* T1 50 ms, Timer F 2 s, T4 (Timer K) 50 ms: retransmissions and ends come
+ * fast. */
+static struct ims_sip_engine *sec_engine(void)
+{
+    static const uint8_t ue[4] = {10, 60, 0, 2}, pc[4] = {10, 60, 0, 1};
+    struct ims_sip_test_timers t = { .t1_ms = 50, .t2_ms = 400, .t4_ms = 50,
+                                     .timeout_ms = 2000 };
+
+    memset(&g_sec, 0, sizeof(g_sec));
+    ims_sip_engine_test_set_timers(&t);
+    assert(ims_sip_engine_create(&g_sec_eng) == 0);
+    assert(ims_sip_engine_set_addresses(g_sec_eng, ue, 5062, pc, 5060) == 0);
+    ims_sip_engine_set_tx_callback(g_sec_eng, sec_tx, &g_sec);
+    ims_sip_engine_set_request_callback(g_sec_eng, sec_answer_200, NULL);
+    return g_sec_eng;
+}
+
+static void sec_engine_end(void)
+{
+    ims_sip_engine_destroy(g_sec_eng);
+    g_sec_eng = NULL;
+    ims_sip_engine_test_set_timers(NULL);
+}
+
+static void ms_nap(int ms)
+{
+    nanosleep(&(struct timespec){ 0, (long)ms * 1000000L }, NULL);
+}
+
+static void sec_poll_for(int ms)
+{
+    uint64_t end = test_now_ms() + (uint64_t)ms;
+
+    while (test_now_ms() < end) {
+        (void)ims_sip_engine_poll(g_sec_eng);
+        ms_nap(5);
+    }
+}
+
+/* A datagram from the P-CSCF (port 5060) to `dport`: plaintext with tag 0,
+ * otherwise as decapsulated from the set `tag`. */
+static int sec_inject(const char *sip, uint16_t sport, uint16_t dport,
+                      ims_sip_set_tag tag)
+{
+    static const uint8_t ue[4] = {10, 60, 0, 2}, pc[4] = {10, 60, 0, 1};
+    uint8_t pkt[4300];
+    int n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), pc, ue, sport, dport,
+                                  (const uint8_t *)sip, strlen(sip));
+
+    assert(n > 0);
+    return tag ? ims_sip_engine_rx_inner(g_sec_eng, pkt, (size_t)n, tag)
+               : ims_sip_engine_rx(g_sec_eng, pkt, (size_t)n);
+}
+
+static void sec_respond(int idx, int code, const char *extra, const char *ctype,
+                        const char *body, ims_sip_set_tag tag)
+{
+    char out[4200];
+
+    size_t n = peer_build_response(g_sec.out[idx].text, code,
+                                   code == 200 ? "OK" : "Ringing", extra, ctype,
+                                   (const uint8_t *)body, body ? strlen(body) : 0,
+                                   out, sizeof(out));
+
+    out[n] = '\0';
+    assert(sec_inject(out, 5060, g_sec.out[idx].sport, tag) == 0);
+}
+
+static void sec_request(const char *method, bool auth_register,
+                        const char *contact)
+{
+    struct ims_sip_request r;
+
+    memset(&r, 0, sizeof(r));
+    r.method = method;
+    r.request_uri = "sip:ims.test";
+    r.from_uri = "<sip:208010123456789@ims.test>";
+    r.from_tag = "ftag1";
+    r.to_uri = "<sip:208010123456789@ims.test>";
+    r.contact = contact;
+    r.auth_register = auth_register;
+    assert(ims_sip_engine_send(g_sec_eng, &r, sec_ended, &g_sec) == 0);
+}
+
+static int via_port(const char *text)
+{
+    char v[256];
+    const char *colon;
+
+    assert(sip_hdr(text, "Via", v, sizeof(v)) == 0);
+    colon = strchr(strstr(v, "10.60.0.2"), ':');
+    assert(colon);
+    return atoi(colon + 1);
+}
+
+static const char SEC_MESSAGE[] =
+    "MESSAGE sip:208010123456789@10.60.0.2:5062 SIP/2.0\r\n"
+    "Via: SIP/2.0/UDP 10.60.0.1:%u;branch=z9hG4bK%s\r\n"
+    "Max-Forwards: 70\r\n"
+    "From: <sip:+33611223344@ims.test>;tag=g1\r\n"
+    "To: <sip:+33600000001@ims.test>\r\n"
+    "Call-ID: %s@ims.test\r\nCSeq: 7 MESSAGE\r\n"
+    "Content-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi";
+
+/* The Via sent-by of a request is the transport's local_name when it is
+ * built: a change between two requests moves only the second one's. */
+static void test_via_sent_by_follows_local_name(void)
+{
+    sec_engine();
+    sec_request("MESSAGE", false, NULL);
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    sec_request("MESSAGE", false, NULL);
+    assert(g_sec.n == 2);
+    assert(via_port(g_sec.out[0].text) == 5062);
+    assert(via_port(g_sec.out[1].text) == 5100);
+    /* The engine still builds from its own port: the service re-ports
+     * protected datagrams from the set. */
+    assert(g_sec.out[1].sport == 5062);
+    sec_engine_end();
+    printf("test_via_sent_by_follows_local_name: ok\n");
+}
+
+/* A request in flight keeps its bytes and its tag across a change of
+ * security, retransmissions included. */
+static void test_retransmission_keeps_its_bytes_and_tag(void)
+{
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    sec_request("MESSAGE", false, NULL);
+    assert(g_sec.n == 1 && g_sec.out[0].meta.tag == 1);
+    ims_sip_engine_set_security(g_sec_eng, 5200, &SEC_OPS);
+    g_sec.cur = 2;
+    sec_poll_for(80);
+    assert(g_sec.n >= 2);
+    ims_sip_engine_set_security(g_sec_eng, 0, NULL);
+    sec_poll_for(200);
+    assert(g_sec.n >= 3);
+    for (int i = 1; i < g_sec.n; i++) {
+        assert(g_sec.out[i].len == g_sec.out[0].len &&
+               !memcmp(g_sec.out[i].text, g_sec.out[0].text, g_sec.out[0].len));
+        assert(g_sec.out[i].meta.tag == 1 && !g_sec.out[i].meta.is_response);
+    }
+    sec_engine_end();
+    printf("test_retransmission_keeps_its_bytes_and_tag: ok\n");
+}
+
+/* The tag kept in the transaction's slot of the engine's own module stays
+ * there until the transaction terminates; its end is reported once. */
+static void test_tsx_mod_data_holds_tag(void)
+{
+    pjsip_transaction *tsx = NULL;
+
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 3;
+    sec_request("MESSAGE", false, NULL);
+    for (int i = 0; i < IMS_SIP_MAX_UAC; i++)
+        if (g_sec_eng->uac[i].in_use)
+            tsx = g_sec_eng->uac[i].tsx;
+    assert(tsx && g_sec.ref[3] == 1);
+    assert((uintptr_t)tsx->mod_data[g_sec_eng->sec_mod.id] != 0);
+    sec_poll_for(100);
+    assert(tsx->state < PJSIP_TSX_STATE_TERMINATED);
+    assert((uintptr_t)tsx->mod_data[g_sec_eng->sec_mod.id] != 0);
+    assert(g_sec.ref[3] == 1);
+    sec_respond(0, 200, NULL, NULL, NULL, 3);
+    assert(g_sec.ended == 1 && g_sec.last.status == 200);
+    /* Completed, Timer K (T4) left to run: then it terminates. */
+    sec_poll_for(200);
+    assert(g_sec.ref[3] == 0 && g_sec.starts == 1 && g_sec.ends == 1);
+    sec_engine_end();
+    printf("test_tsx_mod_data_holds_tag: ok\n");
+}
+
+/* With no security, the REGISTER and the 200 to an inbound MESSAGE are the
+ * bytes the engine sent before tags existed (the Via branch is random). */
+static void test_unprotected_bytes_unchanged(void)
+{
+    static const char golden_register[] =
+        "REGISTER sip:ims.test SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 10.60.0.2:5062;rport;branch=z9hG4bKPj@\r\n"
+        "Max-Forwards: 70\r\n"
+        "From: <sip:208010123456789@ims.test>;tag=ftag1\r\n"
+        "To: <sip:208010123456789@ims.test>\r\n"
+        "Contact: <sip:208010123456789@10.60.0.2:5062>;+g.3gpp.smsip\r\n"
+        "Call-ID: golden-call@10.60.0.2\r\n"
+        "CSeq: 1 REGISTER\r\n"
+        "Expires: 600000\r\n"
+        "Supported: path\r\n"
+        "Content-Length:  0\r\n\r\n";
+    static const char golden_200[] =
+        "SIP/2.0 200 OK\r\n"
+        "Via: SIP/2.0/UDP 10.60.0.1:5060;received=10.60.0.1;branch=z9hG4bKgolden1\r\n"
+        "Call-ID: golden1@ims.test\r\n"
+        "From: <sip:+33611223344@ims.test>;tag=g1\r\n"
+        "To: <sip:+33600000001@ims.test>;tag=z9hG4bKgolden1\r\n"
+        "CSeq: 7 MESSAGE\r\n"
+        "Content-Length:  0\r\n\r\n";
+    static const struct ims_sip_header hdrs[] = {
+        {"Expires", "600000"}, {"Supported", "path"},
+    };
+    struct ims_sip_request r;
+    char msg[1024], masked[4200];
+    const char *b, *e;
+
+    sec_engine();
+    memset(&r, 0, sizeof(r));
+    r.method = "REGISTER";
+    r.request_uri = "sip:ims.test";
+    r.from_uri = "<sip:208010123456789@ims.test>";
+    r.from_tag = "ftag1";
+    r.to_uri = "<sip:208010123456789@ims.test>";
+    r.contact = "<sip:208010123456789@10.60.0.2:5062>;+g.3gpp.smsip";
+    r.call_id = "golden-call@10.60.0.2";
+    r.cseq = 1;
+    r.headers = hdrs;
+    r.n_headers = 2;
+    assert(ims_sip_engine_send(g_sec_eng, &r, NULL, NULL) == 0);
+    snprintf(msg, sizeof(msg), SEC_MESSAGE, 5060u, "golden1", "golden1");
+    assert(sec_inject(msg, 5060, 5062, 0) == 0);
+    assert(g_sec.n == 2);
+    /* The branch's random part (pjlib's unique string) masked as "@". */
+    b = strstr(g_sec.out[0].text, "branch=z9hG4bKPj");
+    assert(b);
+    b += strlen("branch=z9hG4bKPj");
+    e = strstr(b, "\r\n");
+    snprintf(masked, sizeof(masked), "%.*s@%s",
+             (int)(b - g_sec.out[0].text), g_sec.out[0].text, e);
+    assert(!strcmp(masked, golden_register));
+    assert(g_sec.out[1].len == strlen(golden_200) &&
+           !memcmp(g_sec.out[1].text, golden_200, g_sec.out[1].len));
+    for (int i = 0; i < 2; i++) {
+        assert(g_sec.out[i].sport == 5062 && g_sec.out[i].dport == 5060);
+        assert(g_sec.out[i].meta.tag == 0 && !g_sec.out[i].meta.auth_register);
+    }
+    assert(!g_sec.out[0].meta.is_response && g_sec.out[1].meta.is_response);
+    assert(g_sec.starts == 0);
+    sec_engine_end();
+    printf("test_unprotected_bytes_unchanged: ok\n");
+}
+
+/* Protected: the Via sent-by carries port_us; the Contact is the caller's,
+ * left as given. */
+static void test_protected_request_via_and_contact_us(void)
+{
+    char v[256];
+
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    sec_request("REGISTER", false, "<sip:208010123456789@10.60.0.2:5100>");
+    assert(g_sec.n == 1);
+    assert(via_port(g_sec.out[0].text) == 5100);
+    assert(sip_hdr(g_sec.out[0].text, "Contact", v, sizeof(v)) == 0);
+    assert(!strcmp(v, "<sip:208010123456789@10.60.0.2:5100>"));
+    assert(g_sec.out[0].meta.tag == 1 && !g_sec.out[0].meta.auth_register);
+    sec_engine_end();
+    printf("test_protected_request_via_and_contact_us: ok\n");
+}
+
+/* The REGISTER answering a challenge picks the authentication's set, and
+ * keeps it (and its flag) on retransmission; another REGISTER the current. */
+static void test_auth_register_picks_auth_tag(void)
+{
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    g_sec.auth = 2;
+    sec_request("REGISTER", true, NULL);
+    assert(g_sec.n == 1 && g_sec.out[0].meta.tag == 2 && g_sec.out[0].meta.auth_register);
+    sec_poll_for(80);
+    assert(g_sec.n >= 2 && g_sec.out[1].meta.tag == 2 && g_sec.out[1].meta.auth_register);
+    sec_request("REGISTER", false, NULL);
+    assert(g_sec.out[g_sec.n - 1].meta.tag == 1 && !g_sec.out[g_sec.n - 1].meta.auth_register);
+    assert(g_sec.ref[2] == 1 && g_sec.ref[1] == 1);
+    sec_engine_end();
+    printf("test_auth_register_picks_auth_tag: ok\n");
+}
+
+/* A response goes on the set its request arrived on, retransmitted the
+ * same way whatever set the retransmitted request came on; its via_port is
+ * the request's Via port. */
+static void test_response_carries_request_tag_and_via_port(void)
+{
+    char msg[1024];
+    int n;
+
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    snprintf(msg, sizeof(msg), SEC_MESSAGE, 5555u, "rsp1", "rsp1");
+    assert(sec_inject(msg, 5555, 5100, 3) == 0);
+    assert(g_sec.n == 1 && strstr(g_sec.out[0].text, "SIP/2.0 200"));
+    assert(g_sec.out[0].meta.tag == 3 && g_sec.out[0].meta.is_response);
+    assert(g_sec.out[0].meta.via_port == 5555 && !g_sec.out[0].meta.auth_register);
+    assert(g_sec.ref[3] == 1);
+    /* The request again, from the current set: the same 200, on set 3. */
+    assert(sec_inject(msg, 5555, 5100, 1) == 0);
+    assert(g_sec.n == 2 && g_sec.out[1].meta.tag == 3);
+    assert(!strcmp(g_sec.out[1].text, g_sec.out[0].text));
+    /* A plaintext request: its response carries no tag. */
+    snprintf(msg, sizeof(msg), SEC_MESSAGE, 5060u, "rsp2", "rsp2");
+    assert(sec_inject(msg, 5060, 5062, 0) == 0);
+    n = g_sec.n - 1;
+    assert(g_sec.out[n].meta.tag == 0 && g_sec.out[n].meta.via_port == 5060);
+    /* Timer J ends the server transaction. */
+    sec_poll_for(2300);
+    assert(g_sec.ref[3] == 0 && g_sec.starts == g_sec.ends);
+    sec_engine_end();
+    printf("test_response_carries_request_tag_and_via_port: ok\n");
+}
+
+/* +1 and -1 per transaction, an INVITE dialog included: INVITE (180, 200),
+ * its ACK outside any transaction, then BYE. */
+static uint32_t sec_call_id(void *ud) { (void)ud; return 9; }
+static void sec_call_changed(void *ud) { (void)ud; }
+static void sec_call_ended(void *ud, uint32_t binding,
+                           const struct ims_sip_result *res,
+                           const struct ims_sip_msg *rsp)
+{
+    (void)ud; (void)binding; (void)res; (void)rsp;
+}
+
+static int sec_find(const char *start, int from)
+{
+    for (int i = from; i < g_sec.n; i++)
+        if (!strncmp(g_sec.out[i].text, start, strlen(start)))
+            return i;
+    return -1;
+}
+
+static void test_txn_ref_balanced(void)
+{
+    static const char sdp[] =
+        "v=0\r\no=- 1 1 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
+        "m=audio 50000 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=sendrecv\r\n";
+    const struct ims_call_hooks hooks = {
+        .changed = sec_call_changed, .alloc_id = sec_call_id,
+        .request_ended = sec_call_ended,
+    };
+    struct ims_call_identity id = {
+        .from = "<sip:+33600000001@ims.test>",
+        .contact = "<sip:208010123456789@10.60.0.2:5100>",
+        .realm = "ims.test", .local_ip = {10, 60, 0, 2}, .binding = 1,
+    };
+    struct ims_call_mgr *mgr = NULL;
+    char extra[256];
+    int inv, bye, ack;
+
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    assert(ims_call_mgr_create(g_sec_eng, &hooks, &mgr) == 0);
+    ims_call_set_identity(mgr, &id);
+    assert(ims_call_dial(mgr, 1, "+33600000002") == 0);
+    inv = sec_find("INVITE ", 0);
+    assert(inv >= 0 && g_sec.out[inv].meta.tag == 1 && g_sec.ref[1] == 1);
+    /* 180 then 200, with the same To tag. */
+    snprintf(extra, sizeof(extra), "Contact: <sip:remote@10.60.0.1:5060>\r\n");
+    sec_respond(inv, 180, extra, NULL, NULL, 1);
+    sec_respond(inv, 200, extra, "application/sdp", sdp, 1);
+    ack = sec_find("ACK ", inv);
+    assert(ack >= 0 && g_sec.out[ack].meta.tag == 1);
+    sec_poll_for(100);
+    assert(g_sec.ref[1] == 0 && g_sec.starts == 1 && g_sec.ends == 1);
+    assert(ims_call_hangup(mgr, 1) == 0);
+    bye = sec_find("BYE ", ack);
+    assert(bye >= 0 && g_sec.out[bye].meta.tag == 1 && g_sec.ref[1] == 1);
+    sec_respond(bye, 200, NULL, NULL, NULL, 1);
+    sec_poll_for(200);
+    assert(g_sec.ref[1] == 0 && g_sec.starts == 2 && g_sec.ends == 2);
+    ims_call_mgr_destroy(mgr);
+    sec_engine_end();
+    printf("test_txn_ref_balanced: ok\n");
+}
+
+/* A server transaction answered after its request's dispatch (the MT call
+ * answered later) keeps its request's set; the ACK of a non-2xx keeps its
+ * INVITE's set when the current set changed meanwhile. */
+static void test_late_answer_and_ack_keep_their_set(void)
+{
+    static const char sdp[] =
+        "v=0\r\no=- 1 1 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
+        "m=audio 50000 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=sendrecv\r\n";
+    const struct ims_call_hooks hooks = {
+        .changed = sec_call_changed, .alloc_id = sec_call_id,
+        .request_ended = sec_call_ended,
+    };
+    struct ims_call_identity id = {
+        .from = "<sip:+33600000001@ims.test>",
+        .contact = "<sip:208010123456789@10.60.0.2:5100>",
+        .realm = "ims.test", .local_ip = {10, 60, 0, 2}, .binding = 1,
+    };
+    struct ims_call_mgr *mgr = NULL;
+    char inv[2048];
+    int ok, ack, mo, before;
+
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    assert(ims_call_mgr_create(g_sec_eng, &hooks, &mgr) == 0);
+    ims_call_set_identity(mgr, &id);
+    snprintf(inv, sizeof(inv),
+             "INVITE sip:208010123456789@10.60.0.2:5100 SIP/2.0\r\n"
+             "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKmtlate\r\n"
+             "Max-Forwards: 70\r\n"
+             "From: <sip:+33611223344@ims.test>;tag=mt9\r\n"
+             "To: <sip:+33600000001@ims.test>\r\n"
+             "Call-ID: mtlate@ims.test\r\nCSeq: 1 INVITE\r\n"
+             "Contact: <sip:remote@10.60.0.1:5060>\r\n"
+             "Content-Type: application/sdp\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(sdp), sdp);
+    assert(sec_inject(inv, 5060, 5100, 3) == 0);
+    for (int i = 0; i < g_sec.n; i++)
+        assert(g_sec.out[i].meta.tag == 3);
+    before = g_sec.n;
+    assert(ims_call_answer(mgr, 9) == 0);
+    ok = sec_find("SIP/2.0 200", before);
+    assert(ok >= 0 && g_sec.out[ok].meta.tag == 3 && g_sec.out[ok].meta.is_response);
+    ims_call_drop_all(mgr, IMS_CALL_END_LOCAL);
+
+    /* MO INVITE on set 1, refused after the current set became 2. */
+    assert(ims_call_dial(mgr, 1, "+33600000002") == 0);
+    mo = sec_find("INVITE ", 0);
+    assert(mo >= 0 && g_sec.out[mo].meta.tag == 1);
+    g_sec.cur = 2;
+    sec_respond(mo, 486, NULL, NULL, NULL, 1);
+    ack = sec_find("ACK ", mo);
+    assert(ack >= 0 && g_sec.out[ack].meta.tag == 1);
+    ims_call_mgr_destroy(mgr);
+    sec_engine_end();
+    printf("test_late_answer_and_ack_keep_their_set: ok\n");
+}
+
+/* Turning security on or off leaves the transactions running: the pending
+ * request still gets its response. */
+static void test_set_security_keeps_transactions(void)
+{
+    sec_engine();
+    sec_request("MESSAGE", false, NULL);
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    sec_request("MESSAGE", false, NULL);
+    ims_sip_engine_set_security(g_sec_eng, 0, NULL);
+    assert(ims_sip_engine_pending(g_sec_eng) == 2);
+    sec_respond(0, 200, NULL, NULL, NULL, 0);
+    sec_respond(1, 200, NULL, NULL, NULL, 1);
+    assert(g_sec.ended == 2 && g_sec.last.status == 200);
+    sec_engine_end();
+    printf("test_set_security_keeps_transactions: ok\n");
+}
+
+/* Plaintext to port_us is not taken; the same datagram decapsulated is. */
+static void test_rx_plain_on_protected_port_refused(void)
+{
+    char msg[1024];
+
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    snprintf(msg, sizeof(msg), SEC_MESSAGE, 5060u, "plain1", "plain1");
+    assert(sec_inject(msg, 5060, 5100, 0) == -1);
+    assert(g_sec.n == 0);
+    assert(sec_inject(msg, 5060, 5100, 1) == 0);
+    assert(g_sec.n == 1 && g_sec.out[0].meta.tag == 1);
+    sec_engine_end();
+    printf("test_rx_plain_on_protected_port_refused: ok\n");
+}
+
+/* A set that ends ends its transactions at once: no retransmission after,
+ * the engine's request reports ABANDONED, every start has its end. */
+static void test_sweep_ends_transactions_of_dead_sets(void)
+{
+    int n;
+
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    sec_request("MESSAGE", false, NULL);
+    g_sec.cur = 2;
+    sec_request("MESSAGE", false, NULL);
+    assert(ims_sip_engine_sec_sweep(g_sec_eng) == 0);
+    g_sec.dead[1] = true;
+    assert(ims_sip_engine_sec_sweep(g_sec_eng) == 1);
+    assert(g_sec.ended == 1 && g_sec.last.outcome == IMS_SIP_OUTCOME_ABANDONED);
+    assert(g_sec.ref[1] == 0 && g_sec.ref[2] == 1);
+    n = g_sec.n;
+    sec_poll_for(150);
+    for (int i = n; i < g_sec.n; i++)
+        assert(g_sec.out[i].meta.tag == 2);
+    assert(ims_sip_engine_pending(g_sec_eng) == 1);
+    sec_engine_end();
+    printf("test_sweep_ends_transactions_of_dead_sets: ok\n");
+}
+
 int main(void)
 {
     static const char REALM[] = "ims.mnc001.mcc208.3gppnetwork.org";
@@ -569,6 +1161,18 @@ int main(void)
     test_rx_queues_esp();
     test_rx_still_drops_plain_non_sip();
     test_dl_item_4096();
+    test_via_sent_by_follows_local_name();
+    test_retransmission_keeps_its_bytes_and_tag();
+    test_tsx_mod_data_holds_tag();
+    test_unprotected_bytes_unchanged();
+    test_protected_request_via_and_contact_us();
+    test_auth_register_picks_auth_tag();
+    test_response_carries_request_tag_and_via_port();
+    test_txn_ref_balanced();
+    test_late_answer_and_ack_keep_their_set();
+    test_set_security_keeps_transactions();
+    test_rx_plain_on_protected_port_refused();
+    test_sweep_ends_transactions_of_dead_sets();
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     /* No subscriber number anywhere: SMS never needs one. */

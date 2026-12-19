@@ -83,9 +83,12 @@ static const char *const *route_ptrs(const struct ims_registration *reg,
 /* engine callbacks (worker thread)                                          */
 /* ------------------------------------------------------------------------ */
 
-static int engine_tx(const uint8_t *packet, size_t len, void *ud)
+static int engine_tx(const uint8_t *packet, size_t len,
+                     const struct ims_sip_tx_meta *meta, void *ud)
 {
     struct ims_service *svc = ud;
+
+    (void)meta;
     ims_service_tx_ip_cb cb;
     void *data;
 
