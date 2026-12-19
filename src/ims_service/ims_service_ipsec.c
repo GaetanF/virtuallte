@@ -151,6 +151,34 @@ void ims_svc_ipsec_init(struct ims_service *svc, const struct ue_instance_config
     svc->ips.port_hi = cfg->ims.ipsec_port_hi;
 }
 
+/* The registration's verdict: the 401's RAND is the temporary set's. */
+static bool sec_retransmit(void *u, const uint8_t rand[16])
+{
+    struct ims_service *svc = u;
+
+    return ims_ipsec_is_temporary_rand(svc->ips.ip, rand);
+}
+
+/* The registration's verdict, before the durable accept: the 401's
+ * Security-Server judged keyless (ims_ipsec_check_challenge). */
+static int sec_judge(void *u, const uint8_t rand[16])
+{
+    struct ims_service *svc = u;
+    struct ims_svc_ipsec *x = &svc->ips;
+
+    x->n_verdicts = 0;
+    if (x->n_srv < 0) {
+        /* A Security-Server that could not be read is one that does not
+         * parse. */
+        x->sec_reason = IMS_IPSEC_R_BAD_SERVER;
+        return -1;
+    }
+    x->sec_reason = ims_ipsec_check_challenge(x->ip, x->srv, (size_t)x->n_srv, rand,
+                                              x->verdicts, IMS_SECAGREE_MAX_MECH,
+                                              &x->n_verdicts);
+    return x->sec_reason == IMS_IPSEC_R_NONE ? 0 : -1;
+}
+
 int ims_svc_ipsec_worker_start(struct ims_service *svc)
 {
     struct ims_ipsec_cfg cfg;
@@ -171,6 +199,9 @@ int ims_svc_ipsec_worker_start(struct ims_service *svc)
     }
     LOG_DBG(IMS, "IMS IPsec: ports %u-%u, reg-await-auth %u ms", cfg.port_lo,
             cfg.port_hi, cfg.reg_await_auth_ms);
+    svc->ips.sec_ops = (struct ims_reg_sec_ops){ .retransmit = sec_retransmit,
+                                                 .judge = sec_judge, .u = svc };
+    ims_reg_set_sec(&svc->reg, &svc->ips.sec_ops);
     engine_security(svc, true);
     ims_svc_ipsec_publish(svc);
     return 0;
@@ -190,6 +221,7 @@ void ims_svc_ipsec_worker_free(struct ims_service *svc)
 {
     if (!svc->ips.ip)
         return;
+    ims_reg_set_sec(&svc->reg, NULL);
     ims_ipsec_destroy(svc->ips.ip);
     svc->ips.ip = NULL;
     ims_svc_ipsec_publish(svc);
@@ -265,6 +297,45 @@ int ims_svc_ipsec_before_register(struct ims_service *svc)
             reg->contact_port);
     ims_svc_ipsec_publish(svc);
     return 0;
+}
+
+void ims_svc_ipsec_on_401(struct ims_service *svc, const struct ims_sip_msg *rsp)
+{
+    struct ims_svc_ipsec *x = &svc->ips;
+
+    x->n_verdicts = 0;
+    x->sec_reason = IMS_IPSEC_R_NONE;
+    if (!x->ip)
+        return;
+    /* Every Security-Server, in order, verbatim (unfolded). */
+    x->n_srv = ims_sip_msg_hdr_values(rsp, "Security-Server", x->srv_buf,
+                                      sizeof(x->srv_buf), x->srv, IMS_SECAGREE_MAX_MECH);
+}
+
+void ims_svc_ipsec_sec_failed(struct ims_service *svc, enum ims_ipsec_reason r)
+{
+    struct ims_svc_ipsec *x = &svc->ips;
+
+    if (!x->ip)
+        return;
+    /* No mechanism in common: each one refused, in the server's order. */
+    if (r == IMS_IPSEC_R_NO_COMMON)
+        for (size_t k = 0; k < x->n_verdicts; k++)
+            if (!x->verdicts[k].allowed)
+                LOG_WRN(IMS, "IMS IPsec: Security-Server mechanism %zu (alg %s, "
+                        "ealg %s) refused by [ims] ipsec_policy", k + 1,
+                        x->verdicts[k].alg, x->verdicts[k].ealg);
+    LOG_WRN(IMS, "IMS IPsec: security agreement failed (%s)%s",
+            ims_ipsec_reason_name(r),
+            svc->reg.state == IMS_REG_REGISTERING ? ": new REGISTER, new Call-ID"
+                                                  : "");
+    /* Whatever was set up for the failed attempt goes; the set in use
+     * stays (33203.txt:1577). */
+    if (set_in_role(x->ip, IMS_IPSEC_ROLE_CUR) || svc->reg.state == IMS_REG_REGISTERING)
+        ims_ipsec_on_reauth_failed(x->ip);
+    else
+        ims_ipsec_fail(x->ip, r);
+    ims_svc_ipsec_after(svc);
 }
 
 void ims_svc_ipsec_follow_registration(struct ims_service *svc)
@@ -452,13 +523,20 @@ static void rx_plain(struct ims_service *svc, const struct ims_ip_item *it)
         return;
     }
     /* Only the 2xx of the pending bootstrap REGISTER fails it: a stray or
-     * forged one leaves the offer and the sets as they are. */
+     * forged one leaves the offer and the sets as they are. The REGISTER
+     * is given up (nothing more of it leaves), the security agreement
+     * failed: an authentication failure, not the P-CSCF's (no mark, no
+     * flow failed), a new REGISTER with a new Call-ID at once, the retry
+     * delay after a second one. */
     if (k == IMS_SIP_KIND_REGISTER_RSP_2XX && none && pending && tag == 0) {
         svc->ips.c.unprotected_ok++;
-        if (st.state != IMS_IPSEC_FAILED || st.reason != IMS_IPSEC_R_UNPROTECTED_OK)
-            LOG_WRN(IMS, "IMS IPsec: plaintext 2xx to the REGISTER, a registration "
-                    "without security associations: not taken, IPsec failed (%s)",
-                    ims_ipsec_reason_name(IMS_IPSEC_R_UNPROTECTED_OK));
+        LOG_WRN(IMS, "IMS IPsec: plaintext 2xx to the REGISTER, a registration "
+                "without security associations: not taken (%s)",
+                ims_ipsec_reason_name(IMS_IPSEC_R_UNPROTECTED_OK));
+        if (svc->reg.state == IMS_REG_REGISTERING) {
+            ims_svc_register_sec_failed(svc, 200, IMS_IPSEC_R_UNPROTECTED_OK);
+            return;
+        }
         ims_ipsec_fail(svc->ips.ip, IMS_IPSEC_R_UNPROTECTED_OK);
         ims_svc_ipsec_after(svc);
         return;

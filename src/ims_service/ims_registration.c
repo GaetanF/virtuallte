@@ -984,6 +984,12 @@ void ims_reg_set_usim(struct ims_registration *reg,
     reg->usim = ops;
 }
 
+void ims_reg_set_sec(struct ims_registration *reg,
+                     const struct ims_reg_sec_ops *ops)
+{
+    reg->sec = ops;
+}
+
 void ims_reg_init(struct ims_registration *reg,
                   const struct ims_reg_identity *id)
 {
@@ -1061,6 +1067,8 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->random = keep.random;
     reg->random_ud = keep.random_ud;
     reg->usim = keep.usim;
+    reg->sec = keep.sec;
+    reg->sec_retransmits = keep.sec_retransmits;
     reg->rand_seen_refused = keep.rand_seen_refused;
     /* A learning no state keeps stays enforced; the counters go on. */
     reg->akav2_held = keep.akav2_held;
@@ -1107,6 +1115,10 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
                                  uint16_t local_port,
                                  uint64_t now_ms)
 {
+    /* A new address: the security agreement's failures in a row start
+     * again. */
+    if (memcmp(reg->local_ip, local_ip, 4))
+        reg->sec_failures = 0;
     memcpy(reg->local_ip, local_ip, 4);
     reg->local_port = local_port;
     contact_build(reg, local_port);
@@ -1367,7 +1379,8 @@ static int akav2_learned(struct ims_registration *reg)
     return r < 0 ? -1 : r != 0;
 }
 
-enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE };
+enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE,
+       CHALLENGE_SEC_FAILED, CHALLENGE_IGNORED };
 
 /*
  * The judgement of a challenge, when its 401 arrives: the one place where
@@ -1382,7 +1395,32 @@ enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE };
  * computes it again, from the same nonce and keys). INVALID: answered as
  * invalid, §5.1.1.5.3 (24229a.txt:5492-5500): an empty response (MAC), or
  * AUTS (SQN). UNANSWERABLE: no REGISTER answers it, the attempt ends.
+ *
+ * With the security agreement (reg->sec, ipsec = required), two inputs of
+ * the IPsec state, read in this same call so that nothing comes between
+ * the check and the durable accept: after the MAC, a RAND that is the
+ * temporary set's is a 401 already answered, IGNORED (nothing checked,
+ * recorded, reset or answered); after the check and the round limit, the
+ * 401's Security-Server (24229a.txt:5464-5467) judged keyless: refused,
+ * SEC_FAILED, nothing recorded, no key kept, no answer. The accept is then
+ * USIM_USE_IMS_SA (with_sa).
  */
+/* The security agreement judges the challenges of the initial
+ * registration; a re-REGISTER's, a de-REGISTER's go on as before it (on
+ * the set in use, the accept with_sa). */
+static bool sec_now(const struct ims_registration *reg)
+{
+    return reg->sec && reg->state == IMS_REG_REGISTERING;
+}
+
+/* A verdict starts: it replaces the last one's outcome and AUTS. */
+static void verdict_begin(struct ims_registration *reg)
+{
+    reg->auth_fail = IMS_REG_AUTH_OK;
+    reg->resync = false;
+    memset(reg->auts, 0, sizeof(reg->auts));
+}
+
 static int challenge_verdict(struct ims_registration *reg,
                              const struct ims_sip_challenge *ch, int n,
                              const struct ims_sip_challenge **chosen)
@@ -1395,10 +1433,6 @@ static int challenge_verdict(struct ims_registration *reg,
     int rc, chal, st, idx, learned;
 
     memset(sqn_ms, 0, sizeof(sqn_ms));
-    reg->auth_fail = IMS_REG_AUTH_OK;
-    /* A new verdict replaces the last one's AUTS. */
-    reg->resync = false;
-    memset(reg->auts, 0, sizeof(reg->auts));
     *chosen = NULL;
     /* 1. The challenge answered: the first the UE supports, in the
      *    network's order (24229a.txt:5460), under [ims] aka_policy, none
@@ -1409,6 +1443,7 @@ static int challenge_verdict(struct ims_registration *reg,
     if (idx >= 0 && ims_reg_challenge_alg(&ch[idx]) != IMS_REG_ALG_AKAV2) {
         learned = akav2_learned(reg);
         if (learned < 0) {
+            verdict_begin(reg);
             reg->auth_fail = IMS_REG_AUTH_NO_STATE;
             LOG_ERR(IMS, "IMS AKA: no USIM state, challenge not answered");
             return CHALLENGE_UNANSWERABLE;
@@ -1418,19 +1453,34 @@ static int challenge_verdict(struct ims_registration *reg,
                                    IMS_REG_ALG_AKAV2, &why);
     }
     if (idx < 0) {
+        verdict_begin(reg);
         LOG_WRN(IMS, "IMS REGISTER: challenge not answered (algorithm %s%s): %s",
                 n > 0 && ch[0].algorithm_present ? ch[0].algorithm : "none",
                 n > 1 ? ", the first offered" : "", why);
         return CHALLENGE_UNANSWERABLE;
     }
     c = &ch[idx];
-    *chosen = c;
     alg = ims_reg_challenge_alg(c);
     /* 2. RAND and AUTN extracted, XMAC against MAC (24229a.txt:5462-5463;
      *    TS 33.102 6.3.3). A MAC failure records nothing and asks nothing
      *    of the USIM state: an empty response (24229a.txt:5493-5494). */
     memset(&a, 0, sizeof(a));
     rc = aka_compute(&reg->id, c->nonce, &a);
+    /* 2b. Authenticated, and the RAND of the temporary set: a 401 already
+     *     answered (its REGISTER sent), not a new challenge. Nothing of
+     *     it is checked, recorded or answered, and nothing of the last
+     *     verdict is reset (TS 33.203 7.1: no SA set up again). */
+    if (rc == 0 && sec_now(reg) && reg->sec->retransmit &&
+        reg->sec->retransmit(reg->sec->u, a.rand)) {
+        reg->sec_retransmits++;
+        LOG_WRN(IMS, "IMS AKA: 401 with the RAND of the temporary security "
+                "associations, already answered: ignored (%u so far)",
+                reg->sec_retransmits);
+        secure_zero(&a, sizeof(a));
+        return CHALLENGE_IGNORED;
+    }
+    verdict_begin(reg);
+    *chosen = c;
     if (rc == -2) {
         reg->auth_fail = IMS_REG_AUTH_MAC;
         LOG_WRN(IMS, "IMS AKA: MAC mismatch, network not authenticated");
@@ -1508,12 +1558,22 @@ static int challenge_verdict(struct ims_registration *reg,
         rc = CHALLENGE_UNANSWERABLE;
         goto out;
     }
-    /* 4. (With IPsec, the Security-Server is read here, 24229a.txt:5464.)
-     * 5. The new SQN state recorded durably before anything of this
-     *    challenge is answered or used: without IPsec, USIM_USE_IMS. The
-     *    state checks freshness again (BASE when no longer FRESH). */
+    /* 4. With IPsec, the Security-Server (24229a.txt:5464-5467): no
+     *    mechanism the temporary set can be made of, and the challenge is
+     *    neither recorded nor answered (nothing built from its nonce). */
+    if (sec_now(reg) && (!reg->sec->judge || reg->sec->judge(reg->sec->u, a.rand) != 0)) {
+        reg->auth_fail = IMS_REG_AUTH_SECAGREE;
+        LOG_WRN(IMS, "IMS AKA: challenge authenticated, its security "
+                "agreement refused: not recorded, not answered");
+        rc = CHALLENGE_SEC_FAILED;
+        goto out;
+    }
+    /* 5. The new SQN state recorded durably before anything of this
+     *    challenge is answered or used: USIM_USE_IMS_SA with IPsec, else
+     *    USIM_USE_IMS. The state checks freshness again (BASE when no
+     *    longer FRESH). */
     st = reg->usim->accept ? reg->usim->accept(reg->usim->u, a.rand, a.sqn,
-                                               false)
+                                               reg->sec != NULL)
                            : -1;
     if (st == USIM_ST_BASE) {
         /* Fresh at check, not at accept: the same vector was used in
@@ -1915,6 +1975,7 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     }
     reg->failures = 0;
     reg->local_failures = 0;
+    reg->sec_failures = 0;
     reg->auth_rounds = 0;
     reg->invalid_challenges = 0;
     reg->n_423 = 0;
@@ -2060,6 +2121,52 @@ static enum ims_reg_event resend(struct ims_registration *reg, bool rereg)
     return IMS_REG_EV_SEND;
 }
 
+/*
+ * The security agreement of the initial registration failed (TS 24.229
+ * §5.1.1.5.1, 24229a.txt:5464-5467: "abandon the authentication procedure
+ * and send a new REGISTER request with a new Call-ID"): an authentication
+ * failure, never the P-CSCF's (no mark, no P-CSCF tried, no flow failed).
+ * The first in a row: at once, a new Call-ID (the service offers a new
+ * Security-Client). The next: counted, the retry delay.
+ */
+static enum ims_reg_event sec_failed(struct ims_registration *reg,
+                                     const struct ims_reg_response *rsp,
+                                     uint64_t now_ms)
+{
+    register_loss(reg, rsp);
+    reg->loss.cls = IMS_REG_CLASS_AUTHENTICATION;
+    reg->loss.sec_agree = true;
+    reg->rereg_in_flight = false;
+    if (reg->sec_failures < UINT8_MAX)
+        reg->sec_failures++;
+    if (reg->sec_failures == 1 && new_binding(reg) == 0) {
+        reg->state = IMS_REG_REGISTERING;
+        LOG_WRN(IMS, "IMS REGISTER security agreement failed (status %d): "
+                "again at once with a new Call-ID", rsp->status);
+        return IMS_REG_EV_SEC_FAILED;
+    }
+    enter_backoff(reg, now_ms);
+    LOG_WRN(IMS, "IMS REGISTER security agreement failed again (status %d, "
+            "%u in a row): initial registration in %llu ms", rsp->status,
+            reg->sec_failures, (unsigned long long)(reg->retry_at_ms - now_ms));
+    return IMS_REG_EV_SEC_FAILED;
+}
+
+enum ims_reg_event ims_reg_sec_failed(struct ims_registration *reg, int status,
+                                      uint64_t now_ms)
+{
+    struct ims_reg_response r;
+
+    if (reg->state != IMS_REG_REGISTERING || !reg->sec)
+        return IMS_REG_EV_NONE;
+    memset(&r, 0, sizeof(r));
+    r.status = status;
+    r.outcome = status ? IMS_SIP_OUTCOME_RESPONSE : IMS_SIP_OUTCOME_ABANDONED;
+    ims_reg_wipe_aka(reg);
+    reg->challenge_fresh = false;
+    return sec_failed(reg, &r, now_ms);
+}
+
 enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
                                        const struct ims_reg_response *rsp,
                                        uint64_t now_ms)
@@ -2093,6 +2200,10 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         if (n > IMS_SIP_MAX_CHALLENGES)
             n = IMS_SIP_MAX_CHALLENGES;
         v = challenge_verdict(reg, list, n, &chosen);
+        if (v == CHALLENGE_IGNORED)
+            return IMS_REG_EV_NONE;
+        if (v == CHALLENGE_SEC_FAILED)
+            return sec_failed(reg, rsp, now_ms);
         if (v == CHALLENGE_INVALID &&
             ++reg->invalid_challenges <= IMS_REG_MAX_INVALID_CHALLENGES) {
             LOG_WRN(IMS, "IMS REGISTER: challenge refused (%d in a row), "
@@ -2143,6 +2254,13 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     if (!register_left(rsp))
         return register_not_sent(reg, rsp, now_ms);
     reg->local_failures = 0;
+
+    /* 494 (Security Agreement Required) or 421 (Extension Required) to an
+     * initial REGISTER that offered the security agreement: the
+     * agreement failed (RFC 3329 §2.3.1; TS 24.229 §5.1.1.5.1), not the
+     * P-CSCF. */
+    if (sec_now(reg) && (rsp->status == 494 || rsp->status == 421))
+        return sec_failed(reg, rsp, now_ms);
 
     /* 423 Interval Too Brief (24229a.txt:5123-5124, 5348-5349; RFC 3261
      * §10.2.8): again at once, the same registration, asking for at least

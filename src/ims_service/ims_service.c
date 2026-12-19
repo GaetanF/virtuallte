@@ -178,8 +178,10 @@ static void levels_follow(struct ims_service *svc, const struct reg_mark *m,
     f.status = reg->loss.status;
     f.on_register = reg->loss.on_register;
     /* The P-CSCF that attempt used (the next one is chosen only when the
-     * next attempt starts). */
-    f.has_pcscf = ims_reg_pcscf(reg, f.pcscf);
+     * next attempt starts). A failed security agreement is not the
+     * P-CSCF's (D-6): none, so that no P-CSCF counts as tried and the
+     * failure stays at N1. */
+    f.has_pcscf = !reg->loss.sec_agree && ims_reg_pcscf(reg, f.pcscf);
     f.all_barred = ims_reg_all_barred(reg, now);
     f.known = reg->n_pcscf < IMS_REG_MAX_PCSCF ? reg->n_pcscf : IMS_REG_MAX_PCSCF;
     for (unsigned i = 0; i < f.known; i++)
@@ -188,6 +190,8 @@ static void levels_follow(struct ims_service *svc, const struct reg_mark *m,
     level_facts(svc, &facts);
     ims_levels_on_failure(&svc->levels, &f, &facts, now);
 }
+
+static void after_sec_failed(struct ims_service *svc, enum ims_ipsec_reason r);
 
 static void on_register_response(void *ud, const struct ims_sip_result *res,
                                  const struct ims_sip_msg *rsp)
@@ -227,6 +231,8 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
         r.n_paths = ims_sip_msg_name_addrs(rsp, "Path", r.paths,
                                            IMS_REG_MAX_ROUTES);
         r.has_retry_after = ims_sip_msg_retry_after(rsp, &r.retry_after_s);
+        if (status == 401)
+            ims_svc_ipsec_on_401(svc, rsp);
         if (status == 423)
             r.has_min_expires = ims_sip_msg_min_expires(rsp, &r.min_expires);
         char pau[IMS_SIP_HDR_MAX];
@@ -290,9 +296,42 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
          * transaction callback reporting it. */
         svc->flow_failed = true;
         break;
+    case IMS_REG_EV_SEC_FAILED:
+        after_sec_failed(svc, status == 494 ? IMS_IPSEC_R_REJECTED_494
+                              : status == 421 ? IMS_IPSEC_R_REJECTED_421
+                              : svc->ips.sec_reason != IMS_IPSEC_R_NONE
+                                  ? svc->ips.sec_reason : IMS_IPSEC_R_BAD_SERVER);
+        break;
     default:
         break;
     }
+}
+
+/* After IMS_REG_EV_SEC_FAILED: the IPsec side, then the new REGISTER at
+ * once when the registration asks for it (the first failure in a row). */
+static void after_sec_failed(struct ims_service *svc, enum ims_ipsec_reason r)
+{
+    ims_svc_ipsec_sec_failed(svc, r);
+    if (svc->reg.state == IMS_REG_REGISTERING)
+        send_register(svc);
+}
+
+void ims_svc_register_sec_failed(struct ims_service *svc, int status,
+                                 enum ims_ipsec_reason r)
+{
+    struct reg_mark m = reg_mark(&svc->reg);
+    uint64_t now = now_ms();
+    enum ims_reg_event ev;
+
+    if (svc->reg.state != IMS_REG_REGISTERING)
+        return;
+    /* The REGISTER in flight, if any, ends here: nothing more of it is
+     * sent, its answer awaited no more (it never reports). */
+    ims_sip_engine_abandon(svc->engine, on_register_response);
+    ev = ims_reg_sec_failed(&svc->reg, status, now);
+    levels_follow(svc, &m, ev, now);
+    if (ev == IMS_REG_EV_SEC_FAILED)
+        after_sec_failed(svc, r);
 }
 
 static void send_register(struct ims_service *svc)

@@ -80,6 +80,18 @@ struct ims_svc_ipsec {
     uint8_t published_n_sets;
     int published_reason;
 
+    /* The 401 being judged (ims_svc_ipsec_on_401): its Security-Server
+     * values (n_srv -1: unreadable), the verdicts and the reason of the
+     * last keyless judgement; the registration's judgement reads them
+     * through sec_ops. */
+    char srv_buf[IMS_SECAGREE_HDR_MAX];
+    const char *srv[IMS_SECAGREE_MAX_MECH];
+    int n_srv;
+    struct ims_ipsec_verdict verdicts[IMS_SECAGREE_MAX_MECH];
+    size_t n_verdicts;
+    enum ims_ipsec_reason sec_reason;
+    struct ims_reg_sec_ops sec_ops;
+
 #ifdef IMS_IPSEC_TESTING
     /* --- under svc->lock --- */
     ims_service_ipsec_test_fn test_fn;
@@ -368,6 +380,24 @@ void ims_svc_ipsec_follow_registration(struct ims_service *svc);
  * REGISTER is not sent (a local failure, tried again later).
  */
 int ims_svc_ipsec_before_register(struct ims_service *svc);
+/* Before the registration judges a 401 to a REGISTER: its Security-Server
+ * values, kept for the judgement (ipsec = required). */
+void ims_svc_ipsec_on_401(struct ims_service *svc, const struct ims_sip_msg *rsp);
+/*
+ * The initial registration's security agreement failed
+ * (IMS_REG_EV_SEC_FAILED, its reason `r`): each mechanism refused is
+ * logged; the first failure in a row sends the new REGISTER at once (new
+ * Call-ID, new Security-Client: the caller's); after the next, the IPsec
+ * state is FAILED with `r` (the set in use, if any, kept: only the
+ * temporary set goes) until the retry.
+ */
+void ims_svc_ipsec_sec_failed(struct ims_service *svc, enum ims_ipsec_reason r);
+/* The initial registration's security agreement failed outside a
+ * challenge (status: the answer's, 0 none; r: why): the REGISTER in flight
+ * given up, then as IMS_REG_EV_SEC_FAILED. Worker, outside PJSIP's
+ * callbacks. */
+void ims_svc_register_sec_failed(struct ims_service *svc, int status,
+                                 enum ims_ipsec_reason r);
 /* After any change of the sets (on_challenge, on_registered...): the
  * engine's port_us and tags, the transactions to stop, the snapshot. */
 void ims_svc_ipsec_after(struct ims_service *svc);

@@ -379,6 +379,15 @@ bool ims_sip_msg_is_request(const struct ims_sip_msg *m, const char *method);
  * printed. */
 int ims_sip_msg_header(const struct ims_sip_msg *m, const char *name,
                        unsigned idx, char *buf, size_t cap);
+/*
+ * Every header named `name`, in the message's order, each value verbatim
+ * but unfolded (a line fold, CRLF and the white space after it, is one
+ * SP: RFC 3261 §7.3.1), written one after the other into buf, vals[k]
+ * pointing to the k-th. Returns how many (0: none), -1 when one cannot be
+ * printed, does not fit buf, or there are more than max.
+ */
+int ims_sip_msg_hdr_values(const struct ims_sip_msg *m, const char *name, char *buf,
+                           size_t cap, const char **vals, int max);
 /* Every name-addr carried by all `name` headers (comma lists split), printed
  * as "<uri;params>". Returns how many were stored. */
 int ims_sip_msg_name_addrs(const struct ims_sip_msg *m, const char *name,

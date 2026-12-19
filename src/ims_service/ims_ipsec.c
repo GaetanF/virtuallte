@@ -491,26 +491,19 @@ static enum ims_ipsec_reason refuse(struct ims_ipsec *ip, enum ims_ipsec_reason 
     return r;
 }
 
-enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
-        const char *const *server, size_t n_server,
-        const uint8_t ck[16], const uint8_t ik[16], const uint8_t rand[16],
-        uint64_t now_ms, char *verify, size_t cap,
-        struct ims_ipsec_verdict *verdicts, size_t max_verdicts, size_t *n_verdicts)
+/*
+ * Steps 1-7 of a 401's judgement, keyless: nothing but ip->reason (on a
+ * refusal) changes. On R_NONE, `choice` is the selected mechanism and
+ * `verify` the Security-Verify value.
+ */
+static enum ims_ipsec_reason judge(struct ims_ipsec *ip,
+        const char *const *server, size_t n_server, const uint8_t rand[16],
+        char *verify, size_t cap, struct ims_ipsec_verdict *verdicts,
+        size_t max_verdicts, size_t *n_verdicts, struct ims_sec_choice *out)
 {
     struct ims_sec_list list;
     struct ims_sec_choice choice;
-    struct ims_esp_set_params p;
-    struct ims_esp_ops ops;
-    struct ipsec_set *s;
-    int i, rc;
-
-    if (n_verdicts)
-        *n_verdicts = 0;
-    if (verify && cap)
-        verify[0] = '\0';
-    if (!ip || !ck || !ik || !rand || !verify || cap == 0 || (n_server && !server) ||
-        (max_verdicts && !verdicts) || !n_verdicts)
-        return ip ? refuse(ip, IMS_IPSEC_R_BAD_SERVER) : IMS_IPSEC_R_BAD_SERVER;
+    int i;
 
     /* 1-2. RAND: a retransmitted 401, or a RAND already used by a set. */
     if (ip->next >= 0 && memcmp(ip->s[ip->next].rand, rand, 16) == 0)
@@ -552,6 +545,59 @@ enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
         if (h->used && i != ip->next && (spi_held(h, choice.spi_pc) || spi_held(h, choice.spi_ps)))
             return refuse(ip, IMS_IPSEC_R_SPI_CLASH);
     }
+    *out = choice;
+    return IMS_IPSEC_R_NONE;
+}
+
+static bool challenge_args_ok(const struct ims_ipsec *ip, const char *const *server,
+                              size_t n_server, const uint8_t rand[16], const char *verify,
+                              size_t cap, const struct ims_ipsec_verdict *verdicts,
+                              size_t max_verdicts, const size_t *n_verdicts)
+{
+    return ip && rand && verify && cap && (!n_server || server) &&
+           (!max_verdicts || verdicts) && n_verdicts;
+}
+
+enum ims_ipsec_reason ims_ipsec_check_challenge(struct ims_ipsec *ip,
+        const char *const *server, size_t n_server, const uint8_t rand[16],
+        struct ims_ipsec_verdict *verdicts, size_t max_verdicts, size_t *n_verdicts)
+{
+    struct ims_sec_choice choice;
+    char verify[IMS_SECAGREE_HDR_MAX];
+
+    if (n_verdicts)
+        *n_verdicts = 0;
+    if (!challenge_args_ok(ip, server, n_server, rand, verify, sizeof(verify), verdicts,
+                           max_verdicts, n_verdicts))
+        return ip ? refuse(ip, IMS_IPSEC_R_BAD_SERVER) : IMS_IPSEC_R_BAD_SERVER;
+    return judge(ip, server, n_server, rand, verify, sizeof(verify), verdicts, max_verdicts,
+                 n_verdicts, &choice);
+}
+
+enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
+        const char *const *server, size_t n_server,
+        const uint8_t ck[16], const uint8_t ik[16], const uint8_t rand[16],
+        uint64_t now_ms, char *verify, size_t cap,
+        struct ims_ipsec_verdict *verdicts, size_t max_verdicts, size_t *n_verdicts)
+{
+    struct ims_sec_choice choice;
+    struct ims_esp_set_params p;
+    struct ims_esp_ops ops;
+    struct ipsec_set *s;
+    enum ims_ipsec_reason r;
+    int i, rc;
+
+    if (n_verdicts)
+        *n_verdicts = 0;
+    if (verify && cap)
+        verify[0] = '\0';
+    if (!ck || !ik || !challenge_args_ok(ip, server, n_server, rand, verify, cap, verdicts,
+                                         max_verdicts, n_verdicts))
+        return ip ? refuse(ip, IMS_IPSEC_R_BAD_SERVER) : IMS_IPSEC_R_BAD_SERVER;
+    r = judge(ip, server, n_server, rand, verify, cap, verdicts, max_verdicts, n_verdicts,
+              &choice);
+    if (r != IMS_IPSEC_R_NONE)
+        return r;
     /* 8. An earlier temporary set: one registration procedure at a time
      * (33203.txt:1561). A retiring old set: at most two sets are held. */
     drop_set(ip, ip->next);

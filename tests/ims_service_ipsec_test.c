@@ -3,14 +3,18 @@
  * what leaves protected, what is refused, what is taken (TS 33.203 §7.1,
  * 33203.txt:1379; §7.4, :1563-1575), against sip_test_peer in ESP mode.
  *
- * The sets are made on the worker by the test seam
- * (ims_service_test_ipsec): the security agreement of the REGISTER
- * (Security-Client, the 401's Security-Server) is not this file's.
+ * The sets are made either on the worker by the test seam
+ * (ims_service_test_ipsec), or by the registration itself: the security
+ * agreement of the REGISTER (Security-Client, the 401's Security-Server,
+ * TS 24.229 §5.1.1.2.2, §5.1.1.5.1) against the peer's sec-agree 401
+ * (peer_set_sec_agree), which in ESP mode installs the P-CSCF's side.
  */
 
 #include <assert.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <errno.h>
+#include <unistd.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -376,6 +380,395 @@ static void test_required_initial_register_unprotected_from_5062(void)
 }
 
 /* ------------------------------------------------------------------------ */
+/* the 401's security agreement                                              */
+/* ------------------------------------------------------------------------ */
+
+/* The P-CSCF's side of the sec-agree 401: aes-gcm-us, its SPIs and ports. */
+#define P_SPI_PC 3000001u
+#define P_SPI_PS 3000002u
+#define P_PORT_PC 6200
+#define P_PORT_PS 6201
+#define SRV_OK "ipsec-3gpp;q=0.1;alg=null;ealg=aes-gcm-us;spi-c=3000001;spi-s=3000002;" \
+               "port-c=6200;port-s=6201"
+static const char k_srv_ok[] = "Security-Server: " SRV_OK "\r\n";
+
+/* The fake USIM state of the service made last. */
+static struct ims_usim_fake *last_usim(void)
+{
+    return &g_usims[(g_n_usims - 1) % 16];
+}
+
+/*
+ * Required, REGISTER accepted by the peer, its challenge set (test set 1's
+ * RAND and SQN; a bad MAC on request), the 401 carrying `srv` (header
+ * lines, NULL: none); with an esp_peer, the 401 installs the P-CSCF's side.
+ */
+static struct ims_service *sec_make(struct sip_peer *peer, struct esp_peer *esp,
+                                    const char *srv, bool bad_mac)
+{
+    struct ims_service *svc = make(peer, esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    char nonce[128], www[256];
+
+    make_nonce_rand_sqn(RAND, SQN, bad_mac, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(peer, www, nonce);
+    peer_set_sec_agree(peer, srv, esp != NULL, IMS_SEC_SUITE_AES_GCM_US, CK, IK, P_SPI_PC,
+                       P_SPI_PS, P_PORT_PC, P_PORT_PS);
+    return svc;
+}
+
+static void hdr_of(const struct peer_msg *m, const char *name, char *v, size_t cap)
+{
+    assert(sip_hdr(m->text, name, v, cap) == 0);
+}
+
+/* The Authorization's response is empty: an initial REGISTER (or a MAC
+ * failure's answer). */
+static bool empty_response(const struct peer_msg *m)
+{
+    char a[1024];
+
+    hdr_of(m, "Authorization", a, sizeof(a));
+    return strstr(a, "response=\"\"") != NULL;
+}
+
+static struct ims_service_reg_info reginfo(struct ims_service *svc)
+{
+    struct ims_service_reg_info ri;
+
+    ims_service_registration_info(svc, &ri);
+    return ri;
+}
+
+/* Two REGISTERs: whether they share the Call-ID, and their Security-Client
+ * values. */
+static bool same_call_id(const struct peer_msg *a, const struct peer_msg *b)
+{
+    char x[256], y[256];
+
+    hdr_of(a, "Call-ID", x, sizeof(x));
+    hdr_of(b, "Call-ID", y, sizeof(y));
+    return !strcmp(x, y);
+}
+
+static bool same_offer(const struct peer_msg *a, const struct peer_msg *b)
+{
+    char x[512], y[512];
+
+    hdr_of(a, "Security-Client", x, sizeof(x));
+    hdr_of(b, "Security-Client", y, sizeof(y));
+    return !strcmp(x, y);
+}
+
+/* A fresh offer: new spi_uc, spi_us and port_uc, port_us kept
+ * (24229a.txt:5499, 33203.txt:1350). */
+static void fresh_offer(const struct peer_msg *a, const struct peer_msg *b)
+{
+    char x[512], y[512];
+    struct ims_sec_local u, v;
+
+    hdr_of(a, "Security-Client", x, sizeof(x));
+    hdr_of(b, "Security-Client", y, sizeof(y));
+    u = sc_local(x);
+    v = sc_local(y);
+    assert(u.spi_uc != v.spi_uc && u.spi_us != v.spi_us && u.port_uc != v.port_uc);
+    assert(u.port_us == v.port_us);
+}
+
+/* stderr captured while a test runs (its WARN lines). */
+static const char CAPTURE_PATH[] = "tests/.ims_service_ipsec_test.log";
+
+static int capture_begin(void)
+{
+    int saved, fd;
+
+    fflush(stderr);
+    saved = dup(STDERR_FILENO);
+    fd = open(CAPTURE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(saved >= 0 && fd >= 0);
+    assert(dup2(fd, STDERR_FILENO) == STDERR_FILENO);
+    close(fd);
+    return saved;
+}
+
+static char *capture_end(int saved)
+{
+    FILE *f;
+    long n;
+    char *buf;
+
+    fflush(stderr);
+    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    close(saved);
+    f = fopen(CAPTURE_PATH, "rb");
+    assert(f);
+    assert(fseek(f, 0, SEEK_END) == 0);
+    n = ftell(f);
+    assert(n >= 0 && fseek(f, 0, SEEK_SET) == 0);
+    buf = malloc((size_t)n + 1);
+    assert(buf && fread(buf, 1, (size_t)n, f) == (size_t)n);
+    buf[n] = '\0';
+    fclose(f);
+    unlink(CAPTURE_PATH);
+    fputs(buf, stderr);
+    return buf;
+}
+
+static unsigned count_of(const char *text, const char *what)
+{
+    unsigned n = 0;
+
+    for (const char *p = text; (p = strstr(p, what)); p += strlen(what))
+        n++;
+    return n;
+}
+
+/*
+ * A 401 without Security-Server (24229a.txt:5464-5467): the
+ * authentication is abandoned, a new REGISTER with a new Call-ID and a new
+ * Security-Client, initial (empty response), at once. Nothing of the
+ * challenge is recorded; an authentication failure, the P-CSCF not
+ * blamed.
+ */
+static void test_401_without_security_server_new_call_id(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = sec_make(&peer, NULL, NULL, false);
+    struct peer_msg r1, r2;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
+    assert(!same_call_id(&r1, &r2));
+    fresh_offer(&r1, &r2);
+    assert(empty_response(&r2) && r2.esp_set == -1);
+    assert(strchr(last_usim()->calls, FAKE_ACCEPT) == NULL);
+    assert(reginfo(svc).failures == 0 && reginfo(svc).levels.c2 == 0);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_OFFERED && i.status.n_sets == 0);
+    finish(svc, NULL);
+    printf("test_401_without_security_server_new_call_id: ok\n");
+}
+
+/*
+ * A second failure in a row: no third REGISTER at once, the retry delay
+ * (the NR5 rule), counted once, at N1 of the authentication class, no
+ * P-CSCF tried; the IPsec state FAILED with the reason. The retry then
+ * offers again.
+ */
+static void test_second_failure_backoff_and_failed_reason(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = sec_make(&peer, NULL, NULL, false);
+    struct ims_service_reg_info ri;
+    struct peer_msg r1, r2, r3;
+    uint64_t t2;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
+    t2 = test_now_ms();
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_FAILED &&
+                   i.status.reason == IMS_IPSEC_R_NO_SERVER && i.status.n_sets == 0);
+    ri = reginfo(svc);
+    assert(ri.failures == 1 && ri.loss.sec_agree && ri.loss.on_register);
+    assert(ri.loss.cls == IMS_REG_CLASS_AUTHENTICATION);
+    assert(ri.levels.level == IMS_LEVEL_N1 && ri.levels.c2 == 0 && ri.levels.c1 == 1);
+    assert(ri.next_attempt_ms > ims_service_now_ms());
+    /* The retry, after the delay, offers again. */
+    assert(peer_wait(&peer, "REGISTER", 4000, &r3) == 0);
+    assert(test_now_ms() - t2 >= 200);
+    assert(!same_call_id(&r2, &r3) && empty_response(&r3));
+    fresh_offer(&r2, &r3);
+    finish(svc, NULL);
+    printf("test_second_failure_backoff_and_failed_reason: ok\n");
+}
+
+/* A Security-Server that does not parse: the same path, reason
+ * bad_server. */
+static void test_security_server_parse_error_fails_registration(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc =
+        sec_make(&peer, NULL, "Security-Server: ipsec-3gpp;;;=\r\n", false);
+    struct peer_msg r1, r2;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
+    assert(!same_call_id(&r1, &r2) && empty_response(&r2));
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_FAILED &&
+                   i.status.reason == IMS_IPSEC_R_BAD_SERVER);
+    assert(reginfo(svc).levels.level == IMS_LEVEL_N1 && reginfo(svc).levels.c2 == 0);
+    finish(svc, NULL);
+    printf("test_security_server_parse_error_fails_registration: ok\n");
+}
+
+/* The challenge of a 401 whose Security-Server does not parse is checked
+ * (MAC, SQN), never recorded (no accept), nothing built from its nonce. */
+static void test_security_server_parse_error_does_not_accept(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc =
+        sec_make(&peer, NULL, "Security-Server: ipsec-3gpp;alg=null;ealg=\r\n", false);
+    struct peer_msg r1, r2;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
+    assert(!same_call_id(&r1, &r2) && empty_response(&r2));
+    assert(strchr(last_usim()->calls, FAKE_CHECK) != NULL);
+    assert(strchr(last_usim()->calls, FAKE_ACCEPT) == NULL);
+    assert(last_usim()->accepts == 0);
+    finish(svc, NULL);
+    printf("test_security_server_parse_error_does_not_accept: ok\n");
+}
+
+/* No mechanism in common: each refused one WARNed, in the server's order. */
+static void test_no_common_logged_per_refusal(void)
+{
+    static struct sip_peer peer;
+    static const char srv[] =
+        "Security-Server: ipsec-3gpp;q=0.9;alg=hmac-sha-1-96;ealg=aes-cbc;spi-c=3000001;"
+        "spi-s=3000002;port-c=6200;port-s=6201\r\n"
+        "Security-Server: ipsec-3gpp;q=0.5;alg=hmac-sha2-256-128;ealg=null;spi-c=3000003;"
+        "spi-s=3000004;port-c=6200;port-s=6201\r\n";
+    struct ims_service *svc;
+    struct peer_msg r1, r2;
+    char *log;
+    const char *a, *b;
+    int saved;
+
+    saved = capture_begin();
+    svc = sec_make(&peer, NULL, srv, false);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_FAILED &&
+                   i.status.reason == IMS_IPSEC_R_NO_COMMON);
+    finish(svc, NULL);
+    log = capture_end(saved);
+    /* Two 401s, two mechanisms each. */
+    assert(count_of(log, "Security-Server mechanism 1 (alg hmac-sha-1-96, ealg aes-cbc) "
+                         "refused") == 2);
+    assert(count_of(log, "Security-Server mechanism 2 (alg hmac-sha2-256-128, ealg null) "
+                         "refused") == 2);
+    a = strstr(log, "mechanism 1 (");
+    b = strstr(log, "mechanism 2 (");
+    assert(a && b && a < b);
+    assert(!same_call_id(&r1, &r2));
+    free(log);
+    printf("test_no_common_logged_per_refusal: ok\n");
+}
+
+/* 494 (or 421) to the REGISTER that offered: the agreement failed, as a
+ * 401 without Security-Server: new Call-ID at once, then the delay and
+ * the reason; never the P-CSCF's. */
+static void abandons(int code, enum ims_ipsec_reason r)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = code },
+    };
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, rules, 1);
+    struct ims_service_reg_info ri;
+    struct peer_msg r1, r2;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
+    assert(!same_call_id(&r1, &r2));
+    fresh_offer(&r1, &r2);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_FAILED && i.status.reason == r);
+    ri = reginfo(svc);
+    assert(ri.loss.sec_agree && ri.loss.status == code && ri.failures == 1);
+    assert(ri.levels.level == IMS_LEVEL_N1 && ri.levels.c2 == 0);
+    finish(svc, NULL);
+}
+
+static void test_494_abandons(void)
+{
+    abandons(494, IMS_IPSEC_R_REJECTED_494);
+    printf("test_494_abandons: ok\n");
+}
+
+static void test_421_abandons(void)
+{
+    abandons(421, IMS_IPSEC_R_REJECTED_421);
+    printf("test_421_abandons: ok\n");
+}
+
+/*
+ * A MAC failure on the initial registration (24229a.txt:5493-5499): the
+ * same Call-ID, an empty response, and a new Security-Client (new spi_uc,
+ * spi_us, port_uc), no temporary set; plaintext (no set exists).
+ */
+static void test_mac_failure_initial_has_fresh_offer(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = sec_make(&peer, NULL, k_srv_ok, true);
+    struct peer_msg r1, r2;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
+    assert(same_call_id(&r1, &r2) && empty_response(&r2));
+    fresh_offer(&r1, &r2);
+    assert(r2.esp_set == -1 && !last_usim()->n_calls);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_OFFERED && i.status.n_sets == 0);
+    finish(svc, NULL);
+    printf("test_mac_failure_initial_has_fresh_offer: ok\n");
+}
+
+/* SQN out of range: AUTS, and a new Security-Client too (24229a.txt:
+ * 5495-5499); nothing recorded, no set. */
+static void test_auts_initial_has_fresh_offer(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = sec_make(&peer, NULL, k_srv_ok, false);
+    struct ims_usim_fake *f = &g_usims[g_n_usims++ % 16];
+    struct ims_usim_ops ops;
+    struct peer_msg r1, r2;
+    char a[1024];
+
+    /* A state that has seen this SQN already: out of range. */
+    memset(f, 0, sizeof(*f));
+    usim_sqn_init(&f->sqn, NULL);
+    usim_sqn_record(&f->sqn, SQN);
+    ops = fake_ops(f);
+    ims_service_set_usim(svc, &ops);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
+    hdr_of(&r2, "Authorization", a, sizeof(a));
+    assert(same_call_id(&r1, &r2) && strstr(a, "auts=\""));
+    fresh_offer(&r1, &r2);
+    assert(r2.esp_set == -1 && f->accepts == 0);
+    WAIT_INFO(svc, i.status.n_sets == 0);
+    finish(svc, NULL);
+    printf("test_auts_initial_has_fresh_offer: ok\n");
+}
+
+/* The MAC first: a 401 with a bad MAC and no usable Security-Server takes
+ * the MAC failure's path (same Call-ID, empty response), not the
+ * agreement's (24229a.txt:5462-5464). */
+static void test_mac_checked_before_security_server(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = sec_make(&peer, NULL, "Security-Server: x;;;\r\n", true);
+    struct peer_msg r1, r2;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
+    assert(same_call_id(&r1, &r2) && empty_response(&r2));
+    assert(reginfo(svc).failures == 0 && !reginfo(svc).loss.sec_agree);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_OFFERED);
+    finish(svc, NULL);
+    printf("test_mac_checked_before_security_server: ok\n");
+}
+
+/* ------------------------------------------------------------------------ */
 /* out                                                                       */
 /* ------------------------------------------------------------------------ */
 
@@ -630,17 +1023,11 @@ static void test_required_bootstrap_register_allowed_in_failed(void)
 static void test_required_plain_401_accepted_in_offered(void)
 {
     static struct sip_peer peer;
-    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
-    char nonce[128], www[256];
+    static struct esp_peer esp;
+    struct ims_service *svc = sec_make(&peer, &esp, k_srv_ok, false);
     struct peer_msg m;
     char auth[512];
 
-    make_nonce_rand_sqn(RAND, SQN, false, nonce);
-    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
-             nonce);
-    peer_set_challenge(&peer, www, nonce);
-    seam_run(svc, (struct seam){ .op = SEAM_OFFER });
-    assert(ipinfo(svc).status.state == IMS_IPSEC_OFFERED);
     peer_activate(&peer);
     assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == -1);
     /* The initial REGISTER: an empty response (24229a.txt:5174). */
@@ -650,7 +1037,7 @@ static void test_required_plain_401_accepted_in_offered(void)
     assert(sip_hdr(m.text, "Authorization", auth, sizeof(auth)) == 0 &&
            strstr(auth, "response=\"") && !strstr(auth, "response=\"\""));
     assert(ipinfo(svc).rx_refused_unprotected == 0);
-    finish(svc, NULL);
+    finish(svc, &esp);
     printf("test_required_plain_401_accepted_in_offered: ok\n");
 }
 
@@ -1378,7 +1765,7 @@ static void test_stray_plain_200_keeps_offer(void)
         { .method = "REGISTER", .act = PEER_ACT_SILENT },
     };
     struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, silent, 1);
-    char nonce[128], www[256], extra[320], auth[512];
+    char nonce[128], www[256], extra[512], auth[512];
     struct peer_msg m, forged;
     char *b;
 
@@ -1396,7 +1783,7 @@ static void test_stray_plain_200_keeps_offer(void)
     WAIT_INFO(svc, i.rx_refused_unprotected == 1);
     assert(ipinfo(svc).unprotected_ok == 0 &&
            ipinfo(svc).status.state == IMS_IPSEC_OFFERED);
-    snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n", www);
+    snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n%s", www, k_srv_ok);
     respond_on(&peer, &m, 401, "Unauthorized", extra, -1);
     assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
     assert(sip_hdr(m.text, "Authorization", auth, sizeof(auth)) == 0 &&
@@ -1741,6 +2128,16 @@ int main(void)
     RUN(test_required_initial_register_headers);
     RUN(test_required_contact_port_us);
     RUN(test_required_initial_register_unprotected_from_5062);
+    RUN(test_401_without_security_server_new_call_id);
+    RUN(test_second_failure_backoff_and_failed_reason);
+    RUN(test_security_server_parse_error_fails_registration);
+    RUN(test_security_server_parse_error_does_not_accept);
+    RUN(test_no_common_logged_per_refusal);
+    RUN(test_494_abandons);
+    RUN(test_421_abandons);
+    RUN(test_mac_failure_initial_has_fresh_offer);
+    RUN(test_auts_initial_has_fresh_offer);
+    RUN(test_mac_checked_before_security_server);
     RUN(test_protected_port_never_plaintext);
     RUN(test_required_no_plain_after_security_client);
     RUN(test_refresh_offer_never_allows_plain_register);

@@ -218,6 +218,20 @@ enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
         struct ims_ipsec_verdict *verdicts, size_t max_verdicts, size_t *n_verdicts);
 
 /*
+ * Steps 1-7 of ims_ipsec_on_challenge, without keys and without changing a
+ * set or the offer: the same reason on_challenge would give for this 401
+ * (R_RETRANSMIT, R_RAND_REUSED, R_NO_PORT, R_BAD_SERVER, R_NO_SERVER,
+ * R_NO_COMMON, R_SPI_CLASH), recorded as the reason on a refusal, and the
+ * verdicts. R_NONE: on_challenge, called next with the same arguments and
+ * no other call in between, refuses only for its install (R_CRYPTO). The
+ * registration's judgement of a challenge reads it before the USIM state
+ * records the challenge (TS 24.229 §5.1.1.5.1, 24229a.txt:5462-5467).
+ */
+enum ims_ipsec_reason ims_ipsec_check_challenge(struct ims_ipsec *ip,
+        const char *const *server, size_t n_server, const uint8_t rand[16],
+        struct ims_ipsec_verdict *verdicts, size_t max_verdicts, size_t *n_verdicts);
+
+/*
  * The 200 to the authentication REGISTER (on the temporary set). The
  * temporary set's lifetime becomes the longest of its own, the previous
  * set's and now + (expires_s + 30) s (24229a.txt:5484, 33203.txt:1575); it

@@ -45,6 +45,16 @@ enum ims_reg_event {
      * failed: the dialogs and transactions sent on it are stopped, no SIP
      * sent for them, their media released. */
     IMS_REG_EV_FLOW_FAILED,
+    /*
+     * The security agreement of the initial registration failed (ipsec =
+     * required: a 401's Security-Server absent, unparsable or with no
+     * mechanism in common, a 494 or 421, a plaintext 2xx, the temporary
+     * set expired): an authentication failure (N1), never the P-CSCF's.
+     * The first in a row: a new Call-ID, the state REGISTERING, the new
+     * REGISTER to send at once; the next: counted, the retry delay
+     * (BACKOFF). TS 24.229 §5.1.1.5.1 (24229a.txt:5464-5467).
+     */
+    IMS_REG_EV_SEC_FAILED,
 };
 
 struct ims_reg_identity {
@@ -122,6 +132,9 @@ struct ims_reg_loss {
     bool on_register;           /* the REGISTER itself failed */
     /* The binding (ims_reg_binding()) the failed request was sent from. */
     uint32_t binding;
+    /* Its security agreement failed (IMS_REG_EV_SEC_FAILED): the P-CSCF
+     * is not to blame. */
+    bool sec_agree;
 };
 
 /* What the service extracts from a REGISTER response. */
@@ -255,6 +268,27 @@ enum ims_reg_auth_fail {
                                  * not recorded, no answer */
     IMS_REG_AUTH_NOT_FRESH,     /* fresh at check, no longer when recorded
                                  * (the vector used meanwhile): refused */
+    IMS_REG_AUTH_SECAGREE,      /* authenticated and fresh, but the 401's
+                                 * security agreement refused: not
+                                 * recorded, no answer */
+};
+
+/*
+ * The security agreement's part of a challenge's judgement (ipsec =
+ * required), read by the registration's verdict (the only place a
+ * challenge is judged), synchronously, with the challenge's RAND:
+ *  - retransmit: after the MAC, before the USIM state is asked: the RAND
+ *    is the temporary set's, the 401 is one already answered: ignored,
+ *    nothing checked, recorded, reset or answered;
+ *  - judge: after the USIM state's check and the round limit, before the
+ *    durable accept: 0 when the 401's Security-Server allows the
+ *    temporary set (keyless), < 0 when not (nothing recorded then).
+ * With sec set, the accept is USIM_USE_IMS_SA (with_sa).
+ */
+struct ims_reg_sec_ops {
+    bool (*retransmit)(void *u, const uint8_t rand[16]);
+    int (*judge)(void *u, const uint8_t rand[16]);
+    void *u;
 };
 
 struct ims_registration {
@@ -333,6 +367,12 @@ struct ims_registration {
     char sec_verify[IMS_SECAGREE_HDR_MAX];
     uint16_t contact_port;
     bool auth_register;
+    /* The security agreement's judgement (ims_reg_set_sec), kept across
+     * resets; its failures in a row (0 again on a 2xx or a new address),
+     * and the 401s ignored as retransmissions. */
+    const struct ims_reg_sec_ops *sec;
+    uint8_t sec_failures;
+    unsigned sec_retransmits;
 
     uint32_t granted_expires;
     /* When the binding of the last 2xx ends (0: no binding, or its expiry
@@ -479,6 +519,20 @@ void ims_reg_init(struct ims_registration *reg,
  * ims_reg_reset()); NULL: none, every AKA challenge is refused. */
 void ims_reg_set_usim(struct ims_registration *reg,
                       const struct ims_usim_ops *ops);
+/* The security agreement's judgement of the challenges (ipsec =
+ * required; kept by ims_reg_reset()); NULL: none (ipsec = disabled). */
+void ims_reg_set_sec(struct ims_registration *reg,
+                     const struct ims_reg_sec_ops *ops);
+/*
+ * The service saw the initial registration's security agreement fail
+ * outside a challenge (a plaintext 2xx to the REGISTER that offered it,
+ * the temporary set expired with no answer): IMS_REG_EV_SEC_FAILED, as
+ * for a refused Security-Server (`status` the answer's, 0: none). NONE
+ * outside an initial registration with the agreement. The REGISTER in
+ * flight, if any, is the caller's to give up first.
+ */
+enum ims_reg_event ims_reg_sec_failed(struct ims_registration *reg, int status,
+                                      uint64_t now_ms);
 
 /*
  * The operator's cap on the time from a 2xx to its refresh, in s (0: none,

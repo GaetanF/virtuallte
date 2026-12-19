@@ -201,6 +201,20 @@ struct sip_peer {
     bool auth_on, nonce_known;
     char www[512];
     char nonce[128];
+    /* Security agreement (peer_set_sec_agree): the 401 carries these
+     * header lines (Security-Server..., verbatim); with sec_install (ESP
+     * mode), sending it installs the temporary set on the esp_peer from the
+     * REGISTER's Security-Client (its first mechanism), the P-CSCF's SPIs
+     * and ports below, the given suite and CK/IK. sec_installed: the
+     * esp_peer set it made, -1 none; sec_401s: 401s with them sent. */
+    char sec_hdrs[1024];
+    bool sec_install;
+    enum ims_sec_suite sec_suite;
+    uint8_t sec_ck[16], sec_ik[16];
+    uint32_t sec_spi_pc, sec_spi_ps;
+    uint16_t sec_port_pc, sec_port_ps;
+    int sec_installed;
+    unsigned sec_401s;
     /* The reg-event subscription the last accepted SUBSCRIBE made. */
     bool sub_on;
     char sub_call_id[128];
@@ -560,7 +574,26 @@ static size_t peer_accept_register(struct sip_peer *p,
             ok = p->nonce_known && resp[0] && !strcmp(nonce, p->nonce);
         if (!ok) {
             p->nonce_known = true;
-            snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n", p->www);
+            snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n%s", p->www,
+                     p->sec_hdrs);
+            if (p->sec_hdrs[0])
+                p->sec_401s++;
+            if (p->sec_hdrs[0] && p->sec_install && p->esp &&
+                sip_hdr(req, "Security-Client", v, sizeof(v)) == 0) {
+                const char *q = strstr(v, "spi-c=");
+                unsigned long a, b;
+                unsigned c, d;
+
+                assert(q && sscanf(q, "spi-c=%lu;spi-s=%lu;port-c=%u;port-s=%u",
+                                   &a, &b, &c, &d) == 4);
+                struct ims_sec_local ue = { (uint32_t)a, (uint32_t)b, (uint16_t)c,
+                                            (uint16_t)d };
+                p->sec_installed = esp_peer_install(p->esp, p->sec_suite, p->sec_ck,
+                                                    p->sec_ik, &ue, p->sec_spi_pc,
+                                                    p->sec_spi_ps, p->sec_port_pc,
+                                                    p->sec_port_ps);
+                assert(p->sec_installed >= 0);
+            }
             *code = 401;
             return peer_build_response(req, 401, peer_reason(401), extra,
                                        NULL, NULL, 0, out, cap);
@@ -782,7 +815,10 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
     }
     if (ims_ip_parse_udp_ipv4(packet, len, &udp) != 0)
         return -1;
-    if (p->raw_hook && udp.dst_port != 5060 && p->raw_hook(p->raw_ud, &udp))
+    /* Never SIP: not to 5060, not opened from ESP (IMS IPsec protects
+     * SIP only, never RTP). */
+    if (p->raw_hook && udp.dst_port != 5060 && in.esp_set < 0 &&
+        p->raw_hook(p->raw_ud, &udp))
         return 0;
     if (udp.payload_len >= PEER_MAX_MSG)
         return 0;
@@ -1165,6 +1201,32 @@ PEER_FN void peer_set_challenge(struct sip_peer *p, const char *www,
     p->nonce_known = false;
     snprintf(p->www, sizeof(p->www), "%s", www);
     snprintf(p->nonce, sizeof(p->nonce), "%s", nonce);
+    pthread_mutex_unlock(&p->lock);
+}
+
+/*
+ * The 401s of the challenge carry `hdrs` (whole header lines, CRLF
+ * ended: Security-Server...). With `install` (ESP mode), each such 401
+ * installs the temporary set on the esp_peer (see sec_install).
+ */
+PEER_FN void peer_set_sec_agree(struct sip_peer *p, const char *hdrs, bool install,
+                                enum ims_sec_suite suite, const uint8_t ck[16],
+                                const uint8_t ik[16], uint32_t spi_pc, uint32_t spi_ps,
+                                uint16_t port_pc, uint16_t port_ps)
+{
+    pthread_mutex_lock(&p->lock);
+    snprintf(p->sec_hdrs, sizeof(p->sec_hdrs), "%s", hdrs ? hdrs : "");
+    p->sec_install = install;
+    p->sec_suite = suite;
+    if (ck)
+        memcpy(p->sec_ck, ck, 16);
+    if (ik)
+        memcpy(p->sec_ik, ik, 16);
+    p->sec_spi_pc = spi_pc;
+    p->sec_spi_ps = spi_ps;
+    p->sec_port_pc = port_pc;
+    p->sec_port_ps = port_ps;
+    p->sec_installed = -1;
     pthread_mutex_unlock(&p->lock);
 }
 

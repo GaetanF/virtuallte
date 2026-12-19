@@ -2202,9 +2202,105 @@ static void test_create_args(void)
     printf("test_create_args: ok\n");
 }
 
+/*
+ * The keyless judgement of a 401 changes no set and no offer, and gives
+ * the reason on_challenge gives for the same 401: R_NONE for one it then
+ * installs, each refusal otherwise.
+ */
+static enum ims_ipsec_reason check(struct ims_ipsec *ip, int suite, uint8_t k)
+{
+    char srv[256];
+    const char *v[1] = { srv };
+    struct ims_ipsec_verdict vd[4];
+    size_t nv = 0;
+    uint8_t rand[16];
+
+    rand_of(rand, k);
+    server_value(srv, sizeof(srv), suite, 9000u + 2u * k, 9001u + 2u * k, 6100, 6101);
+    return ims_ipsec_check_challenge(ip, v, 1, rand, vd, 4, &nv);
+}
+
+static void same_status(struct ims_ipsec *ip, const struct ims_ipsec_status *a)
+{
+    struct ims_ipsec_status b;
+
+    ims_ipsec_get_status(ip, &b);
+    assert(a->state == b.state && a->n_sets == b.n_sets);
+    for (size_t i = 0; i < a->n_sets; i++)
+        assert(a->sets[i].id == b.sets[i].id && a->sets[i].role == b.sets[i].role &&
+               a->sets[i].expires_at_ms == b.sets[i].expires_at_ms);
+}
+
+static void test_check_challenge_changes_nothing(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    struct ims_ipsec_status st;
+    char sc[512];
+
+    /* No offer: R_NO_PORT, as on_challenge. */
+    ims_ipsec_get_status(ip, &st);
+    assert(check(ip, GCM, 1) == IMS_IPSEC_R_NO_PORT);
+    same_status(ip, &st);
+    /* Offered: R_NONE, nothing installed, the offer kept; on_challenge
+     * then installs. */
+    offer(ip);
+    snprintf(sc, sizeof(sc), "%s", ims_ipsec_current_offer(ip));
+    ims_ipsec_get_status(ip, &st);
+    assert(check(ip, GCM, 1) == IMS_IPSEC_R_NONE);
+    same_status(ip, &st);
+    assert(ims_ipsec_installed(ip) == 0 && !strcmp(sc, ims_ipsec_current_offer(ip)));
+    assert(challenge(ip, GCM, 1, CK1, IK1, NOW0) == IMS_IPSEC_R_NONE);
+    /* The temporary set's RAND: R_RETRANSMIT, the set as it was. */
+    ims_ipsec_get_status(ip, &st);
+    assert(check(ip, GCM, 1) == IMS_IPSEC_R_RETRANSMIT);
+    same_status(ip, &st);
+    /* Another 401 judged R_NONE does not replace the temporary set: only
+     * on_challenge does. */
+    assert(check(ip, GCM, 2) == IMS_IPSEC_R_NONE);
+    same_status(ip, &st);
+    assert(ims_ipsec_installed(ip) == 1);
+    /* Registered: the cur set's RAND is R_RAND_REUSED. */
+    ims_ipsec_on_registered(ip, 600, NOW0);
+    offer(ip);
+    ims_ipsec_get_status(ip, &st);
+    assert(check(ip, GCM, 1) == IMS_IPSEC_R_RAND_REUSED);
+    same_status(ip, &st);
+    ims_ipsec_destroy(ip);
+    printf("test_check_challenge_changes_nothing: ok\n");
+}
+
+/* Refusals of the Security-Server: the same reason as on_challenge, no set. */
+static void test_check_challenge_refusals(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    const char *bad[2] = { "ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=9000;spi-s=9001;"
+                           "port-c=6100;port-s=6101", "ipsec-3gpp;;;=" };
+    const char *none[1] = { "ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;spi-c=9000;spi-s=9001;"
+                            "port-c=6100;port-s=6101" };
+    struct ims_ipsec_verdict vd[4];
+    size_t nv = 9;
+    uint8_t rand[16];
+    struct ims_ipsec_status st;
+
+    rand_of(rand, 1);
+    offer(ip);
+    assert(ims_ipsec_check_challenge(ip, bad, 2, rand, vd, 4, &nv) == IMS_IPSEC_R_BAD_SERVER);
+    assert(nv == 0);
+    ims_ipsec_get_status(ip, &st);
+    assert(st.reason == IMS_IPSEC_R_BAD_SERVER && st.state == IMS_IPSEC_OFFERED);
+    assert(ims_ipsec_check_challenge(ip, NULL, 0, rand, vd, 4, &nv) == IMS_IPSEC_R_NO_SERVER);
+    assert(ims_ipsec_check_challenge(ip, none, 1, rand, vd, 4, &nv) == IMS_IPSEC_R_NO_COMMON);
+    assert(nv == 1 && !vd[0].allowed);
+    assert(ims_ipsec_installed(ip) == 0 && ims_ipsec_current_offer(ip)[0]);
+    ims_ipsec_destroy(ip);
+    printf("test_check_challenge_refusals: ok\n");
+}
+
 int main(void)
 {
     test_suite_mapping_identity();
+    test_check_challenge_changes_nothing();
+    test_check_challenge_refusals();
     test_spi_ge_256_and_lt_2p31();
     test_spi_unique_across_sets();
     test_spi_avoids_peer_spis();

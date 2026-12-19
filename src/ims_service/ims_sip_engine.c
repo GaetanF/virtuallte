@@ -1569,6 +1569,43 @@ int ims_sip_msg_header(const struct ims_sip_msg *m, const char *name,
     return n < 0 ? -1 : (int)((size_t)n < cap ? (size_t)n : cap - 1);
 }
 
+int ims_sip_msg_hdr_values(const struct ims_sip_msg *m, const char *name, char *buf,
+                           size_t cap, const char **vals, int max)
+{
+    char tmp[IMS_SIP_HDR_MAX];
+    size_t used = 0;
+    int n = 0, rc;
+
+    if (!buf || cap == 0 || !vals || max < 0)
+        return -1;
+    for (unsigned idx = 0; (rc = ims_sip_msg_header(m, name, idx, tmp, sizeof(tmp))) != -1;
+         idx++) {
+        char *out = buf + used;
+        size_t k = 0;
+
+        if (rc < 0 || (size_t)rc >= sizeof(tmp) - 1 || n >= max)
+            return -1;
+        for (const char *p = tmp; *p; p++) {
+            if (p[0] == '\r' && p[1] == '\n' && (p[2] == ' ' || p[2] == '\t')) {
+                p += 2;
+                while (p[1] == ' ' || p[1] == '\t')
+                    p++;
+                if (used + k + 1 >= cap)
+                    return -1;
+                out[k++] = ' ';
+                continue;
+            }
+            if (used + k + 1 >= cap)
+                return -1;
+            out[k++] = *p;
+        }
+        out[k] = '\0';
+        vals[n++] = out;
+        used += k + 1;
+    }
+    return n;
+}
+
 int ims_sip_msg_name_addrs(const struct ims_sip_msg *m, const char *name,
                            char (*out)[IMS_SIP_URI_MAX], int max)
 {
