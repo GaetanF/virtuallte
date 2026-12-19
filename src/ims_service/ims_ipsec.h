@@ -356,6 +356,9 @@ void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *o
  * expiry instants. */
 extern void (*ims_ipsec_test_on_set_expiry)(void *ud, uint64_t before, uint64_t after);
 extern void *ims_ipsec_test_on_set_expiry_ud;
+/* While non-zero, each install of a temporary set fails as the ESP layer
+ * refusing it (R_CRYPTO), counting down. Set on the worker. */
+extern unsigned ims_ipsec_test_fail_installs;
 /* The memory of set slot i (0 or 1) inside ip, live or not. */
 const struct ims_esp *ims_ipsec_test_slot(const struct ims_ipsec *ip, unsigned i);
 #endif

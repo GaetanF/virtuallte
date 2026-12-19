@@ -530,12 +530,15 @@ void ims_reg_set_usim(struct ims_registration *reg,
 void ims_reg_set_sec(struct ims_registration *reg,
                      const struct ims_reg_sec_ops *ops);
 /*
- * The service saw the initial registration's security agreement fail
- * outside a challenge (a plaintext 2xx to the REGISTER that offered it,
- * the temporary set expired with no answer): IMS_REG_EV_SEC_FAILED, as
- * for a refused Security-Server (`status` the answer's, 0: none). NONE
- * outside an initial registration with the agreement. The REGISTER in
- * flight, if any, is the caller's to give up first.
+ * The service saw a security agreement fail outside a challenge (a
+ * plaintext 2xx to the REGISTER that offered it, the temporary set
+ * expired with no answer, its set not installed after the accept):
+ * IMS_REG_EV_SEC_FAILED, as for a refused Security-Server (`status` the
+ * answer's, 0: none). A refresh's: the initial registration that replaces
+ * the binding, kept meanwhile. A de-REGISTER's: the de-registration ends
+ * (IMS_REG_EV_DEREGISTERED). NONE without the agreement or outside a
+ * REGISTER. The REGISTER in flight, if any, is the caller's to give up
+ * first.
  */
 enum ims_reg_event ims_reg_sec_failed(struct ims_registration *reg, int status,
                                       uint64_t now_ms);

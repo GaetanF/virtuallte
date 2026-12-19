@@ -278,6 +278,7 @@ int ims_svc_ipsec_before_register(struct ims_service *svc)
         (!reg->have_challenge || !svc->ips.auth_set ||
          !ims_ipsec_set_alive(svc->ips.ip, svc->ips.auth_set)))
         reg->auth_register = false;
+    svc->ips.auth_in_flight = reg->auth_register;
     if (!reg->auth_register) {
         /* Every REGISTER offers anew: the initial one (24229a.txt:5179),
          * a refresh (§5.1.1.4.2, :5402) and a de-REGISTER (§5.1.1.6.2,
@@ -396,7 +397,10 @@ int ims_svc_ipsec_challenged(struct ims_service *svc)
     char verify[IMS_SECAGREE_HDR_MAX];
     enum ims_ipsec_reason r;
 
-    if (!x->ip || reg->state != IMS_REG_REGISTERING)
+    /* A challenge to any REGISTER: the initial one's, a refresh's or a
+     * de-REGISTER's (a re-authentication, its SM1 on the set in use). */
+    if (!x->ip || (reg->state != IMS_REG_REGISTERING && reg->state != IMS_REG_REFRESHING &&
+                   reg->state != IMS_REG_DEREGISTERING))
         return 0;
     x->await_expiry = false;
     release_auth_txn(svc);
@@ -444,6 +448,22 @@ bool ims_svc_ipsec_register_answer(struct ims_service *svc,
            res->status >= 200 && res->status < 300;
 }
 
+bool ims_svc_ipsec_wrong_set_2xx(struct ims_service *svc, const struct ims_sip_result *res)
+{
+    struct ims_svc_ipsec *x = &svc->ips;
+
+    /* The REGISTER answered is the one answering the challenge (built for
+     * its temporary set): a REGISTER sent otherwise is not judged here. */
+    if (!x->ip || !x->auth_set || !x->auth_in_flight || !res || res->status < 200 ||
+        res->status >= 300 || res->set == x->auth_set)
+        return false;
+    ims_ipsec_count_wrong_set(x->ip);
+    LOG_WRN(IMS, "IMS IPsec: %d to the authentication REGISTER on set %u, not its "
+            "temporary set %u: not a registration", res->status, (unsigned)res->set,
+            (unsigned)x->auth_set);
+    return true;
+}
+
 void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event ev,
                                      int status)
 {
@@ -483,7 +503,8 @@ void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event
         return;
     }
     if (ev == IMS_REG_EV_NONE && status == 401 && x->auth_set &&
-        svc->reg.state == IMS_REG_REGISTERING) {
+        (svc->reg.state == IMS_REG_REGISTERING || svc->reg.state == IMS_REG_REFRESHING ||
+         svc->reg.state == IMS_REG_DEREGISTERING)) {
         /* A 401 ignored as a retransmission of the one answered: nothing
          * more is sent, the temporary set's expiry ends the attempt. */
         x->await_expiry = true;
@@ -492,10 +513,13 @@ void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event
     if (!x->auth_set || (ev == IMS_REG_EV_SEND && status == 401))
         return;
     /* The same registration goes again on the challenge it answered (a
-     * 423, 24229a.txt:5123-5124): on the temporary set still, with the
-     * same Security-Client and Security-Verify, never in plaintext (SM7
-     * and all that follows protected, 33203.txt:1477; 24229a.txt:5473). */
-    if (ev == IMS_REG_EV_SEND && svc->reg.state == IMS_REG_REGISTERING &&
+     * 423, 24229a.txt:5123-5124, :5348-5349 for a refresh): on the
+     * temporary set still, with the same Security-Client and
+     * Security-Verify, never in plaintext nor on the old set (SM7 and all
+     * that follows protected, 33203.txt:1477; the authentication's
+     * messages on the new SA, :1569; 24229a.txt:5473). */
+    if (ev == IMS_REG_EV_SEND &&
+        (svc->reg.state == IMS_REG_REGISTERING || svc->reg.state == IMS_REG_REFRESHING) &&
         svc->reg.have_challenge && svc->reg.challenge_accepted &&
         set_in_role(x->ip, IMS_IPSEC_ROLE_NEXT) == x->auth_set &&
         ims_ipsec_set_alive(x->ip, x->auth_set)) {

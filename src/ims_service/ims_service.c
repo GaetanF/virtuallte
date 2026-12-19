@@ -197,6 +197,8 @@ static void levels_follow(struct ims_service *svc, const struct reg_mark *m,
 }
 
 static void after_sec_failed(struct ims_service *svc, enum ims_ipsec_reason r);
+static void sec_failed_follow(struct ims_service *svc, enum ims_reg_event ev,
+                              enum ims_ipsec_reason r);
 
 static void on_register_response(void *ud, const struct ims_sip_result *res,
                                  const struct ims_sip_msg *rsp)
@@ -268,6 +270,15 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
 
         if (!rsp)
             (void)ims_svc_ipsec_register_answer(svc, res);
+        /* A 2xx off the authentication's own set never reaches the
+         * registration: that attempt's security agreement failed. */
+        if (ims_svc_ipsec_wrong_set_2xx(svc, res)) {
+            ev = ims_reg_sec_failed(&svc->reg, status, now);
+            levels_follow(svc, &m, ev, now);
+            ims_svc_ipsec_register_answered(svc, ev, status);
+            sec_failed_follow(svc, ev, IMS_IPSEC_R_UNPROTECTED_OK);
+            return;
+        }
         ev = ims_reg_on_response(&svc->reg, &r, now);
         levels_follow(svc, &m, ev, now);
         ims_svc_ipsec_register_answered(svc, ev, status);
@@ -293,8 +304,7 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
 
             ev = ims_reg_sec_failed(&svc->reg, 401, now);
             levels_follow(svc, &m2, ev, now);
-            if (ev == IMS_REG_EV_SEC_FAILED)
-                after_sec_failed(svc, svc->ips.sec_reason);
+            sec_failed_follow(svc, ev, svc->ips.sec_reason);
             break;
         }
         send_register(svc);
@@ -339,6 +349,15 @@ static void after_sec_failed(struct ims_service *svc, enum ims_ipsec_reason r)
         send_register(svc);
 }
 
+#ifdef IMS_IPSEC_TESTING
+void ims_service_test_register_result(struct ims_service *svc,
+                                      const struct ims_sip_result *res)
+{
+    ims_sip_engine_abandon(svc->engine, on_register_response);
+    on_register_response(svc, res, NULL);
+}
+#endif
+
 void ims_svc_register_again(struct ims_service *svc, const char *why)
 {
     LOG_INF(IMS, "IMS SIP: initial registration (%s)", why);
@@ -349,6 +368,20 @@ void ims_svc_register_again(struct ims_service *svc, const char *why)
         send_register(svc);
 }
 
+/* What follows a security agreement failure the service saw: the new
+ * REGISTER (after_sec_failed), or the de-registration's end. */
+static void sec_failed_follow(struct ims_service *svc, enum ims_reg_event ev,
+                              enum ims_ipsec_reason r)
+{
+    if (ev == IMS_REG_EV_SEC_FAILED) {
+        after_sec_failed(svc, r);
+    } else if (ev == IMS_REG_EV_DEREGISTERED) {
+        LOG_INF(IMS, "IMS SIP de-registered (its re-authentication not "
+                "protected: %s)", ims_ipsec_reason_name(r));
+        ims_svc_ipsec_wipe(svc, "de-registered");
+    }
+}
+
 void ims_svc_register_sec_failed(struct ims_service *svc, int status,
                                  enum ims_ipsec_reason r)
 {
@@ -356,15 +389,15 @@ void ims_svc_register_sec_failed(struct ims_service *svc, int status,
     uint64_t now = now_ms();
     enum ims_reg_event ev;
 
-    if (svc->reg.state != IMS_REG_REGISTERING)
+    if (svc->reg.state != IMS_REG_REGISTERING && svc->reg.state != IMS_REG_REFRESHING &&
+        svc->reg.state != IMS_REG_DEREGISTERING)
         return;
     /* The REGISTER in flight, if any, ends here: nothing more of it is
      * sent, its answer awaited no more (it never reports). */
     ims_sip_engine_abandon(svc->engine, on_register_response);
     ev = ims_reg_sec_failed(&svc->reg, status, now);
     levels_follow(svc, &m, ev, now);
-    if (ev == IMS_REG_EV_SEC_FAILED)
-        after_sec_failed(svc, r);
+    sec_failed_follow(svc, ev, r);
 }
 
 static void send_register(struct ims_service *svc)

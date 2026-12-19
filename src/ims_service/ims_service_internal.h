@@ -100,6 +100,9 @@ struct ims_svc_ipsec {
     ims_ipsec_set_id rsp_set;
     bool await_expiry;
     bool icv_on_register;
+    /* The REGISTER last built answers the challenge, for its temporary
+     * set (ims_svc_ipsec_before_register). */
+    bool auth_in_flight;
     /* The Security-Verify of the authentication in progress (its 401's
      * Security-Server, mirrored), and that of the last successful one,
      * which the REGISTERs sent on its set carry (TS 24.229 §5.1.1.4.2,
@@ -443,6 +446,12 @@ void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event
  * or not registered): requests other than REGISTER are refused
  * (-EACCES). Under svc->lock (the published snapshot). */
 bool ims_svc_ipsec_unusable_locked(const struct ims_service *svc);
+/* A 2xx to the REGISTER answering the challenge that did not come on its
+ * temporary set (33203.txt:1563: a message on the incorrect SA is
+ * discarded): counted, never a registration; the caller ends the
+ * attempt as a failed security agreement. Below the engine already
+ * discards it; this holds without that. */
+bool ims_svc_ipsec_wrong_set_2xx(struct ims_service *svc, const struct ims_sip_result *res);
 /* Worker: the cur set expired while registered (an initial registration
  * is due), or the temporary set while an ignored 401 waited for it. */
 void ims_svc_register_again(struct ims_service *svc, const char *why);
@@ -461,6 +470,11 @@ bool ims_svc_ipsec_has_work_locked(const struct ims_service *svc);
  * or when it stops before fn started (fn never runs then). */
 int ims_service_test_ipsec(struct ims_service *svc, ims_service_ipsec_test_fn fn,
                            void *ud);
+/* On the worker only (from a test fn): the REGISTER in flight given up,
+ * then `res` handed to the service as the engine hands a REGISTER's end,
+ * with no message. */
+void ims_service_test_register_result(struct ims_service *svc,
+                                      const struct ims_sip_result *res);
 #endif
 
 #endif /* IMS_SERVICE_INTERNAL_H */

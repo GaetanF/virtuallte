@@ -213,6 +213,7 @@ struct ims_ipsec {
 #ifdef IMS_IPSEC_TESTING
 void (*ims_ipsec_test_on_set_expiry)(void *ud, uint64_t before, uint64_t after);
 void *ims_ipsec_test_on_set_expiry_ud;
+unsigned ims_ipsec_test_fail_installs;
 
 const struct ims_esp *ims_ipsec_test_slot(const struct ims_ipsec *ip, unsigned i)
 {
@@ -623,6 +624,13 @@ enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
     memset(s, 0, sizeof(*s));
     ims_esp_init(&s->esp, ip->cfg.rnd ? &ops : NULL);
     rc = ims_esp_install(&s->esp, &p, now_ms);
+#ifdef IMS_IPSEC_TESTING
+    if (rc == IMS_ESP_OK && ims_ipsec_test_fail_installs > 0) {
+        ims_ipsec_test_fail_installs--;
+        vlte_crypto_cleanse(&s->esp, sizeof(s->esp));
+        rc = IMS_ESP_E_CRYPTO;
+    }
+#endif
     vlte_crypto_cleanse(&p, sizeof(p));
     if (rc != IMS_ESP_OK) {
         vlte_crypto_cleanse(s, sizeof(*s));

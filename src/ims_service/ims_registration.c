@@ -1414,12 +1414,16 @@ enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE,
  * SEC_FAILED, nothing recorded, no key kept, no answer. The accept is
  * USIM_USE_IMS_SA (with_sa) only for a 401 that came over a set.
  */
-/* The security agreement judges the challenges of the initial
- * registration; a re-REGISTER's, a de-REGISTER's go on as before it (on
- * the set in use). */
+/* The security agreement judges every REGISTER's challenge: the initial
+ * registration's, and a re-authentication's on a refresh or a de-REGISTER
+ * (TS 24.229 §5.1.1.5.1, 24229a.txt:5453: "re-authenticated during
+ * subsequent reregistrations, deregistrations"; §5.1.1.6.1: a 401 to the
+ * de-REGISTER as in §5.1.1.5.1). */
 static bool sec_now(const struct ims_registration *reg)
 {
-    return reg->sec && reg->state == IMS_REG_REGISTERING;
+    return reg->sec && (reg->state == IMS_REG_REGISTERING ||
+                        reg->state == IMS_REG_REFRESHING ||
+                        reg->state == IMS_REG_DEREGISTERING);
 }
 
 /* A verdict starts: it replaces the last one's outcome and AUTS. */
@@ -1850,17 +1854,29 @@ int ims_reg_build_request(struct ims_registration *reg,
     snprintf(out->allow, sizeof(out->allow), "%s",
              reg->id.mmtel ? "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, OPTIONS"
                            : "MESSAGE");
-    /* With the security agreement, an answer to an accepted challenge of
-     * the initial registration goes only on the temporary set built for it
-     * (33203.txt:1477): any other REGISTER of the attempt gives that
-     * authentication up and starts again unprotected, with no response in
-     * it and a new Call-ID. */
+    /* With the security agreement, an answer to a challenge accepted in
+     * this attempt (auth_rounds: none answered by a 2xx yet; an ordinary
+     * refresh answers the stored one of an earlier attempt) goes only on
+     * the temporary set built for it (33203.txt:1477, :1569): any other
+     * REGISTER of the attempt gives that authentication up, with no
+     * response in it. The initial registration starts again unprotected
+     * on a new Call-ID; a refresh or a de-REGISTER goes on the set in use,
+     * the challenge dropped. */
     if (sec_now(reg) && reg->have_challenge && reg->challenge_accepted &&
-        !reg->auth_register) {
-        LOG_WRN(IMS, "IMS REGISTER: the answer to the challenge has no security "
-                "association set to go on: authentication given up, new Call-ID");
-        if (new_binding(reg) != 0)
-            return -1;
+        reg->auth_rounds > 0 && !reg->auth_register) {
+        if (reg->state == IMS_REG_REGISTERING) {
+            LOG_WRN(IMS, "IMS REGISTER: the answer to the challenge has no security "
+                    "association set to go on: authentication given up, new Call-ID");
+            if (new_binding(reg) != 0)
+                return -1;
+        } else {
+            LOG_WRN(IMS, "IMS REGISTER: the answer to the challenge has no security "
+                    "association set to go on: authentication given up");
+            reg->have_challenge = false;
+            reg->challenge_accepted = false;
+            reg->challenge_fresh = false;
+            reg->nc = 0;
+        }
     }
     /* The keys of the challenge this REGISTER answers go once it is built
      * (built or not): whoever derives the security associations from them
@@ -1961,8 +1977,11 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     int i;
 
     /* A final answer: the keys of a challenge never outlive it (taken, or
-     * wiped when its REGISTER was built). */
+     * wiped when its REGISTER was built). A de-REGISTER's 2xx learns
+     * nothing, its challenge re-authenticated or not. */
     ims_reg_wipe_aka(reg);
+    if (reg->state == IMS_REG_DEREGISTERING)
+        reg->challenge_fresh = false;
     learn_from_success(reg, rsp);
     /* A refreshed binding ends a run of network deactivations. */
     if (reg->state == IMS_REG_REFRESHING)
@@ -2158,6 +2177,24 @@ static enum ims_reg_event sec_failed(struct ims_registration *reg,
                                      const struct ims_reg_response *rsp,
                                      uint64_t now_ms)
 {
+    /* A refresh's re-authentication: the binding is not lost (the set in
+     * use is kept, 24229a.txt:5489-5490), the new REGISTER on a new
+     * Call-ID (:5467) is the initial registration that replaces it, at
+     * once, as after a refresh's 403 (:5350). Its own failures are an
+     * initial registration's. */
+    if (reg->state == IMS_REG_REFRESHING && reg->expires_at_ms > now_ms) {
+        enum ims_reg_event ev;
+
+        if (reg->sec_failures < UINT8_MAX)
+            reg->sec_failures++;
+        reg->attempt_cls = IMS_REG_CLASS_AUTHENTICATION;
+        reg->keep_binding = true;
+        ev = restart_keeping_binding(reg, now_ms);
+        LOG_WRN(IMS, "IMS re-REGISTER security agreement failed (status %d): "
+                "initial registration at once with a new Call-ID, the binding "
+                "kept meanwhile", rsp->status);
+        return ev == IMS_REG_EV_SEND ? IMS_REG_EV_SEC_FAILED : ev;
+    }
     register_loss(reg, rsp);
     reg->loss.cls = IMS_REG_CLASS_AUTHENTICATION;
     reg->loss.sec_agree = true;
@@ -2182,13 +2219,20 @@ enum ims_reg_event ims_reg_sec_failed(struct ims_registration *reg, int status,
 {
     struct ims_reg_response r;
 
-    if (reg->state != IMS_REG_REGISTERING || !reg->sec)
+    if (!reg->sec || (reg->state != IMS_REG_REGISTERING &&
+                      reg->state != IMS_REG_REFRESHING &&
+                      reg->state != IMS_REG_DEREGISTERING))
         return IMS_REG_EV_NONE;
     memset(&r, 0, sizeof(r));
     r.status = status;
     r.outcome = status ? IMS_SIP_OUTCOME_RESPONSE : IMS_SIP_OUTCOME_ABANDONED;
     ims_reg_wipe_aka(reg);
     reg->challenge_fresh = false;
+    if (reg->state == IMS_REG_DEREGISTERING) {
+        /* The de-REGISTER's answer cannot go protected: the
+         * de-registration ends here, the network expires the binding. */
+        return ims_reg_on_local_failure(reg, now_ms);
+    }
     return sec_failed(reg, &r, now_ms);
 }
 
@@ -2228,7 +2272,9 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         v = challenge_verdict(reg, list, n, &chosen);
         if (v == CHALLENGE_IGNORED)
             return IMS_REG_EV_NONE;
-        if (v == CHALLENGE_SEC_FAILED)
+        /* A de-REGISTER's: the de-registration ends below, as on any
+         * other unanswered challenge to it. */
+        if (v == CHALLENGE_SEC_FAILED && !deregistering)
             return sec_failed(reg, rsp, now_ms);
         if (v == CHALLENGE_INVALID &&
             ++reg->invalid_challenges <= IMS_REG_MAX_INVALID_CHALLENGES) {

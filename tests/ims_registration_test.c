@@ -6454,9 +6454,13 @@ static void test_same_material_new_spi_refused(void)
     printf("test_same_material_new_spi_refused: ok\n");
 }
 
-/* The agreement judges the initial registration's challenges only; a
- * re-REGISTER's is answered as before it, the accept with_sa. */
-static void test_refresh_challenge_not_judged(void)
+/*
+ * A refresh's challenge is a re-authentication: judged as the initial
+ * registration's (TS 24.229 §5.1.1.5.1, 24229a.txt:5453), its RAND asked
+ * as a retransmission first, accepted USIM_USE_IMS_SA when it came on the
+ * set in use.
+ */
+static void test_refresh_challenge_judged(void)
 {
     struct ims_registration reg;
     struct ims_usim_fake f;
@@ -6464,18 +6468,197 @@ static void test_refresh_challenge_not_judged(void)
     struct fake_sec fs = { 0 };
     struct ims_reg_response r = challenge(true), ok = response(200, 3600);
     struct ims_reg_request req;
+    unsigned asks;
 
     fake_init_permissive(&f);
     start_sec(&reg, &f, &ops, &fs);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    reg.auth_register = true;
     assert(ims_reg_build_request(&reg, &req) == 0);
     assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
+    asks = fs.retransmit_asks;
+    make_nonce_vector(1, false, r.challenge.nonce);
     r.on_sa = true;                     /* the refresh's 401, on cur */
     assert(ims_reg_on_response(&reg, &r, reg.refresh_at_ms) == IMS_REG_EV_SEND);
-    assert(fs.judges == 1 && f.accepts == 2 && f.accepts_with_sa == 1);
-    printf("test_refresh_challenge_not_judged: ok\n");
+    assert(fs.judges == 2 && fs.retransmit_asks == asks + 1);
+    assert(f.accepts == 2 && f.accepts_with_sa == 1);
+    printf("test_refresh_challenge_judged: ok\n");
+}
+
+/* Registered over the agreement (its challenge answered for the temporary
+ * set, the 200 taken), then the refresh sent. */
+static void sec_registered_refreshing(struct ims_registration *reg, struct ims_usim_fake *f,
+                                      struct ims_usim_ops *ops, struct fake_sec *fs)
+{
+    struct ims_reg_response r = challenge(true), ok = response(200, 3600);
+    struct ims_reg_request req;
+
+    fake_init_permissive(f);
+    start_sec(reg, f, ops, fs);
+    assert(ims_reg_on_response(reg, &r, 0) == IMS_REG_EV_SEND);
+    reg->auth_register = true;
+    assert(ims_reg_build_request(reg, &req) == 0);
+    assert(ims_reg_on_response(reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_tick(reg, reg->refresh_at_ms) == IMS_REG_EV_SEND);
+}
+
+/* An ordinary refresh answers the stored challenge of the last
+ * authentication, on the same Call-ID: not an answer that needs a
+ * temporary set (none was accepted in this attempt). */
+static void test_refresh_answers_stored_challenge(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_request req;
+    char call_id[sizeof(reg.call_id)];
+
+    sec_registered_refreshing(&reg, &f, &ops, &fs);
+    snprintf(call_id, sizeof(call_id), "%s", reg.call_id);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strstr(req.authorization, "response=\"\"") && !req.req.auth_register);
+    assert(!strcmp(call_id, reg.call_id) && reg.have_challenge);
+    printf("test_refresh_answers_stored_challenge: ok\n");
+}
+
+/*
+ * A refresh's accepted challenge is answered only for its temporary set
+ * (33203.txt:1569: SM7 on the new SA): any other build gives the
+ * authentication up, no response in it, on the same Call-ID (the
+ * refresh goes on the set in use). With auth_register: the answer.
+ */
+static void test_reauth_answer_built_only_for_the_temporary_set(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true);
+    struct ims_reg_request req;
+    char call_id[sizeof(reg.call_id)];
+    uint64_t t;
+
+    sec_registered_refreshing(&reg, &f, &ops, &fs);
+    t = reg.refresh_at_ms;
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    snprintf(call_id, sizeof(call_id), "%s", reg.call_id);
+    make_nonce_vector(1, false, r.challenge.nonce);
+    r.on_sa = true;
+    assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REFRESHING && !reg.auth_register);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "response=\"\"") && !req.req.auth_register);
+    assert(!strcmp(call_id, reg.call_id) && !reg.have_challenge);
+    make_nonce_vector(2, false, r.challenge.nonce);
+    assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_SEND);
+    reg.auth_register = true;
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strstr(req.authorization, "response=\"\"") && req.req.auth_register);
+    assert(!strcmp(call_id, reg.call_id));
+    printf("test_reauth_answer_built_only_for_the_temporary_set: ok\n");
+}
+
+/*
+ * A refresh's re-authentication refused by the security agreement: a new
+ * REGISTER on a new Call-ID at once (24229a.txt:5467), the initial
+ * registration that replaces the binding, which is kept meanwhile (the
+ * set in use kept, :5489-5490): still registered, nothing counted,
+ * nothing accepted.
+ */
+static void test_refresh_sec_failed_keeps_binding(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true);
+    struct ims_reg_request req;
+    char call_id[sizeof(reg.call_id)];
+    uint32_t binding;
+    uint64_t t;
+
+    sec_registered_refreshing(&reg, &f, &ops, &fs);
+    t = reg.refresh_at_ms;
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    snprintf(call_id, sizeof(call_id), "%s", reg.call_id);
+    binding = reg.binding;
+    fs.judge_rc = -1;
+    make_nonce_vector(1, false, r.challenge.nonce);
+    r.on_sa = true;
+    assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_SEC_FAILED);
+    assert(reg.state == IMS_REG_REGISTERING && reg.keep_binding && ims_reg_is_registered(&reg));
+    assert(reg.failures == 0 && reg.binding == binding + 1 && f.accepts == 1);
+    assert(strcmp(call_id, reg.call_id) && !reg.have_challenge);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "response=\"\"") && !req.req.auth_register);
+    /* The service's own (the temporary set expired unanswered, ...): the
+     * same on a refresh. */
+    fs.judge_rc = 0;
+    sec_registered_refreshing(&reg, &f, &ops, &fs);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_sec_failed(&reg, 0, reg.refresh_at_ms) == IMS_REG_EV_SEC_FAILED);
+    assert(reg.state == IMS_REG_REGISTERING && reg.keep_binding && reg.failures == 0);
+    printf("test_refresh_sec_failed_keeps_binding: ok\n");
+}
+
+/*
+ * A de-REGISTER's challenge refused by the security agreement, or its
+ * answer unable to go protected: the de-registration ends (the network
+ * expires the binding), nothing accepted.
+ */
+static void test_dereg_sec_failed_ends(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true);
+    struct ims_reg_request req;
+
+    sec_registered_refreshing(&reg, &f, &ops, &fs);
+    assert(ims_reg_stop(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    fs.judge_rc = -1;
+    make_nonce_vector(1, false, r.challenge.nonce);
+    r.on_sa = true;
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_DEREGISTERED);
+    assert(reg.state == IMS_REG_IDLE && f.accepts == 1);
+    fs.judge_rc = 0;
+    sec_registered_refreshing(&reg, &f, &ops, &fs);
+    assert(ims_reg_stop(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_sec_failed(&reg, 0, 0) == IMS_REG_EV_DEREGISTERED);
+    assert(reg.state == IMS_REG_IDLE);
+    printf("test_dereg_sec_failed_ends: ok\n");
+}
+
+/* A de-REGISTER re-authenticated over the agreement: its protected 2xx
+ * learns nothing (AKAv2 is learned from a registration's 2xx only). */
+static void test_dereg_reauth_2xx_never_learns(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_sip_challenge ch[1] = { ch_of(AKAV2, NULL) };
+    struct ims_reg_response r = challenges401(ch, 1), dereg = response(200, 0);
+    struct ims_reg_request req;
+
+    sec_registered_refreshing(&reg, &f, &ops, &fs);
+    assert(ims_reg_stop(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    r.on_sa = true;
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV2 && fs.judges == 2);
+    reg.auth_register = true;
+    assert(ims_reg_build_request(&reg, &req) == 0 && req.req.auth_register);
+    dereg.sa_protected = true;
+    assert(ims_reg_on_response(&reg, &dereg, 0) == IMS_REG_EV_DEREGISTERED);
+    assert(f.n_learned == 0 && !strchr(f.calls, FAKE_LEARN));
+    printf("test_dereg_reauth_2xx_never_learns: ok\n");
 }
 
 /* Without the agreement (ipsec = disabled): USIM_USE_IMS, never with_sa. */
@@ -6604,7 +6787,12 @@ int main(void)
     test_mac_failure_not_judged();
     test_ims_retransmit_resets_nothing();
     test_same_material_new_spi_refused();
-    test_refresh_challenge_not_judged();
+    test_refresh_challenge_judged();
+    test_refresh_answers_stored_challenge();
+    test_reauth_answer_built_only_for_the_temporary_set();
+    test_refresh_sec_failed_keeps_binding();
+    test_dereg_sec_failed_ends();
+    test_dereg_reauth_2xx_never_learns();
     test_accept_without_sa_when_disabled();
     test_dereg_2xx_never_learns_akav2();
     test_with_sa_only_for_401_on_a_set();
