@@ -269,8 +269,8 @@ static enum ims_sms_result sms_result(struct ims_service *svc, uint32_t ref, uns
 
 /*
  * A set alive when the initial registration starts: its REGISTER goes on
- * cur (24229a.txt:5021, :5190-5191; 33203.txt:1563-1567), not in
- * plaintext; the sent-by of its Via is port_us.
+ * cur (24229a.txt:5021; 33203.txt:1567), not in plaintext; the sent-by
+ * of its Via is port_us (24229a.txt:5178).
  */
 static void test_initial_register_on_live_set(void)
 {
@@ -531,7 +531,7 @@ static void test_required_plain_401_accepted_in_offered(void)
     assert(ipinfo(svc).status.state == IMS_IPSEC_OFFERED);
     peer_activate(&peer);
     assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == -1);
-    /* The initial REGISTER: no response (24229a.txt:5066, an empty one). */
+    /* The initial REGISTER: an empty response (24229a.txt:5174). */
     assert(sip_hdr(m.text, "Authorization", auth, sizeof(auth)) != 0 ||
            strstr(auth, "response=\"\""));
     assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
@@ -936,7 +936,7 @@ static void test_pcscf_change_wipes_sets(void)
 }
 
 /*
- * The initial REGISTER on a live set (sent on it, 24229a.txt:5190) meets
+ * The initial REGISTER on a live set (sent on it, 24229a.txt:5021) meets
  * Timer F: the flow
  * failed with its sets, and the REGISTER sent at once after is the
  * bootstrap, its Via on the plain port: never a new transaction on the

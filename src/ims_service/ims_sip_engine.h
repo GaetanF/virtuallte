@@ -299,7 +299,7 @@ int ims_sip_engine_rx(struct ims_sip_engine *eng,
  *
  * port_us 0: unprotected, the bytes are those of an engine without it.
  * Otherwise the Via sent-by of the requests built from now on carries
- * port_us (24229a.txt:5190-5191); the Contact is the caller's (the
+ * port_us (24229a.txt:5178); the Contact is the caller's (the
  * registration builds it). Each transaction then carries a tag: a client
  * transaction takes ops->pick() when it first sends, a server transaction
  * the tag of the datagram that created it (ims_sip_engine_rx_inner(); 0
