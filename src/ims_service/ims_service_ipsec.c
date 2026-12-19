@@ -28,9 +28,11 @@
  */
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "../common/log.h"
+#include "../common/secure_zero.h"
 #include "ims_ip.h"
 #include "ims_ipsec.h"
 #include "ims_service_internal.h"
@@ -338,6 +340,179 @@ void ims_svc_ipsec_sec_failed(struct ims_service *svc, enum ims_ipsec_reason r)
     ims_svc_ipsec_after(svc);
 }
 
+/* The SPIs, ports and suite of a set, for the INFO lines (never keys). */
+static void log_set(const char *what, const struct ims_ipsec_status *st,
+                    ims_ipsec_set_id id)
+{
+    for (unsigned i = 0; i < st->n_sets; i++) {
+        const struct ims_ipsec_set_status *t = &st->sets[i];
+
+        if (t->id != id)
+            continue;
+        LOG_INF(IMS, "IMS IPsec: %s set %u (%s): spi_uc %u spi_us %u spi_pc %u "
+                "spi_ps %u, port_uc %u port_us %u port_pc %u port_ps %u", what, t->id,
+                ims_sec_suite_name(t->suite), t->spi_uc, t->spi_us, t->spi_pc,
+                t->spi_ps, t->port_uc, t->port_us, t->port_pc, t->port_ps);
+    }
+}
+
+/* Integrity check failures on the temporary set of the REGISTER that
+ * answered the challenge. */
+static bool auth_set_icv(const struct ims_svc_ipsec *x)
+{
+    struct ims_ipsec_status st;
+
+    if (!x->auth_set)
+        return false;
+    ims_ipsec_get_status(x->ip, &st);
+    for (unsigned i = 0; i < st.n_sets; i++)
+        if (st.sets[i].id == x->auth_set && st.sets[i].c.icv_fail > 0)
+            return true;
+    return false;
+}
+
+/* The REGISTER whose final answer is being handled came on the
+ * temporary set: its transaction is over (the reference it holds
+ * would only be released at TERMINATED, after the set went). */
+static void release_auth_txn(struct ims_service *svc)
+{
+    struct ims_svc_ipsec *x = &svc->ips;
+    ims_ipsec_set_id next = set_in_role(x->ip, IMS_IPSEC_ROLE_NEXT);
+
+    if (next && x->rsp_set == next) {
+        ims_ipsec_txn_ref(x->ip, next, -1);
+        x->rsp_set = 0;
+    }
+}
+
+int ims_svc_ipsec_challenged(struct ims_service *svc)
+{
+    struct ims_svc_ipsec *x = &svc->ips;
+    struct ims_registration *reg = &svc->reg;
+    struct ims_ipsec_status st;
+    uint8_t ck[16], ik[16], rand[16];
+    char verify[IMS_SECAGREE_HDR_MAX];
+    enum ims_ipsec_reason r;
+
+    if (!x->ip || reg->state != IMS_REG_REGISTERING)
+        return 0;
+    x->await_expiry = false;
+    release_auth_txn(svc);
+    if (ims_reg_take_aka_keys(reg, ck, ik, rand) != 0) {
+        /* Answered as invalid (MAC, SQN): no temporary set, an earlier
+         * one deleted (24229a.txt:5493-5499); the answer offers anew. */
+        if (set_in_role(x->ip, IMS_IPSEC_ROLE_NEXT)) {
+            ims_ipsec_on_reauth_failed(x->ip);
+            ims_svc_ipsec_after(svc);
+        }
+        x->auth_set = 0;
+        return 0;
+    }
+    r = ims_ipsec_on_challenge(x->ip, x->srv, x->n_srv > 0 ? (size_t)x->n_srv : 0, ck, ik,
+                               rand, ims_service_now_ms(), verify, sizeof(verify),
+                               x->verdicts, IMS_SECAGREE_MAX_MECH, &x->n_verdicts);
+    secure_zero(ck, sizeof(ck));
+    secure_zero(ik, sizeof(ik));
+    secure_zero(rand, sizeof(rand));
+    if (r != IMS_IPSEC_R_NONE) {
+        x->sec_reason = r;
+        x->auth_set = 0;
+        LOG_ERR(IMS, "IMS IPsec: temporary security associations not set up (%s)",
+                ims_ipsec_reason_name(r));
+        ims_svc_ipsec_after(svc);
+        return -1;
+    }
+    x->auth_set = set_in_role(x->ip, IMS_IPSEC_ROLE_NEXT);
+    snprintf(reg->sec_verify, sizeof(reg->sec_verify), "%s", verify);
+    reg->auth_register = true;
+    ims_ipsec_get_status(x->ip, &st);
+    log_set("temporary", &st, x->auth_set);
+    ims_svc_ipsec_after(svc);
+    return 0;
+}
+
+bool ims_svc_ipsec_register_answer(struct ims_service *svc,
+                                   const struct ims_sip_result *res)
+{
+    struct ims_svc_ipsec *x = &svc->ips;
+
+    x->rsp_set = res ? res->set : 0;
+    return x->ip && x->auth_set && x->rsp_set == x->auth_set &&
+           res->status >= 200 && res->status < 300;
+}
+
+void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event ev,
+                                     int status)
+{
+    struct ims_svc_ipsec *x = &svc->ips;
+    struct ims_ipsec_status st;
+
+    if (!x->ip)
+        return;
+    /* The USIM state could not record the challenge: nothing installed,
+     * nothing answered; the attempt failed for that (no set in use to
+     * keep). */
+    if (ev == IMS_REG_EV_FAILED && status == 401 &&
+        (svc->reg.auth_fail == IMS_REG_AUTH_STATE_IO ||
+         svc->reg.auth_fail == IMS_REG_AUTH_NO_STATE) &&
+        !set_in_role(x->ip, IMS_IPSEC_ROLE_CUR)) {
+        release_auth_txn(svc);
+        x->auth_set = 0;
+        ims_ipsec_fail(x->ip, IMS_IPSEC_R_STATE_IO);
+        ims_svc_ipsec_after(svc);
+        return;
+    }
+    if (ev == IMS_REG_EV_REGISTERED) {
+        if (x->auth_set && x->rsp_set == x->auth_set) {
+            /* The 200 over the temporary set: it becomes cur, its lifetime
+             * the registration's (24229a.txt:5484-5485). */
+            release_auth_txn(svc);
+            ims_ipsec_on_registered(x->ip, svc->reg.granted_expires, ims_service_now_ms());
+            ims_ipsec_get_status(x->ip, &st);
+            log_set("established", &st, x->auth_set);
+        } else {
+            ims_ipsec_on_refresh_ok(x->ip, svc->reg.granted_expires, ims_service_now_ms());
+        }
+        x->auth_set = 0;
+        x->await_expiry = false;
+        ims_svc_ipsec_after(svc);
+        return;
+    }
+    if (ev == IMS_REG_EV_NONE && status == 401 && x->auth_set &&
+        svc->reg.state == IMS_REG_REGISTERING) {
+        /* A 401 ignored as a retransmission of the one answered: nothing
+         * more is sent, the temporary set's expiry ends the attempt. */
+        x->await_expiry = true;
+        return;
+    }
+    if (!x->auth_set || (ev == IMS_REG_EV_SEND && status == 401))
+        return;
+    /* Any other end of the REGISTER that answered the challenge: the
+     * temporary set is deleted, cur kept (33203.txt:1577; 24229a.txt:
+     * 5489-5490). The registration handled the answer itself. Unanswered
+     * while protected packets failed their integrity check on the set:
+     * that is the reason, kept past the flow's wipe. */
+    if (status == 0 && auth_set_icv(x))
+        x->icv_on_register = true;
+    release_auth_txn(svc);
+    if (set_in_role(x->ip, IMS_IPSEC_ROLE_NEXT) == x->auth_set) {
+        ims_ipsec_on_reauth_failed(x->ip);
+        ims_svc_ipsec_after(svc);
+    }
+    x->auth_set = 0;
+    x->await_expiry = false;
+}
+
+bool ims_svc_ipsec_unusable_locked(const struct ims_service *svc)
+{
+    if (!svc->ips.required)
+        return false;
+    for (unsigned i = 0; i < svc->ipsec_info.status.n_sets; i++)
+        if (svc->ipsec_info.status.sets[i].role == IMS_IPSEC_ROLE_CUR)
+            return false;
+    return true;
+}
+
 void ims_svc_ipsec_follow_registration(struct ims_service *svc)
 {
     if (!svc->ips.ip || svc->reg.flows_failed == svc->ips.seen_flows_failed)
@@ -349,8 +524,24 @@ void ims_svc_ipsec_follow_registration(struct ims_service *svc)
      * losses seen on a request other than the REGISTER too (a MESSAGE or
      * SUBSCRIBE that timed out, ims_reg_invalidate): the associations are
      * no longer active (24229a.txt:5025). */
-    if (ims_ipsec_installed(svc->ips.ip) > 0)
+    if (ims_ipsec_installed(svc->ips.ip) > 0 || svc->ips.icv_on_register) {
+        /* The REGISTER answering the challenge went unanswered while
+         * protected packets failed their integrity check on its set: the
+         * reason is that (TS 33.203 §7.1), not a lost flow alone. */
+        bool icv = svc->ips.icv_on_register || auth_set_icv(&svc->ips);
+
+        svc->ips.icv_on_register = false;
+        svc->ips.auth_set = 0;
+        svc->ips.await_expiry = false;
         ims_svc_ipsec_wipe(svc, "flow failed");
+        if (icv) {
+            LOG_WRN(IMS, "IMS IPsec: integrity check failures on the REGISTER's "
+                    "temporary security associations (%s)",
+                    ims_ipsec_reason_name(IMS_IPSEC_R_ICV_ON_REGISTER));
+            ims_ipsec_fail(svc->ips.ip, IMS_IPSEC_R_ICV_ON_REGISTER);
+            ims_svc_ipsec_after(svc);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -644,6 +835,31 @@ int ims_service_test_ipsec(struct ims_service *svc, ims_service_ipsec_test_fn fn
 }
 #endif
 
+/* The sets' expiry (33203.txt:1583), and what the registration does then. */
+static void ims_svc_ipsec_tick(struct ims_service *svc, uint64_t now)
+{
+    struct ims_svc_ipsec *x = &svc->ips;
+    ims_ipsec_set_id cur = set_in_role(x->ip, IMS_IPSEC_ROLE_CUR);
+
+    ims_ipsec_tick(x->ip, now);
+    ims_svc_ipsec_after(svc);
+    if (x->auth_set && !ims_ipsec_set_alive(x->ip, x->auth_set)) {
+        bool waited = x->await_expiry;
+
+        /* No 200 within the temporary set's lifetime: the registration
+         * failed, the set deleted, the old one kept (24229a.txt:5489). */
+        x->auth_set = 0;
+        x->await_expiry = false;
+        if (waited)
+            ims_svc_register_sec_failed(svc, 0, IMS_IPSEC_R_TEMP_EXPIRED);
+    }
+    /* The set in use expired while the registration stands on it: no
+     * request can be protected any more; an initial registration. */
+    if (cur && !ims_ipsec_set_alive(x->ip, cur) && !set_in_role(x->ip, IMS_IPSEC_ROLE_CUR) &&
+        (svc->reg.state == IMS_REG_REGISTERED || svc->reg.state == IMS_REG_REFRESHING))
+        ims_svc_register_again(svc, "security associations expired");
+}
+
 void ims_svc_ipsec_cycle(struct ims_service *svc)
 {
     uint64_t now;
@@ -656,8 +872,7 @@ void ims_svc_ipsec_cycle(struct ims_service *svc)
     ims_svc_ipsec_follow_registration(svc);
     now = ims_service_now_ms();
     if (ims_ipsec_next_deadline(svc->ips.ip) <= now) {
-        ims_ipsec_tick(svc->ips.ip, now);
-        ims_svc_ipsec_after(svc);
+        ims_svc_ipsec_tick(svc, now);
     }
     if (svc->ips.sweep_due) {
         unsigned n;

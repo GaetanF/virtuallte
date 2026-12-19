@@ -91,6 +91,15 @@ struct ims_svc_ipsec {
     size_t n_verdicts;
     enum ims_ipsec_reason sec_reason;
     struct ims_reg_sec_ops sec_ops;
+    /* The temporary set the registration's own 401 installed (0: none),
+     * the set the REGISTER answer being handled came on, a 401 ignored as
+     * a retransmission (the attempt then waits for the set's expiry), and
+     * integrity check failures seen on the temporary set when the REGISTER
+ * answering the challenge went unanswered. */
+    ims_ipsec_set_id auth_set;
+    ims_ipsec_set_id rsp_set;
+    bool await_expiry;
+    bool icv_on_register;
 
 #ifdef IMS_IPSEC_TESTING
     /* --- under svc->lock --- */
@@ -398,6 +407,39 @@ void ims_svc_ipsec_sec_failed(struct ims_service *svc, enum ims_ipsec_reason r);
  * callbacks. */
 void ims_svc_register_sec_failed(struct ims_service *svc, int status,
                                  enum ims_ipsec_reason r);
+/*
+ * The registration judged its 401 valid (IMS_REG_EV_SEND with the keys):
+ * the temporary set installed from the 401's Security-Server and the keys
+ * (wiped at once), the REGISTER answering it marked for that set with the
+ * Security-Verify (TS 24.229 §5.1.1.5.1, 24229a.txt:5468-5481). An invalid
+ * one (MAC, SQN): no temporary set, an earlier one deleted
+ * (24229a.txt:5493-5499). -1: the set could not be installed (sec_reason
+ * says why): the security agreement failed.
+ */
+int ims_svc_ipsec_challenged(struct ims_service *svc);
+/*
+ * Before the registration handles a REGISTER's final answer: the set it
+ * came on (rsp_set) and whether it is the 200 of the REGISTER answering
+ * the challenge over its temporary set (sa_protected).
+ */
+bool ims_svc_ipsec_register_answer(struct ims_service *svc,
+                                   const struct ims_sip_result *res);
+/*
+ * After it (ev its event, status the answer's): on the 200 over the
+ * temporary set, the set established (TS 33.203 §7.4, 33203.txt:1573); on
+ * any other end of the REGISTER that answered the challenge, the temporary
+ * set deleted (33203.txt:1577); a 401 ignored as a retransmission waits
+ * for the set's expiry (24229a.txt:5489).
+ */
+void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event ev,
+                                     int status);
+/* The registration no longer stands on IPsec in `required` (no cur set,
+ * or not registered): requests other than REGISTER are refused
+ * (-EACCES). Under svc->lock (the published snapshot). */
+bool ims_svc_ipsec_unusable_locked(const struct ims_service *svc);
+/* Worker: the cur set expired while registered (an initial registration
+ * is due), or the temporary set while an ignored 401 waited for it. */
+void ims_svc_register_again(struct ims_service *svc, const char *why);
 /* After any change of the sets (on_challenge, on_registered...): the
  * engine's port_us and tags, the transactions to stop, the snapshot. */
 void ims_svc_ipsec_after(struct ims_service *svc);

@@ -233,6 +233,9 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
         r.has_retry_after = ims_sip_msg_retry_after(rsp, &r.retry_after_s);
         if (status == 401)
             ims_svc_ipsec_on_401(svc, rsp);
+        /* The 200 of the REGISTER answering the challenge, over its
+         * temporary set: protected (AKAv2 is learned only then). */
+        r.sa_protected = ims_svc_ipsec_register_answer(svc, res);
         if (status == 423)
             r.has_min_expires = ims_sip_msg_min_expires(rsp, &r.min_expires);
         char pau[IMS_SIP_HDR_MAX];
@@ -257,8 +260,11 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
         struct reg_mark m = reg_mark(&svc->reg);
         uint64_t now = now_ms();
 
+        if (!rsp)
+            (void)ims_svc_ipsec_register_answer(svc, res);
         ev = ims_reg_on_response(&svc->reg, &r, now);
         levels_follow(svc, &m, ev, now);
+        ims_svc_ipsec_register_answered(svc, ev, status);
         /* What the reg event subscription waited for (its holds). */
         if (ev == IMS_REG_EV_REGISTERED)
             ims_regsub_on_registered(&svc->sub, ims_reg_binding(&svc->reg),
@@ -273,7 +279,18 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
             LOG_INF(IMS, "IMS SIP REGISTER challenged (%s)",
                     svc->reg.challenge.algorithm);
         /* Otherwise the initial registration after a refresh's 403, 408,
-         * 500 or 504, logged by the registration. */
+         * 500 or 504, logged by the registration. With IPsec, a valid
+         * challenge sets up the temporary set the answer goes on. */
+        if (status == 401 && ims_svc_ipsec_challenged(svc) != 0) {
+            struct reg_mark m2 = reg_mark(&svc->reg);
+            uint64_t now = now_ms();
+
+            ev = ims_reg_sec_failed(&svc->reg, 401, now);
+            levels_follow(svc, &m2, ev, now);
+            if (ev == IMS_REG_EV_SEC_FAILED)
+                after_sec_failed(svc, svc->ips.sec_reason);
+            break;
+        }
         send_register(svc);
         break;
     case IMS_REG_EV_REGISTERED:
@@ -313,6 +330,16 @@ static void after_sec_failed(struct ims_service *svc, enum ims_ipsec_reason r)
 {
     ims_svc_ipsec_sec_failed(svc, r);
     if (svc->reg.state == IMS_REG_REGISTERING)
+        send_register(svc);
+}
+
+void ims_svc_register_again(struct ims_service *svc, const char *why)
+{
+    LOG_INF(IMS, "IMS SIP: initial registration (%s)", why);
+    if (svc->reg.state == IMS_REG_REGISTERING || svc->reg.state == IMS_REG_REFRESHING)
+        ims_sip_engine_abandon(svc->engine, on_register_response);
+    if (ims_reg_restart(&svc->reg, svc->bound.ipv4, IMS_SIP_LOCAL_PORT, now_ms()) ==
+        IMS_REG_EV_SEND)
         send_register(svc);
 }
 

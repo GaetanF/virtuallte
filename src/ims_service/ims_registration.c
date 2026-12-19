@@ -1241,6 +1241,9 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
     reg->due = false;
     reg->rereg_in_flight = false;
     ims_reg_wipe_aka(reg);
+    /* The attempt that answered a challenge ends without its REGISTER's
+     * 2xx: the de-REGISTER's learns nothing from it. */
+    reg->challenge_fresh = false;
     /* The binding kept for its replacement is still the one in use: it is
      * removed too. Expires 0 removes a contact's binding whatever the
      * Call-ID (RFC 3261 §10.3, rfc3261.txt:3647-3653): the current one is
@@ -2416,8 +2419,9 @@ enum ims_reg_event ims_reg_on_local_failure(struct ims_registration *reg,
                                             uint64_t now_ms)
 {
     /* The REGISTER was built (its keys gone then); nothing of an AKA is
-     * kept for the next try. */
+     * kept for the next try, nor learned from a later 2xx. */
     ims_reg_wipe_aka(reg);
+    reg->challenge_fresh = false;
     switch (reg->state) {
     case IMS_REG_REFRESHING:
         /* The binding stays valid: the refresh is due again after the

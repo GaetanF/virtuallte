@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "../src/common/log.h"
+#include "../src/common/secure_zero.h"
 #include "../src/ims_service/ims_alt_service.h"
 #include "../src/ims_service/ims_registration.h"
 #include "../src/ims_service/ims_sms.h"
@@ -6263,9 +6264,274 @@ static void test_sec_agree_headers_built(void)
     printf("test_sec_agree_headers_built: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* the security agreement's inputs to the verdict (ipsec = required)        */
+/* ------------------------------------------------------------------------ */
+
+/* The IPsec side, faked: its calls go into the USIM fake's log ('r' for a
+ * retransmission check that said yes, 'j' for a judgement), so that the
+ * order of check, judgement and accept reads in one string. */
+struct fake_sec {
+    struct ims_usim_fake *f;
+    int judge_rc;
+    bool have_temp;
+    uint8_t temp_rand[16];
+    unsigned judges, retransmit_asks;
+};
+
+static bool fs_retransmit(void *u, const uint8_t rand[16])
+{
+    struct fake_sec *fs = u;
+
+    fs->retransmit_asks++;
+    if (fs->have_temp && !memcmp(rand, fs->temp_rand, 16)) {
+        fake_log(fs->f, 'r', 0);
+        return true;
+    }
+    return false;
+}
+
+static int fs_judge(void *u, const uint8_t rand[16])
+{
+    struct fake_sec *fs = u;
+
+    (void)rand;
+    fs->judges++;
+    fake_log(fs->f, 'j', fs->judge_rc);
+    return fs->judge_rc;
+}
+
+static struct ims_reg_sec_ops g_fs_ops;
+
+/* start_pol() with the security agreement. */
+static void start_sec(struct ims_registration *reg, struct ims_usim_fake *f,
+                      struct ims_usim_ops *ops, struct fake_sec *fs)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_reg_request req;
+
+    ims_reg_init(reg, &id);
+    *ops = fake_ops(f);
+    ims_reg_set_usim(reg, ops);
+    fs->f = f;
+    g_fs_ops = (struct ims_reg_sec_ops){ fs_retransmit, fs_judge, fs };
+    ims_reg_set_sec(reg, &g_fs_ops);
+    assert(ims_reg_start(reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(reg, &req) == 0);
+}
+
+/*
+ * The order with the agreement (the install part of test_ims_sequence_order): MAC, the USIM state's check, the
+ * Security-Server judged, then the durable accept (with_sa), the keys for
+ * the temporary set only after it (the service installs from them).
+ */
+static void test_ims_sequence_order_install(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true);
+    uint8_t ck[16], ik[16], rand[16];
+
+    fake_init_permissive(&f);
+    start_sec(&reg, &f, &ops, &fs);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(!strcmp(f.calls, "cja"));
+    assert(f.accepts == 1 && f.accepts_with_sa == 1);
+    assert(ims_reg_take_aka_keys(&reg, ck, ik, rand) == 0);
+    assert(!memcmp(ck, TS1_CK, 16) && !memcmp(ik, TS1_IK, 16) && !memcmp(rand, RAND, 16));
+    printf("test_ims_sequence_order_install: ok\n");
+}
+
+/* The Security-Server refused: checked, never recorded, no keys; a new
+ * Call-ID at once (24229a.txt:5467). */
+static void test_sec_refused_not_accepted(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { .judge_rc = -1 };
+    struct ims_reg_response r = challenge(true);
+    struct ims_reg_request req;
+    char call_id[sizeof(reg.call_id)];
+
+    fake_init_permissive(&f);
+    start_sec(&reg, &f, &ops, &fs);
+    snprintf(call_id, sizeof(call_id), "%s", reg.call_id);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEC_FAILED);
+    assert(!strcmp(f.calls, "cj") && f.accepts == 0);
+    assert(!reg.aka.valid && reg.auth_fail == IMS_REG_AUTH_SECAGREE);
+    assert(reg.state == IMS_REG_REGISTERING && strcmp(call_id, reg.call_id));
+    assert(reg.failures == 0 && reg.loss.sec_agree &&
+           reg.loss.cls == IMS_REG_CLASS_AUTHENTICATION);
+    assert(ims_reg_build_request(&reg, &req) == 0 && reg.cseq == 1);
+    /* The second in a row: counted, the retry delay. */
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEC_FAILED);
+    assert(reg.state == IMS_REG_BACKOFF && reg.failures == 1 && f.accepts == 0);
+    printf("test_sec_refused_not_accepted: ok\n");
+}
+
+/* A MAC failure is the MAC's path: the Security-Server not judged. */
+static void test_mac_failure_not_judged(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { .judge_rc = -1 };
+    struct ims_reg_response r = challenge(true);
+
+    fake_init_permissive(&f);
+    start_sec(&reg, &f, &ops, &fs);
+    make_nonce_vector(0, true, r.challenge.nonce);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(f.calls[0] == '\0' && fs.judges == 0 && reg.auth_fail == IMS_REG_AUTH_MAC);
+    printf("test_mac_failure_not_judged: ok\n");
+}
+
+/*
+ * The 401 again, its RAND the temporary set's, as the answer to the
+ * REGISTER answering it: nothing checked, judged, recorded or reset,
+ * nothing answered (TS 33.203 §7.1: no SA set up again).
+ */
+static void test_ims_retransmit_resets_nothing(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true);
+    struct ims_reg_request req;
+    struct ims_registration before;
+
+    fake_init_permissive(&f);
+    start_sec(&reg, &f, &ops, &fs);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    memcpy(fs.temp_rand, RAND, 16);
+    fs.have_temp = true;
+    reg.auth_register = true;
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    before = reg;
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_NONE);
+    assert(!strcmp(f.calls, "cjar") && fs.judges == 1 && f.accepts == 1);
+    assert(reg.state == before.state && reg.cseq == before.cseq &&
+           !strcmp(reg.call_id, before.call_id) && reg.nc == before.nc);
+    assert(reg.have_challenge && reg.challenge_accepted && reg.auth_rounds == 1);
+    assert(reg.auth_fail == before.auth_fail && reg.resync == before.resync &&
+           reg.invalid_challenges == before.invalid_challenges);
+    assert(reg.failures == 0 && reg.sec_retransmits == 1);
+    secure_zero(&before, sizeof(before));
+    printf("test_ims_retransmit_resets_nothing: ok\n");
+}
+
+/* The 401 of a registration already made, replayed (same RAND and AUTN)
+ * with another Security-Server: the USIM state refuses it (RAND seen),
+ * nothing judged, recorded or installed. */
+static void test_same_material_new_spi_refused(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true), ok = response(200, 3600);
+    struct ims_reg_request req;
+
+    seq_usim(&f, &ops);
+    start_sec(&reg, &f, &ops, &fs);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(!strcmp(f.calls, "cja"));
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_restart(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    /* Refused as a stale SQN (AUTS) or a RAND seen: either way never
+     * judged, recorded or keyed. */
+    (void)ims_reg_on_response(&reg, &r, 0);
+    assert(reg.auth_fail == IMS_REG_AUTH_SQN || reg.auth_fail == IMS_REG_AUTH_RAND_SEEN);
+    assert(fs.judges == 1 && f.accepts == 1 && !reg.aka.valid);
+    assert(f.calls[strlen(f.calls) - 1] == 'c');
+    printf("test_same_material_new_spi_refused: ok\n");
+}
+
+/* The agreement judges the initial registration's challenges only; a
+ * re-REGISTER's is answered as before it, the accept with_sa. */
+static void test_refresh_challenge_not_judged(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true), ok = response(200, 3600);
+    struct ims_reg_request req;
+
+    fake_init_permissive(&f);
+    start_sec(&reg, &f, &ops, &fs);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(fs.judges == 1 && f.accepts == 2 && f.accepts_with_sa == 2);
+    printf("test_refresh_challenge_not_judged: ok\n");
+}
+
+/* Without the agreement (ipsec = disabled): USIM_USE_IMS, never with_sa. */
+static void test_accept_without_sa_when_disabled(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_response r = challenge(true);
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(f.accepts == 1 && f.accepts_with_sa == 0);
+    printf("test_accept_without_sa_when_disabled: ok\n");
+}
+
+/*
+ * A refresh's valid AKAv2 challenge, then a stop: the
+ * de-REGISTER's 2xx learns nothing (the attempt that answered the
+ * challenge ended without its REGISTER's 2xx).
+ */
+static void test_dereg_2xx_never_learns_akav2(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_sip_challenge ch[1] = { ch_of(AKAV2, NULL) };
+    struct ims_reg_response r = challenges401(ch, 1), ok = response(200, 3600);
+    struct ims_reg_response dereg = response(200, 0);
+    struct ims_reg_request req;
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_on_response(&reg, &r, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(reg.challenge_alg == IMS_REG_ALG_AKAV2);
+    assert(ims_reg_stop(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    dereg.sa_protected = true;
+    assert(ims_reg_on_response(&reg, &dereg, reg.refresh_at_ms) == IMS_REG_EV_DEREGISTERED);
+    assert(f.n_learned == 0 && !strchr(f.calls, FAKE_LEARN));
+    printf("test_dereg_2xx_never_learns_akav2: ok\n");
+}
+
 int main(void)
 {
     test_sec_agree_headers_built();
+    test_ims_sequence_order_install();
+    test_sec_refused_not_accepted();
+    test_mac_failure_not_judged();
+    test_ims_retransmit_resets_nothing();
+    test_same_material_new_spi_refused();
+    test_refresh_challenge_not_judged();
+    test_accept_without_sa_when_disabled();
+    test_dereg_2xx_never_learns_akav2();
     test_ck_ik_wiped_on_dereg_round_limit();
     test_dereg_third_invalid_leaves_nothing();
     test_ck_ik_wiped_on_stop_before_build();

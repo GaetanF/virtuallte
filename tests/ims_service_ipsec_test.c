@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include "esp_test_peer.h"
@@ -403,10 +404,11 @@ static struct ims_usim_fake *last_usim(void)
  * RAND and SQN; a bad MAC on request), the 401 carrying `srv` (header
  * lines, NULL: none); with an esp_peer, the 401 installs the P-CSCF's side.
  */
-static struct ims_service *sec_make(struct sip_peer *peer, struct esp_peer *esp,
-                                    const char *srv, bool bad_mac)
+static struct ims_service *sec_make_rules(struct sip_peer *peer, struct esp_peer *esp,
+                                          const char *srv, bool bad_mac,
+                                          const struct peer_rule *rules, size_t n)
 {
-    struct ims_service *svc = make(peer, esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct ims_service *svc = make(peer, esp, UE_IMS_IPSEC_REQUIRED, rules, n);
     char nonce[128], www[256];
 
     make_nonce_rand_sqn(RAND, SQN, bad_mac, nonce);
@@ -417,6 +419,18 @@ static struct ims_service *sec_make(struct sip_peer *peer, struct esp_peer *esp,
                        P_SPI_PS, P_PORT_PC, P_PORT_PS);
     return svc;
 }
+
+static struct ims_service *sec_make(struct sip_peer *peer, struct esp_peer *esp,
+                                    const char *srv, bool bad_mac)
+{
+    return sec_make_rules(peer, esp, srv, bad_mac, k_accept, 2);
+}
+
+/* The first REGISTER challenged, the next ones unanswered. */
+static const struct peer_rule k_once[] = {
+    { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1 },
+    { .method = "REGISTER", .act = PEER_ACT_SILENT },
+};
 
 static void hdr_of(const struct peer_msg *m, const char *name, char *v, size_t cap)
 {
@@ -440,6 +454,21 @@ static struct ims_service_reg_info reginfo(struct ims_service *svc)
     ims_service_registration_info(svc, &ri);
     return ri;
 }
+
+/* `cond` on the registration snapshot `ri` within a second (published at
+ * the worker's next pass). */
+#define WAIT_REG(svc, cond)                                                   \
+    do {                                                                      \
+        uint64_t end_ = test_now_ms() + 1000;                                 \
+        struct ims_service_reg_info ri;                                       \
+        for (;;) {                                                            \
+            ri = reginfo(svc);                                                \
+            if ((cond) || test_now_ms() >= end_)                              \
+                break;                                                        \
+            ms_sleep(5);                                                      \
+        }                                                                     \
+        assert(cond);                                                         \
+    } while (0)
 
 /* Two REGISTERs: whether they share the Call-ID, and their Security-Client
  * values. */
@@ -534,7 +563,7 @@ static unsigned count_of(const char *text, const char *what)
 static void test_401_without_security_server_new_call_id(void)
 {
     static struct sip_peer peer;
-    struct ims_service *svc = sec_make(&peer, NULL, NULL, false);
+    struct ims_service *svc = sec_make_rules(&peer, NULL, NULL, false, k_once, 2);
     struct peer_msg r1, r2;
 
     peer_activate(&peer);
@@ -544,7 +573,7 @@ static void test_401_without_security_server_new_call_id(void)
     fresh_offer(&r1, &r2);
     assert(empty_response(&r2) && r2.esp_set == -1);
     assert(strchr(last_usim()->calls, FAKE_ACCEPT) == NULL);
-    assert(reginfo(svc).failures == 0 && reginfo(svc).levels.c2 == 0);
+    WAIT_REG(svc, ri.failures == 0 && ri.levels.c2 == 0 && ri.loss.sec_agree);
     WAIT_INFO(svc, i.status.state == IMS_IPSEC_OFFERED && i.status.n_sets == 0);
     finish(svc, NULL);
     printf("test_401_without_security_server_new_call_id: ok\n");
@@ -570,8 +599,8 @@ static void test_second_failure_backoff_and_failed_reason(void)
     t2 = test_now_ms();
     WAIT_INFO(svc, i.status.state == IMS_IPSEC_FAILED &&
                    i.status.reason == IMS_IPSEC_R_NO_SERVER && i.status.n_sets == 0);
+    WAIT_REG(svc, ri.failures == 1 && ri.loss.sec_agree && ri.loss.on_register);
     ri = reginfo(svc);
-    assert(ri.failures == 1 && ri.loss.sec_agree && ri.loss.on_register);
     assert(ri.loss.cls == IMS_REG_CLASS_AUTHENTICATION);
     assert(ri.levels.level == IMS_LEVEL_N1 && ri.levels.c2 == 0 && ri.levels.c1 == 1);
     assert(ri.next_attempt_ms > ims_service_now_ms());
@@ -599,7 +628,7 @@ static void test_security_server_parse_error_fails_registration(void)
     assert(!same_call_id(&r1, &r2) && empty_response(&r2));
     WAIT_INFO(svc, i.status.state == IMS_IPSEC_FAILED &&
                    i.status.reason == IMS_IPSEC_R_BAD_SERVER);
-    assert(reginfo(svc).levels.level == IMS_LEVEL_N1 && reginfo(svc).levels.c2 == 0);
+    WAIT_REG(svc, ri.levels.level == IMS_LEVEL_N1 && ri.levels.c2 == 0);
     finish(svc, NULL);
     printf("test_security_server_parse_error_fails_registration: ok\n");
 }
@@ -680,8 +709,8 @@ static void abandons(int code, enum ims_ipsec_reason r)
     assert(!same_call_id(&r1, &r2));
     fresh_offer(&r1, &r2);
     WAIT_INFO(svc, i.status.state == IMS_IPSEC_FAILED && i.status.reason == r);
+    WAIT_REG(svc, ri.loss.sec_agree && ri.loss.status == code && ri.failures == 1);
     ri = reginfo(svc);
-    assert(ri.loss.sec_agree && ri.loss.status == code && ri.failures == 1);
     assert(ri.levels.level == IMS_LEVEL_N1 && ri.levels.c2 == 0);
     finish(svc, NULL);
 }
@@ -762,10 +791,466 @@ static void test_mac_checked_before_security_server(void)
     assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
     assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
     assert(same_call_id(&r1, &r2) && empty_response(&r2));
-    assert(reginfo(svc).failures == 0 && !reginfo(svc).loss.sec_agree);
+    WAIT_REG(svc, ri.failures == 0 && !ri.loss.sec_agree);
     WAIT_INFO(svc, i.status.state == IMS_IPSEC_OFFERED);
     finish(svc, NULL);
     printf("test_mac_checked_before_security_server: ok\n");
+}
+
+/* ------------------------------------------------------------------------ */
+/* the temporary set and the REGISTER answering the challenge                */
+/* ------------------------------------------------------------------------ */
+
+static void respond_on(struct sip_peer *peer, const struct peer_msg *m, int code,
+                       const char *reason, const char *extra, int set);
+
+static ims_ipsec_set_id role_of(const struct ims_ipsec_status *st, uint8_t role,
+                                struct ims_ipsec_set_status *out)
+{
+    for (unsigned i = 0; i < st->n_sets; i++)
+        if (st->sets[i].role == role) {
+            if (out)
+                *out = st->sets[i];
+            return st->sets[i].id;
+        }
+    return 0;
+}
+
+/* The set of `role` in the published snapshot (0: none). */
+static ims_ipsec_set_id status_role(struct ims_service *svc, uint8_t role,
+                                    struct ims_ipsec_set_status *out)
+{
+    struct ims_service_ipsec_info i = ipinfo(svc);
+
+    return role_of(&i.status, role, out);
+}
+
+/*
+ * The registration over IPsec, ESP peer: SM1 (plaintext, offering), the
+ * 401 with Security-Server (the peer installs its side), SM7 on the
+ * temporary set. Returns with SM1 and SM7 as the peer saw them; the peer's
+ * 200 to SM7 (ACCEPT) follows on the set.
+ */
+static struct ims_service *sec_register(struct sip_peer *peer, struct esp_peer *esp,
+                                        struct peer_msg *sm1, struct peer_msg *sm7)
+{
+    struct ims_service *svc = sec_make(peer, esp, k_srv_ok, false);
+
+    peer_activate(peer);
+    assert(peer_wait(peer, "REGISTER", 2000, sm1) == 0 && sm1->esp_set == -1);
+    assert(peer_wait(peer, "REGISTER", 2000, sm7) == 0);
+    return svc;
+}
+
+/*
+ * The REGISTER answering the challenge goes on the temporary set, from
+ * port_uc to port_ps (TS 33.203 §7.4, 33203.txt:1563-1571), with the same
+ * Call-ID and Security-Client as the challenged one and a Security-Verify
+ * mirroring the Security-Server verbatim (24229a.txt:5473-5481); its 200
+ * on that set registers.
+ */
+static void test_authorised_register_on_sa(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm1, sm7;
+    struct ims_service *svc = sec_register(&peer, &esp, &sm1, &sm7);
+    struct ims_ipsec_set_status cur;
+    char v[1024], via[256];
+    struct ims_sec_local ue;
+
+    assert(sm7.esp_set == peer.sec_installed && sm7.esp_set >= 0);
+    hdr_of(&sm1, "Security-Client", v, sizeof(v));
+    ue = sc_local(v);
+    assert(sm7.src_port == ue.port_uc && sm7.dst_port == P_PORT_PS);
+    assert(same_call_id(&sm1, &sm7) && same_offer(&sm1, &sm7) && !empty_response(&sm7));
+    hdr_of(&sm7, "Security-Verify", v, sizeof(v));
+    assert(!strcmp(v, SRV_OK));
+    hdr_of(&sm7, "Require", v, sizeof(v));
+    assert(!strcmp(v, "sec-agree"));
+    hdr_of(&sm7, "Proxy-Require", v, sizeof(v));
+    assert(!strcmp(v, "sec-agree"));
+    hdr_of(&sm7, "Via", via, sizeof(via));
+    snprintf(v, sizeof(v), ":%u;", ue.port_us);
+    assert(strstr(via, v) && contact_port_of(sm7.text) == ue.port_us);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_ESTABLISHED && i.status.n_sets == 1);
+    assert(status_role(svc, IMS_IPSEC_ROLE_CUR, &cur) != 0);
+    assert(cur.spi_pc == P_SPI_PC && cur.spi_ps == P_SPI_PS && cur.port_ps == P_PORT_PS &&
+           cur.spi_uc == ue.spi_uc && cur.spi_us == ue.spi_us);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    assert(last_usim()->accepts == 1 && last_usim()->accepts_with_sa == 1);
+    finish(svc, &esp);
+    printf("test_authorised_register_on_sa: ok\n");
+}
+
+/* Every Security-Server, folded or not, in order, verbatim: the
+ * Security-Verify lists them unfolded (RFC 3261 §7.3.1), comma-joined. */
+static void test_security_server_folded_kept_verbatim(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static const char srv[] =
+        "Security-Server: ipsec-3gpp;q=0.1;alg=null;ealg=aes-gcm-us;spi-c=3000001;\r\n"
+        "  spi-s=3000002;port-c=6200;port-s=6201\r\n"
+        "Security-Server: ipsec-3gpp;q=0.05;alg=hmac-sha-1-96;ealg=aes-cbc;spi-c=3000005;"
+        "spi-s=3000006;port-c=6200;port-s=6201\r\n";
+    struct ims_service *svc = sec_make(&peer, &esp, srv, false);
+    struct peer_msg sm1, sm7;
+    char v[1024];
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0);
+    assert(same_call_id(&sm1, &sm7) && sm7.esp_set >= 0);
+    hdr_of(&sm7, "Security-Verify", v, sizeof(v));
+    assert(!strcmp(v, "ipsec-3gpp;q=0.1;alg=null;ealg=aes-gcm-us;spi-c=3000001; "
+                      "spi-s=3000002;port-c=6200;port-s=6201, ipsec-3gpp;q=0.05;"
+                      "alg=hmac-sha-1-96;ealg=aes-cbc;spi-c=3000005;spi-s=3000006;"
+                      "port-c=6200;port-s=6201"));
+    finish(svc, &esp);
+    printf("test_security_server_folded_kept_verbatim: ok\n");
+}
+
+/* The durable accept comes before the temporary set exists: the probe at
+ * accept sees no set (committed before any use). */
+static struct ims_service *g_probe_svc;
+static int g_probe_sets = -1;
+
+static void probe_sets(void *ud)
+{
+    (void)ud;
+    g_probe_sets = (int)ims_ipsec_installed(g_probe_svc->ips.ip);
+}
+
+static void test_state_committed_before_install(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = sec_make(&peer, &esp, k_srv_ok, false);
+    struct peer_msg sm1, sm7;
+
+    g_probe_svc = svc;
+    g_probe_sets = -1;
+    last_usim()->on_accept = probe_sets;
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    assert(g_probe_sets == 0);
+    assert(!strcmp(last_usim()->calls, "ca"));
+    finish(svc, &esp);
+    printf("test_state_committed_before_install: ok\n");
+}
+
+/* The accept fails (the state not durable): nothing installed, nothing
+ * answered, the reason state_io. */
+static void test_accept_failure_installs_nothing(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = sec_make(&peer, &esp, k_srv_ok, false);
+    struct peer_msg sm1, m;
+
+    last_usim()->accept_fails = USIM_ST_IO;
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_FAILED &&
+                   i.status.reason == IMS_IPSEC_R_STATE_IO && i.status.n_sets == 0);
+    assert(peer_wait(&peer, "REGISTER", 300, &m) != 0);
+    assert(last_usim()->accepts == 0);
+    finish(svc, &esp);
+    printf("test_accept_failure_installs_nothing: ok\n");
+}
+
+/*
+ * The 401 again (its RAND the temporary set's) as the answer to the
+ * REGISTER on that set: ignored, nothing reinstalled (the set, its
+ * counters as they were), nothing answered; no 200 within the set's
+ * lifetime then fails the attempt (24229a.txt:5489): a new REGISTER, a
+ * new Call-ID.
+ */
+static void test_duplicate_401_ignored_no_reinstall(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, rules, 3);
+    struct ims_ipsec_set_status a, b;
+    char nonce[128], www[256], extra[1024];
+    struct peer_msg sm1, sm7, m;
+    uint64_t t0;
+
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    peer_set_sec_agree(&peer, k_srv_ok, true, IMS_SEC_SUITE_AES_GCM_US, CK, IK, P_SPI_PC,
+                       P_SPI_PS, P_PORT_PC, P_PORT_PS);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    /* The set with the REGISTER sent on it. */
+    WAIT_INFO(svc, role_of(&i.status, IMS_IPSEC_ROLE_NEXT, &a) != 0 && a.c.packets == 1);
+    snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n%s", www, k_srv_ok);
+    respond_on(&peer, &sm7, 401, "Unauthorized", extra, sm7.esp_set);
+    t0 = test_now_ms();
+    assert(peer_wait(&peer, "REGISTER", 500, &m) != 0);
+    /* The 401 opened on the set (one packet more), the set as it was. */
+    WAIT_INFO(svc, role_of(&i.status, IMS_IPSEC_ROLE_NEXT, &b) == a.id &&
+                   b.c.packets == a.c.packets + 1);
+    assert(b.expires_at_ms == a.expires_at_ms && b.installed_at_ms == a.installed_at_ms);
+    assert(last_usim()->accepts == 1);
+    /* The set's lifetime (reg-await-auth) ends the attempt. */
+    assert(peer_wait(&peer, "REGISTER", 9000, &m) == 0);
+    assert(test_now_ms() - t0 >= 2000);
+    assert(!same_call_id(&sm1, &m) && empty_response(&m));
+    WAIT_REG(svc, ri.loss.sec_agree && ri.levels.c2 == 0);
+    finish(svc, &esp);
+    printf("test_duplicate_401_ignored_no_reinstall: ok\n");
+}
+
+/* A 401 offering only ealg=aes-gcm (one salt for every SA; the UE never
+ * offers it): outside the offer, "no common" with its WARN, no set. */
+static void test_aes_gcm_common_salt_never_selected(void)
+{
+    static struct sip_peer peer;
+    static const char srv[] =
+        "Security-Server: ipsec-3gpp;alg=null;ealg=aes-gcm;spi-c=3000001;spi-s=3000002;"
+        "port-c=6200;port-s=6201\r\n";
+    struct ims_service *svc;
+    struct peer_msg r1, r2;
+    char *log, v[512];
+    int saved;
+
+    saved = capture_begin();
+    svc = sec_make(&peer, NULL, srv, false);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
+    hdr_of(&r1, "Security-Client", v, sizeof(v));
+    assert(!strstr(v, "ealg=aes-gcm;") && !strstr(v, "ealg=aes-gcm,"));
+    assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_FAILED &&
+                   i.status.reason == IMS_IPSEC_R_NO_COMMON && i.status.n_sets == 0);
+    finish(svc, NULL);
+    log = capture_end(saved);
+    assert(strstr(log, "(alg null, ealg aes-gcm) refused"));
+    free(log);
+    printf("test_aes_gcm_common_salt_never_selected: ok\n");
+}
+
+/*
+ * The peer's 200 to the REGISTER on the temporary set fails the UE's
+ * integrity check: dropped and counted; the transaction times out, the
+ * state failed with reason icv_on_register (review M11).
+ */
+static void test_icv_error_on_protected_register_fails_with_reason(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, rules, 2);
+    char nonce[128], www[256];
+    struct peer_msg sm1, sm7;
+
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    peer_set_sec_agree(&peer, k_srv_ok, true, IMS_SEC_SUITE_AES_GCM_US, CK, IK, P_SPI_PC,
+                       P_SPI_PS, P_PORT_PC, P_PORT_PS);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    pthread_mutex_lock(&peer.lock);
+    peer.corrupt_next_esp = true;
+    pthread_mutex_unlock(&peer.lock);
+    respond_on(&peer, &sm7, 200, "OK", "Contact: <sip:x@10.45.0.2>;expires=600\r\n",
+               sm7.esp_set);
+    WAIT_INFO(svc, i.status.totals.icv_fail >= 1);
+    assert(!ims_service_registered(svc));
+    /* Timer F (3.2 s here). */
+    {
+        uint64_t end = test_now_ms() + 6000;
+        struct ims_service_ipsec_info i;
+
+        for (;;) {
+            i = ipinfo(svc);
+            if ((i.status.state == IMS_IPSEC_FAILED &&
+                 i.status.reason == IMS_IPSEC_R_ICV_ON_REGISTER) || test_now_ms() >= end)
+                break;
+            ms_sleep(20);
+        }
+        assert(i.status.state == IMS_IPSEC_FAILED &&
+               i.status.reason == IMS_IPSEC_R_ICV_ON_REGISTER);
+    }
+    assert(!ims_service_registered(svc));
+    finish(svc, &esp);
+    printf("test_icv_error_on_protected_register_fails_with_reason: ok\n");
+}
+
+/* The temporary set lives reg-await-auth (24229a.txt:5476): the engine's
+ * Timer F doubled. */
+static void test_temporary_lifetime_reg_await_auth(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, rules, 2);
+    struct ims_ipsec_set_status t;
+    char nonce[128], www[256];
+    struct peer_msg sm1, sm7;
+
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    peer_set_sec_agree(&peer, k_srv_ok, true, IMS_SEC_SUITE_AES_GCM_US, CK, IK, P_SPI_PC,
+                       P_SPI_PS, P_PORT_PC, P_PORT_PS);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0);
+    WAIT_INFO(svc, i.status.n_sets == 1);
+    assert(status_role(svc, IMS_IPSEC_ROLE_NEXT, &t) != 0 && t.temporary);
+    assert(t.expires_at_ms - t.installed_at_ms == 2u * k_timers.timeout_ms);
+    finish(svc, &esp);
+    printf("test_temporary_lifetime_reg_await_auth: ok\n");
+}
+
+/* `needle` in `hay`, letters compared without case. */
+static bool contains_ci(const char *hay, const char *needle)
+{
+    size_t n = strlen(needle);
+
+    for (; *hay; hay++)
+        if (!strncasecmp(hay, needle, n))
+            return true;
+    return false;
+}
+
+/* The hex of n bytes. */
+static void hex_of(const uint8_t *b, size_t n, char *out)
+{
+    for (size_t i = 0; i < n; i++)
+        sprintf(out + 2 * i, "%02x", b[i]);
+}
+
+/* One registration over IPsec with stderr captured, at `lvl` for every
+ * domain, [diag] crypto on or off. */
+static char *registered_log(enum log_level lvl, bool crypto)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm1, sm7;
+    struct ims_service *svc;
+    char *log;
+    int saved;
+
+    saved = capture_begin();
+    log_set_level(lvl);
+    for (int d = 0; d < LOG_DOM_COUNT; d++)
+        log_set_domain_level((enum log_domain)(1 << d), lvl);
+    log_crypto_set_enabled(crypto);
+    svc = sec_register(&peer, &esp, &sm1, &sm7);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    finish(svc, &esp);
+    log_crypto_set_enabled(false);
+    log_set_level(LOG_LVL_WARN);
+    for (int d = 0; d < LOG_DOM_COUNT; d++)
+        log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_WARN);
+    log = capture_end(saved);
+    return log;
+}
+
+/* The values (hex) of `key=` in the [diag] crypto lines: the derived keys
+ * and salts. */
+static unsigned crypto_values(const char *log, const char *key, char (*out)[80], unsigned max)
+{
+    unsigned n = 0;
+
+    for (const char *p = log; (p = strstr(p, key)) && n < max; p += strlen(key)) {
+        size_t k = strspn(p + strlen(key), "0123456789abcdefABCDEF");
+
+        if (k >= 8 && k < 80) {
+            memcpy(out[n], p + strlen(key), k);
+            out[n][k] = '\0';
+            n++;
+        }
+    }
+    return n;
+}
+
+/* [diag] crypto on: the derivation's steps are logged (A22), the four
+ * salts of the aes-gcm-us set distinct (RFC 4106 §10). */
+static void test_ipsec_keys_present_with_diag_crypto(void)
+{
+    char *log = registered_log(LOG_LVL_DEBUG, true);
+    char salts[48][80];
+    unsigned n = crypto_values(log, "salt=", salts, 48);
+
+    assert(strstr(log, "GCM salt base") && strstr(log, "ESP SA") &&
+           strstr(log, "aes-gcm-us: slot="));
+    assert(n >= 4);
+    free(log);
+    printf("test_ipsec_keys_present_with_diag_crypto: ok\n");
+}
+
+static void test_gcm_us_four_salts_distinct(void)
+{
+    char *log = registered_log(LOG_LVL_DEBUG, true);
+    char salts[48][80];
+    unsigned n = crypto_values(log, "salt=", salts, 48), distinct = 0;
+
+    /* One set's four SAs (derived on both ends, logged more than once):
+     * four distinct salts, not fewer. */
+    assert(n >= 4);
+    for (unsigned i = 0; i < n; i++) {
+        bool seen = false;
+
+        for (unsigned j = 0; j < i; j++)
+            seen = seen || !strcmp(salts[i], salts[j]);
+        distinct += !seen;
+    }
+    assert(distinct == 4);
+    free(log);
+    printf("test_gcm_us_four_salts_distinct: ok\n");
+}
+
+/* TRACE everywhere, [diag] crypto off: no CK, IK, derived key or salt in
+ * the log (Global Constraint 1). The derived values are those a [diag]
+ * crypto run of the same registration prints. */
+static void test_ipsec_keys_absent_from_logs_at_trace(void)
+{
+    char *with = registered_log(LOG_LVL_DEBUG, true);
+    char vals[48][80], ck[33], ik[33];
+    unsigned n = 0;
+    char *log;
+
+    n += crypto_values(with, "salt=", vals + n, 48 - n);
+    n += crypto_values(with, "base=", vals + n, 48 - n);
+    n += crypto_values(with, "out=", vals + n, 48 - n);
+    n += crypto_values(with, "-> ", vals + n, 48 - n);
+    assert(n >= 6);
+    free(with);
+    hex_of(CK, 16, ck);
+    hex_of(IK, 16, ik);
+    log = registered_log(LOG_LVL_TRACE, false);
+    assert(strstr(log, "REGISTER"));
+    assert(!contains_ci(log, ck) && !contains_ci(log, ik));
+    for (unsigned i = 0; i < n; i++)
+        assert(!contains_ci(log, vals[i]));
+    assert(!strstr(log, "GCM salt base") && !strstr(log, "ESP SA"));
+    free(log);
+    printf("test_ipsec_keys_absent_from_logs_at_trace: ok\n");
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1765,7 +2250,7 @@ static void test_stray_plain_200_keeps_offer(void)
         { .method = "REGISTER", .act = PEER_ACT_SILENT },
     };
     struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, silent, 1);
-    char nonce[128], www[256], extra[512], auth[512];
+    char nonce[128], www[256], extra[512];
     struct peer_msg m, forged;
     char *b;
 
@@ -1785,9 +2270,10 @@ static void test_stray_plain_200_keeps_offer(void)
            ipinfo(svc).status.state == IMS_IPSEC_OFFERED);
     snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n%s", www, k_srv_ok);
     respond_on(&peer, &m, 401, "Unauthorized", extra, -1);
-    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
-    assert(sip_hdr(m.text, "Authorization", auth, sizeof(auth)) == 0 &&
-           strstr(auth, "response=\"") && !strstr(auth, "response=\"\""));
+    /* Answered: the temporary set made, the REGISTER sent on it (which
+     * this peer, without ESP, does not read). */
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_TEMPORARY && i.status.n_sets == 1 &&
+                   i.status.totals.packets >= 1);
     assert(ipinfo(svc).unprotected_ok == 0);
     finish(svc, NULL);
     printf("test_stray_plain_200_keeps_offer: ok\n");
@@ -2138,6 +2624,17 @@ int main(void)
     RUN(test_mac_failure_initial_has_fresh_offer);
     RUN(test_auts_initial_has_fresh_offer);
     RUN(test_mac_checked_before_security_server);
+    RUN(test_authorised_register_on_sa);
+    RUN(test_security_server_folded_kept_verbatim);
+    RUN(test_state_committed_before_install);
+    RUN(test_accept_failure_installs_nothing);
+    RUN(test_duplicate_401_ignored_no_reinstall);
+    RUN(test_aes_gcm_common_salt_never_selected);
+    RUN(test_icv_error_on_protected_register_fails_with_reason);
+    RUN(test_temporary_lifetime_reg_await_auth);
+    RUN(test_ipsec_keys_present_with_diag_crypto);
+    RUN(test_gcm_us_four_salts_distinct);
+    RUN(test_ipsec_keys_absent_from_logs_at_trace);
     RUN(test_protected_port_never_plaintext);
     RUN(test_required_no_plain_after_security_client);
     RUN(test_refresh_offer_never_allows_plain_register);

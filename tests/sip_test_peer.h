@@ -215,6 +215,9 @@ struct sip_peer {
     uint16_t sec_port_pc, sec_port_ps;
     int sec_installed;
     unsigned sec_401s;
+    /* The next ESP packet the peer sends has its last byte (the ICV's)
+     * flipped: an integrity check failure at the UE. */
+    bool corrupt_next_esp;
     /* The reg-event subscription the last accepted SUBSCRIBE made. */
     bool sub_on;
     char sub_call_id[128];
@@ -400,6 +403,10 @@ PEER_FN void peer_inject_on(struct sip_peer *p, const uint8_t src[4],
         esp_peer_use(p->esp, tx);
     }
     down = p->link_down;
+    if (sealed && p->corrupt_next_esp && m > 0) {
+        esp[m - 1] ^= 0x01;
+        p->corrupt_next_esp = false;
+    }
     pthread_mutex_unlock(&p->lock);
     assert(n > 0);
     if (sealed) {
