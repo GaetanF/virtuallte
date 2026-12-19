@@ -1188,8 +1188,10 @@ static void respond_on(struct sip_peer *peer, const struct peer_msg *m, int code
  * (33203.txt:1577), a response of an unprotected registration
  * (:1383-1387). Taken: the REGISTER ends on it (not on Timer F), no flow
  * failure, the set kept. 500, 504 and 503 with Retry-After alike; not a
- * 403 (the user authentication failure) or a 401, which come on the new
- * set (33203.txt:1577): dropped in plaintext.
+ * 403 (the user authentication failure, 33203.txt:1577) or a 401 (sent on
+ * its REGISTER's set, 24229a.txt:7034), which come on the new set:
+ * dropped in plaintext. The set kept is this file's view only: the
+ * registration deletes it on a failure (33203.txt:1577).
  */
 static void test_plain_failure_to_auth_register_taken(void)
 {

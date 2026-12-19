@@ -401,8 +401,9 @@ static void rx_plain(struct ims_service *svc, const struct ims_ip_item *it)
     /* A failure response to the authentication REGISTER of an unprotected
      * SM1 (no cur): unprotected too (33203.txt:1577), a response to an
      * unprotected REGISTER's registration (33203.txt:1383-1387). Not the
-     * user authentication failure (403) nor a new challenge (401): those
-     * come on the new set (33203.txt:1577), never in plaintext. */
+     * user authentication failure (403), protected with the new set
+     * (33203.txt:1577), nor a new challenge (401), sent on the set its
+     * REGISTER came on (24229a.txt:7034): never in plaintext. */
     if (k == IMS_SIP_KIND_REGISTER_RSP_OTHER && pending && auth && tag != 0 &&
         !auth_failure_status(&udp) &&
         tag == set_in_role(svc->ips.ip, IMS_IPSEC_ROLE_NEXT) &&
