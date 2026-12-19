@@ -234,7 +234,10 @@ void ims_svc_ipsec_follow_registration(struct ims_service *svc)
     svc->ips.seen_flows_failed = svc->reg.flows_failed;
     /* The flow's associations go with it; the next initial REGISTER is the
      * bootstrap (no set). Without one, nothing to remove, and a failure
-     * already recorded stays readable. */
+     * already recorded stays readable. Every flow failure counts, the
+     * losses seen on a request other than the REGISTER too (a MESSAGE or
+     * SUBSCRIBE that timed out, ims_reg_invalidate): the associations are
+     * no longer active (24229a.txt:5025). */
     if (ims_ipsec_installed(svc->ips.ip) > 0)
         ims_svc_ipsec_wipe(svc, "flow failed");
 }
