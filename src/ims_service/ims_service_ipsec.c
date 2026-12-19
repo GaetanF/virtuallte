@@ -480,6 +480,20 @@ void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event
     }
     if (!x->auth_set || (ev == IMS_REG_EV_SEND && status == 401))
         return;
+    /* The same registration goes again on the challenge it answered (a
+     * 423, 24229a.txt:5123-5124): on the temporary set still, with the
+     * same Security-Client and Security-Verify, never in plaintext (SM7
+     * and all that follows protected, 33203.txt:1477; 24229a.txt:5473). */
+    if (ev == IMS_REG_EV_SEND && svc->reg.state == IMS_REG_REGISTERING &&
+        svc->reg.have_challenge && svc->reg.challenge_accepted &&
+        set_in_role(x->ip, IMS_IPSEC_ROLE_NEXT) == x->auth_set &&
+        ims_ipsec_set_alive(x->ip, x->auth_set)) {
+        release_auth_txn(svc);
+        svc->reg.auth_register = true;
+        LOG_INF(IMS, "IMS IPsec: REGISTER answered %d: again on the temporary set %u",
+                status, x->auth_set);
+        return;
+    }
     /* Any other end of the REGISTER that answered the challenge: the
      * temporary set is deleted, cur kept (33203.txt:1577; 24229a.txt:
      * 5489-5490). The registration handled the answer itself. Unanswered

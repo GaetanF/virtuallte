@@ -1840,6 +1840,18 @@ int ims_reg_build_request(struct ims_registration *reg,
     snprintf(out->allow, sizeof(out->allow), "%s",
              reg->id.mmtel ? "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, OPTIONS"
                            : "MESSAGE");
+    /* With the security agreement, an answer to an accepted challenge of
+     * the initial registration goes only on the temporary set built for it
+     * (33203.txt:1477): any other REGISTER of the attempt gives that
+     * authentication up and starts again unprotected, with no response in
+     * it and a new Call-ID. */
+    if (sec_now(reg) && reg->have_challenge && reg->challenge_accepted &&
+        !reg->auth_register) {
+        LOG_WRN(IMS, "IMS REGISTER: the answer to the challenge has no security "
+                "association set to go on: authentication given up, new Call-ID");
+        if (new_binding(reg) != 0)
+            return -1;
+    }
     /* The keys of the challenge this REGISTER answers go once it is built
      * (built or not): whoever derives the security associations from them
      * has taken them before (ims_reg_take_aka_keys). */
