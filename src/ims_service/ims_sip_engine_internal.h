@@ -44,6 +44,7 @@ struct ims_sec_txn {
     pj_grp_lock_t *lock;
     ims_sip_set_tag tag;
     bool auth_register;
+    bool released;               /* its hold on the set given back early */
 };
 
 struct ims_sip_engine {

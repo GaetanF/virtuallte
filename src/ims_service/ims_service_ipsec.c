@@ -371,18 +371,11 @@ static bool auth_set_icv(const struct ims_svc_ipsec *x)
     return false;
 }
 
-/* The REGISTER whose final answer is being handled came on the
- * temporary set: its transaction is over (the reference it holds
- * would only be released at TERMINATED, after the set went). */
+/* The REGISTER whose final answer is being handled is over: the engine
+ * gave its hold on the set back before telling it (sec_release_auth). */
 static void release_auth_txn(struct ims_service *svc)
 {
-    struct ims_svc_ipsec *x = &svc->ips;
-    ims_ipsec_set_id next = set_in_role(x->ip, IMS_IPSEC_ROLE_NEXT);
-
-    if (next && x->rsp_set == next) {
-        ims_ipsec_txn_ref(x->ip, next, -1);
-        x->rsp_set = 0;
-    }
+    svc->ips.rsp_set = 0;
 }
 
 int ims_svc_ipsec_challenged(struct ims_service *svc)

@@ -258,9 +258,32 @@ static void sec_untrack(struct ims_sip_engine *eng, unsigned i)
 
     eng->sec[i] = eng->sec[--eng->n_sec];
     memset(&eng->sec[eng->n_sec], 0, sizeof(eng->sec[0]));
-    if (eng->sec_ops.txn)
+    if (eng->sec_ops.txn && !t.released)
         eng->sec_ops.txn(eng->sec_ops.user, t.tag, -1);
     pj_grp_lock_dec_ref(t.lock);
+}
+
+/*
+ * The end of an authentication REGISTER (its final response, its timeout,
+ * its abandon) is told to the user before Timer K ends the transaction:
+ * its hold on the set goes then, once, so that what the user does on that
+ * end (the set made cur, a new challenge, the set deleted) sees no
+ * transaction still pending on it. The entry stays tracked (the set check
+ * of a retransmitted 2xx) without holding the set again.
+ */
+static void sec_release_auth(struct ims_sip_engine *eng, const pjsip_transaction *tsx)
+{
+    int i = sec_index(eng, tsx);
+    struct ims_sec_txn *t;
+
+    if (i < 0)
+        return;
+    t = &eng->sec[i];
+    if (!t->auth_register || t->released)
+        return;
+    t->released = true;
+    if (eng->sec_ops.txn)
+        eng->sec_ops.txn(eng->sec_ops.user, t->tag, -1);
 }
 
 /*
@@ -708,11 +731,14 @@ static void on_tsx_state(pjsip_transaction *tsx, pjsip_event *event)
     if (!slot)
         return;
 
-    if (!slot->done && ims_sip_tsx_result(eng, tsx, event, &res, &view))
+    if (!slot->done && ims_sip_tsx_result(eng, tsx, event, &res, &view)) {
+        sec_release_auth(eng, tsx);
         uac_deliver(slot, &res, &view);
+    }
     if (tsx->state == PJSIP_TSX_STATE_TERMINATED ||
         tsx->state == PJSIP_TSX_STATE_DESTROYED) {
         if (!slot->done) {
+            sec_release_auth(eng, tsx);
             memset(&res, 0, sizeof(res));
             res.outcome = IMS_SIP_OUTCOME_ABANDONED;
             res.invite = tsx->method.id == PJSIP_INVITE_METHOD;
