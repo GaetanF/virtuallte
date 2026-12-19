@@ -118,6 +118,7 @@ struct seam {
     bool registered;
     unsigned k;                 /* SEAM_INSTALL: the set's own SPIs and RAND */
     enum ims_ipsec_reason r;
+    int64_t now_off;            /* SEAM_INSTALL: its clock, shifted (ms) */
     /* out */
     enum ims_ipsec_reason got;
     int peer_set;
@@ -164,11 +165,13 @@ static void seam_fn(struct ims_ipsec *ip, void *ud)
         snprintf(srv, sizeof(srv), "ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=%u;spi-s=%u;"
                  "port-c=%u;port-s=%u", spi_pc, spi_ps, port_pc, port_ps);
         memset(rand, (int)(7 + s->k), sizeof(rand));
-        s->got = ims_ipsec_on_challenge(ip, v, 1, CK, IK, rand, ims_service_now_ms(),
+        s->got = ims_ipsec_on_challenge(ip, v, 1, CK, IK, rand,
+                                        ims_service_now_ms() + (uint64_t)s->now_off,
                                         verify, sizeof(verify), vd, 4, &nv);
         assert(s->got == IMS_IPSEC_R_NONE);
         if (s->registered)
-            ims_ipsec_on_registered(ip, 600, ims_service_now_ms());
+            ims_ipsec_on_registered(ip, s->now_off ? 0 : 600,
+                                    ims_service_now_ms() + (uint64_t)s->now_off);
         pthread_mutex_lock(&s->peer->lock);
         s->peer_set = esp_peer_install(s->peer->esp, IMS_SEC_SUITE_AES_GCM_US, CK, IK,
                                        &ue, spi_pc, spi_ps, port_pc, port_ps);
@@ -1374,6 +1377,127 @@ static void test_auth_register_egress_on_its_tag(void)
     printf("test_auth_register_egress_on_its_tag: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* egress errors, notification                                               */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * A set past its expiry, the tick not run yet (all within one pass of the
+ * worker): its datagram is refused (E_EXPIRED, counted with no_sa), never
+ * sent; a datagram too big for its ESP packet is refused as a crypto
+ * error.
+ */
+struct egress_err {
+    struct ims_service *svc;
+    struct sip_peer *peer;
+    bool big;
+    int esp_rc, rc;
+};
+
+static void egress_err_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct egress_err *e = ud;
+    struct ims_ipsec_tx tx = { .sel = IMS_IPSEC_SEL_CUR };
+    static uint8_t pkt[4600], body[4500], out[8192];
+    struct ims_sip_tx_meta meta = { 0 };
+    struct ims_ipsec_status st;
+    ims_ipsec_set_id used = 0;
+    size_t n = 0, out_len = 0;
+
+    if (!e->big) {
+        /* Registered a minute ago with Expires 0: cur expired 30 s ago,
+         * within this pass, before any tick. */
+        struct seam s = { .op = SEAM_INSTALL, .peer = e->peer, .registered = true,
+                          .now_off = -60000 };
+
+        seam_fn(ip, &s);
+        meta.tag = role_id(&s.st, IMS_IPSEC_ROLE_CUR);
+        assert(meta.tag != 0 && s.st.n_sets == 1);
+        n = udp_of(k_msg, pkt, sizeof(pkt));
+        e->esp_rc = ims_ipsec_protect(ip, &tx, pkt, n, out, sizeof(out), &out_len,
+                                      &used, ims_service_now_ms());
+    } else {
+        /* A live cur, a datagram bigger than any SIP one. */
+        static const uint8_t src[4] = { 10, 45, 0, 2 }, dst[4] = { 10, 45, 0, 1 };
+
+        ims_ipsec_get_status(ip, &st);
+        meta.tag = role_id(&st, IMS_IPSEC_ROLE_CUR);
+        assert(meta.tag != 0);
+        memset(body, 'x', sizeof(body));
+        assert(ims_ip_build_udp(5062, 5060, src, dst, body, sizeof(body), pkt,
+                                sizeof(pkt), &n) == 0);
+    }
+    e->rc = ims_svc_ipsec_tx(e->svc, pkt, n, &meta, tx_count, NULL);
+}
+
+static void test_egress_expired_and_too_big_refused(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct egress_err e = { .svc = svc, .peer = &peer };
+
+    g_auth_sent = 0;
+    assert(ims_service_test_ipsec(svc, egress_err_fn, &e) == 0);
+    assert(e.esp_rc == IMS_ESP_E_EXPIRED && e.rc < 0 && g_auth_sent == 0);
+    WAIT_INFO(svc, i.tx_refused_no_sa == 1 && i.tx_refused_crypto == 0);
+    finish(svc, &esp);
+
+    svc = start_on_set(&peer, &esp, k_accept, 2);
+    e = (struct egress_err){ .svc = svc, .peer = &peer, .big = true };
+    g_auth_sent = 0;
+    assert(ims_service_test_ipsec(svc, egress_err_fn, &e) == 0);
+    assert(e.rc < 0 && g_auth_sent == 0);
+    WAIT_INFO(svc, i.tx_refused_crypto == 1 && i.tx_refused_no_sa == 0);
+    finish(svc, &esp);
+    printf("test_egress_expired_and_too_big_refused: ok\n");
+}
+
+static unsigned g_notified;
+
+static void count_notify(void *ud)
+{
+    (void)ud;
+    __atomic_add_fetch(&g_notified, 1, __ATOMIC_SEQ_CST);
+}
+
+static unsigned notified(void)
+{
+    return __atomic_load_n(&g_notified, __ATOMIC_SEQ_CST);
+}
+
+/* The frontends are told when the IPsec state, the sets or the reason
+ * change; not on a pass that changes none of them. */
+static void test_ipsec_change_notifies(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    uint64_t end;
+    unsigned n0;
+
+    ims_service_set_notify_callback(svc, count_notify, NULL);
+    ms_sleep(100);
+    n0 = notified();
+    seam_run(svc, (struct seam){ .op = SEAM_STATUS });
+    ms_sleep(100);
+    assert(notified() == n0);
+    seam_run(svc, (struct seam){ .op = SEAM_OFFER });
+    end = test_now_ms() + 1000;
+    while (notified() == n0 && test_now_ms() < end)
+        ms_sleep(5);
+    assert(notified() > n0);
+    assert(ipinfo(svc).status.state == IMS_IPSEC_OFFERED);
+    n0 = notified();
+    seam_run(svc, (struct seam){ .op = SEAM_FAIL, .r = IMS_IPSEC_R_AUTH });
+    end = test_now_ms() + 1000;
+    while (notified() == n0 && test_now_ms() < end)
+        ms_sleep(5);
+    assert(notified() > n0);
+    ims_service_set_notify_callback(svc, NULL, NULL);
+    finish(svc, NULL);
+    printf("test_ipsec_change_notifies: ok\n");
+}
+
 /* TEST_ONLY=name[,name...] runs those alone. */
 static bool selected(const char *name)
 {
@@ -1426,6 +1550,8 @@ int main(void)
     RUN(test_stray_plain_200_keeps_offer);
     RUN(test_auth_register_200_only_on_its_set);
     RUN(test_auth_register_egress_on_its_tag);
+    RUN(test_egress_expired_and_too_big_refused);
+    RUN(test_ipsec_change_notifies);
     printf("ims_service_ipsec_test: OK\n");
     return 0;
 }
