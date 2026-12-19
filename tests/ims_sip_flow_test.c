@@ -421,6 +421,132 @@ static void test_accept_before_response(void)
     printf("test_accept_before_response: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* the receive path: ESP queued, the DL item of 4096 bytes                   */
+/* ------------------------------------------------------------------------ */
+
+static struct ims_service *rx_service(struct ue_instance_config *cfg,
+                                      struct sip_peer *peer)
+{
+    struct ims_service *svc;
+    struct peer_msg m;
+
+    assert(ue_instance_config_set_defaults(cfg) == 0);
+    snprintf(cfg->sim.key, sizeof(cfg->sim.key), "%s", K_HEX);
+    snprintf(cfg->sim.opc, sizeof(cfg->sim.opc), "%s", OPC_HEX);
+    assert(ims_service_init(&svc, cfg) == 0);
+    permissive_usim(svc);
+    peer_init(peer, svc);
+    peer_activate(peer);
+    /* The PDU is applied: the first REGISTER left from the IMS address. */
+    assert(peer_wait(peer, "REGISTER ", 3000, &m) == 0);
+    return svc;
+}
+
+static int esp_dropped_once(void *ud)
+{
+    struct ims_service_ipsec_info i;
+
+    ims_service_ipsec_info(ud, &i);
+    return i.esp_without_sa == 1;
+}
+
+/* ESP (protocol 50) addressed to the IMS address is queued for the worker,
+ * which drops it while no SA set exists, counted. ESP to another address,
+ * or fragmented, is not queued. */
+static void test_rx_queues_esp(void)
+{
+    static const uint8_t esp[] = {0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01,
+                                  0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04};
+    static const uint8_t other[4] = {10, 60, 0, 9};
+    struct ue_instance_config cfg;
+    struct ims_service_ipsec_info info;
+    struct ims_service *svc;
+    struct sip_peer peer;
+    uint8_t pkt[64];
+    size_t n = 0;
+
+    svc = rx_service(&cfg, &peer);
+    ims_service_ipsec_info(svc, &info);
+    assert(info.esp_without_sa == 0);
+    assert(ims_ip_build_ipv4(50, peer.pcscf_ip, peer.ue_ip, esp, sizeof(esp), pkt,
+                             sizeof(pkt), &n) == 0);
+    assert(ims_service_receive_ip(svc, 2, pkt, n) == 0);
+    assert(wait_until(esp_dropped_once, svc, 2000) == 0);
+    /* Fragmented ESP: no reassembly. */
+    pkt[6] = 0x20;
+    assert(ims_service_receive_ip(svc, 2, pkt, n) == -1);
+    /* ESP to another address than the IMS PDU's. */
+    assert(ims_ip_build_ipv4(50, peer.pcscf_ip, other, esp, sizeof(esp), pkt,
+                             sizeof(pkt), &n) == 0);
+    assert(ims_service_receive_ip(svc, 2, pkt, n) == -1);
+    ims_service_destroy(svc);
+    printf("test_rx_queues_esp: ok\n");
+}
+
+/* Plaintext UDP to a port that is neither SIP's nor a media one: not ours. */
+static void test_rx_still_drops_plain_non_sip(void)
+{
+    static const uint8_t body[] = "not sip";
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct sip_peer peer;
+    uint8_t pkt[64];
+    int n;
+
+    svc = rx_service(&cfg, &peer);
+    n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), peer.pcscf_ip, peer.ue_ip, 5060, 5100,
+                              body, sizeof(body) - 1);
+    assert(n > 0);
+    assert(ims_service_receive_ip(svc, 2, pkt, (size_t)n) == -1);
+    ims_service_destroy(svc);
+    printf("test_rx_still_drops_plain_non_sip: ok\n");
+}
+
+/* A datagram of up to IMS_IP_PACKET_MAX (4096) bytes is queued whole; a
+ * 3 kB NOTIFY, dropped unanswered at the former 2048-byte item, reaches the
+ * SIP stack and is answered (481: no subscription of ours). */
+static void test_dl_item_4096(void)
+{
+    static uint8_t body[4100], pkt[4200];
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct sip_peer peer;
+    struct peer_msg m;
+    int n, hl;
+
+    assert(IMS_IP_PACKET_MAX == 4096);
+    svc = rx_service(&cfg, &peer);
+    memset(body, 'S', sizeof(body));
+    n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), peer.pcscf_ip, peer.ue_ip, 5060, 5062,
+                              body, 4000);
+    assert(n == 4028);
+    assert(ims_service_receive_ip(svc, 2, pkt, (size_t)n) == 0);
+    n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), peer.pcscf_ip, peer.ue_ip, 5060, 5062,
+                              body, 4069);
+    assert(n == 4097);
+    assert(ims_service_receive_ip(svc, 2, pkt, (size_t)n) == -1);
+
+    hl = snprintf((char *)body, sizeof(body),
+                  "NOTIFY sip:208010123456789@10.60.0.2:5062 SIP/2.0\r\n"
+                  "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKbig3k\r\n"
+                  "Max-Forwards: 70\r\n"
+                  "From: <sip:+33600000001@ims.test>;tag=big\r\n"
+                  "To: <sip:+33600000001@ims.test>;tag=nosuch\r\n"
+                  "Call-ID: big3k@ims.test\r\nCSeq: 1 NOTIFY\r\n"
+                  "Contact: <sip:10.60.0.1:5060>\r\n"
+                  "Event: reg\r\nSubscription-State: active;expires=600\r\n"
+                  "Content-Type: application/reginfo+xml\r\n"
+                  "Content-Length: 3000\r\n\r\n");
+    assert(hl > 0 && hl + 3000 < (int)sizeof(body));
+    memset(body + hl, ' ', 3000);
+    peer_inject_bytes(&peer, body, (size_t)hl + 3000, 5060, 5062);
+    assert(peer_wait(&peer, "SIP/2.0 481", 3000, &m) == 0);
+    assert(strstr(m.text, "CSeq: 1 NOTIFY"));
+    ims_service_destroy(svc);
+    printf("test_dl_item_4096: ok\n");
+}
+
 int main(void)
 {
     static const char REALM[] = "ims.mnc001.mcc208.3gppnetwork.org";
@@ -440,6 +566,9 @@ int main(void)
     test_two_engines_distinct_branches();
     test_challenges_akav2_first_answered();
     test_accept_before_response();
+    test_rx_queues_esp();
+    test_rx_still_drops_plain_non_sip();
+    test_dl_item_4096();
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     /* No subscriber number anywhere: SMS never needs one. */
@@ -752,7 +881,7 @@ int main(void)
      *     fields, never the payload) however many follow within the rate
      *     limit; a SIP datagram is still accepted. */
     {
-        static uint8_t body[2100], big[2200];
+        static uint8_t body[4100], big[4200];
         uint8_t small[300];
         char log[4096];
         FILE *f;
@@ -767,7 +896,7 @@ int main(void)
         peer_init(&peer, svc);
         big_n = ims_ip_build_udp_ipv4(big, sizeof(big), peer.pcscf_ip, peer.ue_ip, 5060,
                                       5062, body, sizeof(body));
-        assert(big_n == 2128 && big_n > IMS_IP_PACKET_MAX);
+        assert(big_n == 4128 && big_n > IMS_IP_PACKET_MAX);
         small_n = ims_ip_build_udp_ipv4(small, sizeof(small), peer.pcscf_ip, peer.ue_ip,
                                         5060, 5062, body, 100);
         assert(small_n > 0);
@@ -800,7 +929,7 @@ int main(void)
          * fragments fall within the rate limit and are not logged. */
         w = strstr(log, "IMS rx datagram dropped: oversize (");
         assert(w);
-        assert(strstr(w, "(2128 bytes, limit 2048"));
+        assert(strstr(w, "(4128 bytes, limit 4096"));
         assert(!strstr(w + 1, "IMS rx datagram dropped"));
         assert(!strstr(log, "SSSS"));
         ims_service_destroy(svc);

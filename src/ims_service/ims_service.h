@@ -170,6 +170,14 @@ void ims_service_registration_info(struct ims_service *svc,
 /* Challenges received with CK/IK left in by the P-CSCF (a network
  * non-conformance, TS 33.203 §7.1; the keys are never used). */
 unsigned ims_service_aka_keys_anomalies(struct ims_service *svc);
+
+/* The IMS IPsec side of the service, as the worker last published it. */
+struct ims_service_ipsec_info {
+    /* ESP packets received with no SA set to open them (dropped). */
+    uint32_t esp_without_sa;
+};
+void ims_service_ipsec_info(struct ims_service *svc,
+                            struct ims_service_ipsec_info *out);
 /* ims_service_set_pdu() with a list of one P-CSCF (none without has_pcscf);
  * its generation moves when that address changes. */
 void ims_service_set_pdu_active(struct ims_service *svc,

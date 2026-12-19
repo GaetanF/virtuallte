@@ -27,7 +27,9 @@ struct voice_audio_server;
 #define IMS_SMS_QUEUE_SIZE   16
 #define IMS_SMS_PDU_MAX      512
 #define IMS_IP_QUEUE_SIZE    64
-#define IMS_IP_PACKET_MAX    2048
+/* One received IP datagram, ESP included (an ESP packet carries a SIP
+ * message plus its own overhead). */
+#define IMS_IP_PACKET_MAX    4096
 /* At most one rx-drop warning per interval; the others are counted. */
 #define IMS_RX_DROP_LOG_MS   1000u
 #define IMS_SIP_LOCAL_PORT   IMS_SIP_UE_PLAIN_PORT
@@ -174,6 +176,8 @@ struct ims_service {
     int sms_head, sms_tail;
     struct ims_ip_item ip_queue[IMS_IP_QUEUE_SIZE];
     int ip_head, ip_tail;
+    /* The IPsec side as last published by the worker. */
+    struct ims_service_ipsec_info ipsec_info;
 #ifdef VLTE_TEST_HOOKS
     unsigned long test_cycles;          /* worker loop passes */
 #endif
@@ -210,6 +214,8 @@ struct ims_service {
     struct ims_mo_ctx rp_ctx[IMS_SMS_QUEUE_SIZE];
     struct ims_mo_ctx rp_untracked;     /* rp_ctx all in use */
     unsigned local_send_failures;
+    /* ESP packets dropped for want of an SA set to open them. */
+    uint32_t esp_without_sa;
     /* A request's end lost the binding: applied by the worker cycle, never
      * from within the PJSIP callback that reported it. */
     bool loss_pending;

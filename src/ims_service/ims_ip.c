@@ -94,6 +94,86 @@ int ims_ip_parse_udp_ipv4(const uint8_t *packet,
     return 0;
 }
 
+int ims_ip_parse_ipv4(const uint8_t *pkt, size_t len, uint8_t *proto,
+                      const uint8_t **payload, size_t *payload_len)
+{
+    size_t ihl, total;
+
+    if (!pkt || !proto || !payload || !payload_len || len < 20)
+        return -EINVAL;
+    if ((pkt[0] >> 4) != 4)
+        return -EPROTONOSUPPORT;
+    ihl = (size_t)(pkt[0] & 0x0f) * 4;
+    total = rd16(pkt + 2);
+    if (ihl < 20 || total < ihl || total > len)
+        return -EINVAL;
+    /* More Fragments, or a fragment offset: no reassembly. */
+    if ((rd16(pkt + 6) & 0x3fff) != 0)
+        return -EINVAL;
+    *proto = pkt[9];
+    *payload = pkt + ihl;
+    *payload_len = total - ihl;
+    return 0;
+}
+
+/* The header alone, its payload copied after it; the payload may already
+ * sit at out + 20 (memmove). */
+static int build_ipv4(uint8_t proto, const uint8_t src[4], const uint8_t dst[4],
+                      const uint8_t *payload, size_t len, uint8_t *out,
+                      size_t cap, size_t *out_len)
+{
+    size_t total = 20 + len;
+
+    if (!out || !src || !dst || !out_len || (!payload && len > 0))
+        return -EINVAL;
+    if (len > 0xffffu - 20 || cap < total)
+        return -EMSGSIZE;
+    if (len > 0 && payload != out + 20)
+        memmove(out + 20, payload, len);
+    memset(out, 0, 20);
+    out[0] = 0x45;
+    wr16(out + 2, (uint16_t)total);
+    wr16(out + 6, 0x4000);
+    out[8] = 64;
+    out[9] = proto;
+    memcpy(out + 12, src, 4);
+    memcpy(out + 16, dst, 4);
+    wr16(out + 10, ipv4_header_checksum(out, 20));
+    *out_len = total;
+    return 0;
+}
+
+int ims_ip_build_ipv4(uint8_t proto, const uint8_t src[4], const uint8_t dst[4],
+                      const uint8_t *payload, size_t len, uint8_t *out,
+                      size_t cap, size_t *out_len)
+{
+    return build_ipv4(proto, src, dst, payload, len, out, cap, out_len);
+}
+
+int ims_ip_build_udp(uint16_t sport, uint16_t dport, const uint8_t src[4],
+                     const uint8_t dst[4], const uint8_t *payload, size_t len,
+                     uint8_t *out, size_t cap, size_t *out_len)
+{
+    size_t udp_len = 8 + len;
+    uint8_t *udp;
+    uint16_t csum;
+
+    if (!out || !src || !dst || !out_len || (!payload && len > 0))
+        return -EINVAL;
+    if (len > 0xffffu - 28 || cap < 20 + udp_len)
+        return -EMSGSIZE;
+    udp = out + 20;
+    if (len > 0)
+        memmove(udp + 8, payload, len);
+    wr16(udp, sport);
+    wr16(udp + 2, dport);
+    wr16(udp + 4, (uint16_t)udp_len);
+    wr16(udp + 6, 0);
+    csum = udp_checksum_ipv4(src, dst, udp, udp_len);
+    wr16(udp + 6, csum ? csum : 0xffffu);
+    return build_ipv4(17, src, dst, udp, udp_len, out, cap, out_len);
+}
+
 int ims_ip_build_udp_ipv4(uint8_t *out,
                           size_t out_len,
                           const uint8_t src_ip[4],
@@ -103,36 +183,9 @@ int ims_ip_build_udp_ipv4(uint8_t *out,
                           const uint8_t *payload,
                           size_t payload_len)
 {
-    size_t udp_len = 8 + payload_len;
-    size_t total_len = 20 + udp_len;
-    uint8_t *udp;
-    uint16_t csum;
+    size_t n = 0;
+    int rc = ims_ip_build_udp(src_port, dst_port, src_ip, dst_ip, payload,
+                              payload_len, out, out_len, &n);
 
-    if (!out || !src_ip || !dst_ip || (!payload && payload_len > 0))
-        return -EINVAL;
-    if (payload_len > 0xffffu - 28 || out_len < total_len)
-        return -EMSGSIZE;
-
-    memset(out, 0, total_len);
-    out[0] = 0x45;
-    out[1] = 0;
-    wr16(out + 2, (uint16_t)total_len);
-    wr16(out + 4, 0);
-    wr16(out + 6, 0x4000);
-    out[8] = 64;
-    out[9] = 17;
-    memcpy(out + 12, src_ip, 4);
-    memcpy(out + 16, dst_ip, 4);
-    wr16(out + 10, ipv4_header_checksum(out, 20));
-
-    udp = out + 20;
-    wr16(udp, src_port);
-    wr16(udp + 2, dst_port);
-    wr16(udp + 4, (uint16_t)udp_len);
-    if (payload_len > 0)
-        memcpy(udp + 8, payload, payload_len);
-    csum = udp_checksum_ipv4(src_ip, dst_ip, udp, udp_len);
-    wr16(udp + 6, csum ? csum : 0xffffu);
-
-    return (int)total_len;
+    return rc < 0 ? rc : (int)n;
 }

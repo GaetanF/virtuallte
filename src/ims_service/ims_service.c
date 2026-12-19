@@ -1377,6 +1377,7 @@ static void publish_registered(struct ims_service *svc)
     svc->info.regevent_ignored = svc->regevent_ignored;
     svc->info.regevent_actions = svc->regevent_actions;
     svc->info.regevent_last = (int)svc->regevent_last;
+    svc->ipsec_info.esp_without_sa = svc->esp_without_sa;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -1853,6 +1854,23 @@ static void apply_regevent(struct ims_service *svc, bool stopping)
     }
 }
 
+/* One datagram of the receive queue, on the worker: SIP over UDP to the
+ * engine; ESP is dropped and counted while there is no SA set to open it. */
+static void ims_rx_item(struct ims_service *svc, const struct ims_ip_item *ip)
+{
+    const uint8_t *pl;
+    size_t pl_len;
+    uint8_t proto;
+
+    if (ims_ip_parse_ipv4(ip->packet, ip->packet_len, &proto, &pl, &pl_len) == 0 &&
+        proto == IMS_IP_PROTO_ESP) {
+        svc->esp_without_sa++;
+        LOG_DBG(IMS, "IMS ESP packet dropped: no SA set (%zu bytes)", ip->packet_len);
+        return;
+    }
+    (void)ims_sip_engine_rx(svc->engine, ip->packet, ip->packet_len);
+}
+
 static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
                          bool stopping)
 {
@@ -1937,7 +1955,7 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
         pthread_mutex_unlock(&svc->lock);
         if (!have_ip)
             break;
-        (void)ims_sip_engine_rx(svc->engine, ip.packet, ip.packet_len);
+        ims_rx_item(svc, &ip);
     }
     /* Calls whose dialog a failed request ended, in those datagrams or in
      * the engine's timers just run: out of PJSIP's callbacks now. */
@@ -2322,6 +2340,17 @@ void ims_service_registration_info(struct ims_service *svc,
     pthread_mutex_unlock(&svc->lock);
 }
 
+void ims_service_ipsec_info(struct ims_service *svc,
+                            struct ims_service_ipsec_info *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!svc)
+        return;
+    pthread_mutex_lock(&svc->lock);
+    *out = svc->ipsec_info;
+    pthread_mutex_unlock(&svc->lock);
+}
+
 unsigned ims_service_aka_keys_anomalies(struct ims_service *svc)
 {
     unsigned n;
@@ -2694,21 +2723,40 @@ int ims_service_receive_ip(struct ims_service *svc, int psi,
         ims_rx_drop_warn(svc, packet, packet_len, "oversize");
         return -1;
     }
-    /* No IPv4 reassembly: a fragment of a UDP datagram is not a SIP message. */
-    if (packet_len >= 20 && (packet[0] >> 4) == 4 && packet[9] == 17 &&
+    /* No IPv4 reassembly: a fragment of a UDP datagram is not a SIP
+     * message, a fragment of an ESP packet cannot be opened. */
+    if (packet_len >= 20 && (packet[0] >> 4) == 4 &&
+        (packet[9] == 17 || packet[9] == IMS_IP_PROTO_ESP) &&
         ((packet[6] & 0x3f) | packet[7]) != 0) {
         ims_rx_drop_warn(svc, packet, packet_len, "fragmented");
         return -1;
     }
-    /* Only SIP is queued for the worker here; anything else on the IMS PDU is
-     * not ours. */
-    if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) != 0)
-        return -1;
-    if (ims_call_is_media_port(udp.dst_port))
-        return ims_voice_queue_media(svc, udp.dst_port, udp.payload,
-                                     udp.payload_len);
-    if (udp.dst_port != IMS_SIP_LOCAL_PORT)
-        return -1;
+    if (packet_len >= 20 && (packet[0] >> 4) == 4 && packet[9] == IMS_IP_PROTO_ESP) {
+        /* ESP for the IMS address (the SA sets are the worker's): queued
+         * whole, opened there. */
+        const uint8_t *pl;
+        size_t pl_len;
+        uint8_t proto;
+        bool ours;
+
+        if (ims_ip_parse_ipv4(packet, packet_len, &proto, &pl, &pl_len) != 0)
+            return -1;
+        pthread_mutex_lock(&svc->lock);
+        ours = svc->pdu.active && !memcmp(packet + 16, svc->pdu.ipv4, 4);
+        pthread_mutex_unlock(&svc->lock);
+        if (!ours)
+            return -1;
+    } else {
+        /* Only SIP is queued for the worker here; anything else on the IMS
+         * PDU is not ours. */
+        if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) != 0)
+            return -1;
+        if (ims_call_is_media_port(udp.dst_port))
+            return ims_voice_queue_media(svc, udp.dst_port, udp.payload,
+                                         udp.payload_len);
+        if (udp.dst_port != IMS_SIP_LOCAL_PORT)
+            return -1;
+    }
 
     pthread_mutex_lock(&svc->lock);
     if (((svc->ip_tail + 1) % IMS_IP_QUEUE_SIZE) == svc->ip_head) {
