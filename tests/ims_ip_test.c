@@ -76,6 +76,24 @@ static void test_build_udp_wrapper_identical(void)
     printf("test_build_udp_wrapper_identical: ok\n");
 }
 
+/* A UDP checksum that computes to 0 is sent as 0xffff (RFC 768): the
+ * payload's last two bytes set to the checksum of the payload with zeros
+ * there bring the sum to 0xffff. */
+static void test_udp_checksum_zero_sent_as_ffff(void)
+{
+    static const uint8_t src[4] = {10, 60, 0, 2}, dst[4] = {10, 60, 0, 1};
+    uint8_t pl[8] = {'S', 'I', 'P', '/', '2', '.', 0, 0};
+    uint8_t out[64];
+    size_t n = 0;
+
+    assert(ims_ip_build_udp(5062, 5060, src, dst, pl, sizeof(pl), out, sizeof(out), &n) == 0);
+    pl[6] = out[26];
+    pl[7] = out[27];
+    assert(ims_ip_build_udp(5062, 5060, src, dst, pl, sizeof(pl), out, sizeof(out), &n) == 0);
+    assert(out[26] == 0xff && out[27] == 0xff);
+    printf("test_udp_checksum_zero_sent_as_ffff: ok\n");
+}
+
 static void test_parse_ipv4_returns_proto(void)
 {
     static const uint8_t src[4] = {10, 60, 0, 1}, dst[4] = {10, 60, 0, 2};
@@ -133,6 +151,7 @@ int main(void)
 
     test_build_ipv4_proto50_header();
     test_build_udp_wrapper_identical();
+    test_udp_checksum_zero_sent_as_ffff();
     test_parse_ipv4_returns_proto();
     printf("ims_ip_test: OK\n");
     return 0;

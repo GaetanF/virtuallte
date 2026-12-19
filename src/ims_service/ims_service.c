@@ -2727,9 +2727,8 @@ int ims_service_receive_ip(struct ims_service *svc, int psi,
         return -1;
     }
     /* No IPv4 reassembly: a fragment of a UDP datagram is not a SIP
-     * message, a fragment of an ESP packet cannot be opened. */
-    if (packet_len >= 20 && (packet[0] >> 4) == 4 &&
-        (packet[9] == 17 || packet[9] == IMS_IP_PROTO_ESP) &&
+     * message (a fragment of an ESP packet is refused by its parse below). */
+    if (packet_len >= 20 && (packet[0] >> 4) == 4 && packet[9] == 17 &&
         ((packet[6] & 0x3f) | packet[7]) != 0) {
         ims_rx_drop_warn(svc, packet, packet_len, "fragmented");
         return -1;
