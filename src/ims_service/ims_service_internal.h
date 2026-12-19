@@ -357,6 +357,17 @@ void ims_svc_ipsec_cycle(struct ims_service *svc);
 void ims_svc_ipsec_wipe(struct ims_service *svc, const char *why);
 /* The registration's flow failed since last seen: ims_svc_ipsec_wipe. */
 void ims_svc_ipsec_follow_registration(struct ims_service *svc);
+/*
+ * Before a REGISTER is built: its security agreement (ipsec = required).
+ * An initial REGISTER, or one answering an invalid challenge, carries a
+ * new offer (fresh spi_uc, spi_us and port_uc, port_us kept: TS 24.229
+ * §5.1.1.2.2, §5.1.1.5.3, 24229a.txt:5179, :5499); the one answering a
+ * challenge on its temporary set repeats the challenged offer and carries
+ * the Security-Verify (:5481). The Contact is on port_us. Without IPsec,
+ * nothing: the historical REGISTER. -1 when no offer could be made: the
+ * REGISTER is not sent (a local failure, tried again later).
+ */
+int ims_svc_ipsec_before_register(struct ims_service *svc);
 /* After any change of the sets (on_challenge, on_registered...): the
  * engine's port_us and tags, the transactions to stop, the snapshot. */
 void ims_svc_ipsec_after(struct ims_service *svc);

@@ -363,6 +363,121 @@ static void test_challenges_akav2_first_answered(void)
     printf("test_challenges_akav2_first_answered: ok\n");
 }
 
+/*
+ * One REGISTER's text with its per-run values replaced by "@": the Via
+ * branch's unique part, the From tag, the Call-ID, and the cnonce and
+ * response of an Authorization (the response follows the cnonce).
+ */
+static void mask_register(const char *in, char *out, size_t cap)
+{
+    static const struct { const char *key, *stop; } k[] = {
+        { "branch=z9hG4bKPj", "\r\n;" }, { ";tag=", "\r\n;" },
+        { "Call-ID: ", "\r\n" }, { "cnonce=\"", "\"" },
+        { "response=\"", "\"" },
+    };
+    size_t o = 0;
+    const char *p = in;
+
+    while (*p && o + 2 < cap) {
+        size_t i, n = 0;
+
+        for (i = 0; i < sizeof(k) / sizeof(k[0]); i++)
+            if (!strncmp(p, k[i].key, strlen(k[i].key)))
+                break;
+        if (i == sizeof(k) / sizeof(k[0])) {
+            out[o++] = *p++;
+            continue;
+        }
+        n = strlen(k[i].key);
+        assert(o + n + 2 < cap);
+        memcpy(out + o, p, n);
+        o += n;
+        p += n;
+        /* An empty value (the initial REGISTER's response="") stays as is. */
+        if (strspn(p, k[i].stop) == 0) {
+            p += strcspn(p, k[i].stop);
+            out[o++] = '@';
+        }
+    }
+    out[o] = '\0';
+}
+
+/*
+ * ipsec = disabled: the initial REGISTER and the REGISTER answering its
+ * challenge are, byte for byte, those of the base this IPsec work started
+ * from (captured there): no Security-Client, no sec-agree option tag,
+ * "Supported: path", Contact and Via on 5062, sent from 5062 to 5060. The
+ * fields excluded from the comparison are the per-run ones only (Via branch,
+ * From tag, Call-ID, cnonce, and the response computed with that cnonce):
+ * the AKA fields are otherwise compared too.
+ */
+static void test_disabled_register_golden_ipsec_dimension(void)
+{
+    static const char golden1[] =
+        "REGISTER sip:ims.mnc001.mcc208.3gppnetwork.org SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 10.60.0.2:5062;rport;branch=z9hG4bKPj@\r\n"
+        "Max-Forwards: 70\r\n"
+        "From: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>;tag=@\r\n"
+        "To: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>\r\n"
+        "Contact: <sip:208010123456789@10.60.0.2:5062>;+g.3gpp.smsip\r\n"
+        "Call-ID: @\r\n"
+        "CSeq: 1 REGISTER\r\n"
+        "Authorization: Digest username=\"208010123456789@ims.mnc001.mcc208.3gppnetwork.org\", realm=\"ims.mnc001.mcc208.3gppnetwork.org\", uri=\"sip:ims.mnc001.mcc208.3gppnetwork.org\", nonce=\"\", response=\"\"\r\n"
+        "Expires: 600000\r\n"
+        "Supported: path\r\n"
+        "Allow: MESSAGE\r\n"
+        "Content-Length:  0\r\n"
+        "\r\n";
+    static const char golden2[] =
+        "REGISTER sip:ims.mnc001.mcc208.3gppnetwork.org SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 10.60.0.2:5062;rport;branch=z9hG4bKPj@\r\n"
+        "Max-Forwards: 70\r\n"
+        "From: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>;tag=@\r\n"
+        "To: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>\r\n"
+        "Contact: <sip:208010123456789@10.60.0.2:5062>;+g.3gpp.smsip\r\n"
+        "Call-ID: @\r\n"
+        "CSeq: 2 REGISTER\r\n"
+        "Authorization: Digest username=\"208010123456789@ims.mnc001.mcc208.3gppnetwork.org\", realm=\"ims.mnc001.mcc208.3gppnetwork.org\", nonce=\"I1U8vpY3qJ0hiuZNrke/NVXzKLQ1d7m5Sp/6w1Tfr7M=\", uri=\"sip:ims.mnc001.mcc208.3gppnetwork.org\", response=\"@\", algorithm=AKAv1-MD5, qop=auth, nc=00000001, cnonce=\"@\"\r\n"
+        "Expires: 600000\r\n"
+        "Supported: path\r\n"
+        "Allow: MESSAGE\r\n"
+        "Content-Length:  0\r\n"
+        "\r\n";
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct sip_peer peer;
+    struct peer_msg reg1, reg2;
+    char nonce[64], www[256], m1[PEER_MAX_MSG], m2[PEER_MAX_MSG];
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.ims.ipsec == UE_IMS_IPSEC_DISABLED);
+    snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
+    snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
+    assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
+    peer_init(&peer, svc);
+    peer_activate(&peer);
+    make_nonce(nonce);
+    make_www(nonce, www, sizeof(www));
+    assert(peer_wait(&peer, "REGISTER ", 3000, &reg1) == 0);
+    {
+        char hdr[300];
+
+        snprintf(hdr, sizeof(hdr), "WWW-Authenticate: %s\r\n", www);
+        peer_respond(&peer, &reg1, 401, "Unauthorized", hdr, NULL, NULL, 0);
+    }
+    assert(peer_wait(&peer, "REGISTER ", 3000, &reg2) == 0);
+    mask_register(reg1.text, m1, sizeof(m1));
+    mask_register(reg2.text, m2, sizeof(m2));
+    if (strcmp(m1, golden1) || strcmp(m2, golden2))
+        fprintf(stderr, "--- REGISTER 1 ---\n%s--- REGISTER 2 ---\n%s---\n", m1, m2);
+    assert(!strcmp(m1, golden1) && !strcmp(m2, golden2));
+    assert(reg1.src_port == 5062 && reg1.dst_port == 5060);
+    assert(reg2.src_port == 5062 && reg2.dst_port == 5060);
+    ims_service_destroy(svc);
+    printf("test_disabled_register_golden_ipsec_dimension: ok\n");
+}
+
 /* What the peer had received when the USIM state recorded the challenge. */
 struct accept_probe {
     struct sip_peer *peer;
@@ -1347,6 +1462,7 @@ int main(void)
     /* First: the processes forked there start pjlib themselves. */
     test_two_processes_distinct_branches();
     test_two_engines_distinct_branches();
+    test_disabled_register_golden_ipsec_dimension();
     test_challenges_akav2_first_answered();
     test_accept_before_response();
     test_rx_queues_esp();

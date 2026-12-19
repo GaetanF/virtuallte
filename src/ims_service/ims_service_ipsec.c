@@ -227,6 +227,46 @@ void ims_svc_ipsec_wipe(struct ims_service *svc, const char *why)
     ims_svc_ipsec_after(svc);
 }
 
+int ims_svc_ipsec_before_register(struct ims_service *svc)
+{
+    struct ims_registration *reg = &svc->reg;
+    char sc[IMS_SECAGREE_HDR_MAX];
+
+    reg->sec_client = NULL;
+    if (!svc->ips.ip) {
+        reg->sec_verify[0] = '\0';
+        reg->contact_port = 0;
+        return 0;
+    }
+    if (reg->state != IMS_REG_REGISTERING) {
+        /* The binding's Contact stays on port_us. */
+        reg->sec_verify[0] = '\0';
+        reg->contact_port = ims_ipsec_port_us(svc->ips.ip);
+        return 0;
+    }
+    if (!reg->auth_register) {
+        reg->sec_verify[0] = '\0';
+        if (ims_ipsec_offer(svc->ips.ip, sc, sizeof(sc)) < 0) {
+            struct ims_ipsec_status st;
+
+            ims_ipsec_get_status(svc->ips.ip, &st);
+            LOG_ERR(IMS, "IMS IPsec: no Security-Client could be offered (%s): "
+                    "REGISTER not sent", ims_ipsec_reason_name(st.reason));
+            ims_svc_ipsec_publish(svc);
+            return -1;
+        }
+    }
+    reg->sec_client = ims_ipsec_current_offer(svc->ips.ip);
+    reg->contact_port = ims_ipsec_port_us(svc->ips.ip);
+    if (!reg->sec_client[0])
+        return -1;
+    LOG_DBG(IMS, "IMS IPsec: REGISTER %s Security-Client (port_us %u)",
+            reg->auth_register ? "repeats the challenged" : "offers a new",
+            reg->contact_port);
+    ims_svc_ipsec_publish(svc);
+    return 0;
+}
+
 void ims_svc_ipsec_follow_registration(struct ims_service *svc)
 {
     if (!svc->ips.ip || svc->reg.flows_failed == svc->ips.seen_flows_failed)

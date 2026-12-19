@@ -1091,6 +1091,17 @@ void ims_reg_set_random(struct ims_registration *reg,
     reg->random_ud = ud;
 }
 
+/* The Contact on the local address, at `port`. */
+static void contact_build(struct ims_registration *reg, uint16_t port)
+{
+    const uint8_t *ip = reg->local_ip;
+
+    snprintf(reg->contact, sizeof(reg->contact),
+             "<sip:%s@%u.%u.%u.%u:%u>;+g.3gpp.smsip%s",
+             reg->id.contact_user, ip[0], ip[1], ip[2], ip[3], port,
+             reg->id.mmtel ? k_mmtel_tag : "");
+}
+
 enum ims_reg_event ims_reg_start(struct ims_registration *reg,
                                  const uint8_t local_ip[4],
                                  uint16_t local_port,
@@ -1098,11 +1109,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
 {
     memcpy(reg->local_ip, local_ip, 4);
     reg->local_port = local_port;
-    snprintf(reg->contact, sizeof(reg->contact),
-             "<sip:%s@%u.%u.%u.%u:%u>;+g.3gpp.smsip%s",
-             reg->id.contact_user,
-             local_ip[0], local_ip[1], local_ip[2], local_ip[3], local_port,
-             reg->id.mmtel ? k_mmtel_tag : "");
+    contact_build(reg, local_port);
     pcscf_use(reg, now_ms);
     if (!reg->access) {
         /* Nothing can leave: the first attempt is held for the access, a
@@ -1628,8 +1635,9 @@ static int build_authorization(struct ims_registration *reg, char *out,
     int rc;
 
     if (!reg->have_challenge) {
-        /* TS 24.229 §5.1.1.2.1: initial REGISTER without IPsec still carries
-         * the private identity in an empty Authorization header. */
+        /* The initial REGISTER, with or without IPsec, carries the private
+         * identity in an Authorization header with an empty nonce and
+         * response (TS 24.229 §5.1.1.2.2, 24229a.txt:5170-5175). */
         snprintf(out, cap,
                  "Digest username=\"%s\", realm=\"%s\", uri=\"%s\", "
                  "nonce=\"\", response=\"\"",
@@ -1752,6 +1760,7 @@ int ims_reg_build_request(struct ims_registration *reg,
                           struct ims_reg_request *out)
 {
     size_t n = 0;
+    bool auth;
     int rc;
 
     if (reg->state != IMS_REG_REGISTERING && reg->state != IMS_REG_REFRESHING &&
@@ -1774,13 +1783,34 @@ int ims_reg_build_request(struct ims_registration *reg,
     rc = build_authorization(reg, out->authorization, sizeof(out->authorization),
                              out->request_uri);
     ims_reg_wipe_aka(reg);
+    auth = reg->auth_register;
+    reg->auth_register = false;
     if (rc != 0)
         return -1;
 
+    /* With IPsec, the protected server port in the Contact (TS 24.229
+     * §5.1.1.2.2, 24229a.txt:5177; the REGISTER answering the challenge
+     * repeats the challenged one's header fields, :5473, so the unprotected
+     * initial REGISTER carries it too), and the security agreement (RFC
+     * 3329 via §5.1.1.2.2, :5179; §5.1.1.5.1, :5481). Without it, the
+     * historical REGISTER. */
+    if (reg->contact_port)
+        contact_build(reg, reg->contact_port);
     out->headers[n++] = (struct ims_sip_header){ "Authorization", out->authorization };
     out->headers[n++] = (struct ims_sip_header){ "Expires", out->expires };
-    out->headers[n++] = (struct ims_sip_header){ "Supported", "path" };
+    if (reg->sec_client && reg->sec_client[0]) {
+        out->headers[n++] = (struct ims_sip_header){ "Supported", "path, sec-agree" };
+        out->headers[n++] = (struct ims_sip_header){ "Require", "sec-agree" };
+        out->headers[n++] = (struct ims_sip_header){ "Proxy-Require", "sec-agree" };
+        out->headers[n++] = (struct ims_sip_header){ "Security-Client", reg->sec_client };
+        if (reg->sec_verify[0])
+            out->headers[n++] = (struct ims_sip_header){ "Security-Verify",
+                                                         reg->sec_verify };
+    } else {
+        out->headers[n++] = (struct ims_sip_header){ "Supported", "path" };
+    }
     out->headers[n++] = (struct ims_sip_header){ "Allow", out->allow };
+    out->req.auth_register = auth;
 
     reg->cseq++;
     out->req.method = "REGISTER";

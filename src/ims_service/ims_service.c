@@ -317,6 +317,7 @@ static void send_register(struct ims_service *svc)
     /* Via the P-CSCF the registration chose (the same one, unless the
      * worker's pass started an initial registration elsewhere). */
     if (bind_transport(svc) == 0 &&
+        ims_svc_ipsec_before_register(svc) == 0 &&
         ims_reg_build_request(&svc->reg, &out) == 0)
         rc = ims_sip_engine_send(svc->engine, &out.req, on_register_response,
                                  svc);

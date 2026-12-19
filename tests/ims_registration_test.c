@@ -6206,8 +6206,66 @@ static void test_ck_ik_wiped_on_stop_before_build(void)
     assert(bytes_zero(&reg.aka, sizeof(reg.aka)));
 }
 
+/* The value of header `name` of a built REGISTER, NULL when absent. */
+static const char *req_hdr(const struct ims_reg_request *req, const char *name)
+{
+    for (size_t i = 0; i < req->req.n_headers; i++)
+        if (!strcmp(req->req.headers[i].name, name))
+            return req->req.headers[i].value;
+    return NULL;
+}
+
+/*
+ * With a Security-Client to offer, the REGISTER carries the security
+ * agreement (TS 24.229 §5.1.1.2.2, 24229a.txt:5179; RFC 3329 §2.3.1):
+ * Security-Client, Require and Proxy-Require sec-agree, sec-agree in
+ * Supported, a Security-Verify only when one is set; the Contact on
+ * contact_port; auth_register handed to the request once. Without, the
+ * historical headers.
+ */
+static void test_sec_agree_headers_built(void)
+{
+    struct ims_reg_identity id = identity();
+    struct ims_registration reg;
+    struct ims_reg_request req;
+    struct ims_reg_response r = challenge(true);
+    static const char sc[] = "ipsec-3gpp;alg=hmac-sha-1-96;spi-c=1;spi-s=2;port-c=6000;port-s=6001";
+
+    reg_init(&reg, &id);
+    assert(ims_reg_start(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!req_hdr(&req, "Security-Client") && !req_hdr(&req, "Require") &&
+           !req_hdr(&req, "Proxy-Require") && !req_hdr(&req, "Security-Verify"));
+    assert(!strcmp(req_hdr(&req, "Supported"), "path"));
+    assert(strstr(req.req.contact, "@10.60.0.2:5062>") && !req.req.auth_register);
+    assert(req.req.n_headers == 4);
+
+    assert(ims_reg_restart(&reg, IP, 5062, 0) == IMS_REG_EV_SEND);
+    reg.sec_client = sc;
+    reg.contact_port = 6001;
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req_hdr(&req, "Security-Client"), sc));
+    assert(!strcmp(req_hdr(&req, "Require"), "sec-agree"));
+    assert(!strcmp(req_hdr(&req, "Proxy-Require"), "sec-agree"));
+    assert(!strcmp(req_hdr(&req, "Supported"), "path, sec-agree"));
+    assert(!req_hdr(&req, "Security-Verify"));
+    assert(strstr(req.req.contact, "@10.60.0.2:6001>;+g.3gpp.smsip"));
+    assert(!req.req.auth_register);
+
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    snprintf(reg.sec_verify, sizeof(reg.sec_verify), "ipsec-3gpp;alg=hmac-sha-1-96;spi-c=9");
+    reg.auth_register = true;
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strcmp(req_hdr(&req, "Security-Verify"), reg.sec_verify));
+    assert(!strcmp(req_hdr(&req, "Security-Client"), sc));
+    assert(req.req.auth_register && !reg.auth_register);
+    assert(req.req.n_headers == 8);
+    printf("test_sec_agree_headers_built: ok\n");
+}
+
 int main(void)
 {
+    test_sec_agree_headers_built();
     test_ck_ik_wiped_on_dereg_round_limit();
     test_dereg_third_invalid_leaves_nothing();
     test_ck_ik_wiped_on_stop_before_build();

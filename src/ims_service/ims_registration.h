@@ -18,6 +18,7 @@
 
 #include "../runtime/ue_instance_config.h"
 #include "../ue_engine/ue_usim_state.h"
+#include "ims_secagree.h"
 #include "ims_sip_engine.h"
 
 #define IMS_REG_MAX_ROUTES  4
@@ -312,6 +313,27 @@ struct ims_registration {
     bool challenge_accepted;
     unsigned rand_seen_refused;         /* challenges refused for it */
 
+    /*
+     * The security agreement of the next REGISTER built (ipsec = required,
+     * TS 24.229 §5.1.1.2.2, §5.1.1.5.1), set by the service before each
+     * build; with sec_client NULL or "" the REGISTER carries none of it
+     * (ipsec = disabled: the historical bytes).
+     *  - sec_client: the Security-Client value (the IPsec state's offer),
+     *    with "Require: sec-agree" and "Proxy-Require: sec-agree", and
+     *    "sec-agree" in Supported;
+     *  - sec_verify: the Security-Verify value, "" for none (the REGISTER
+     *    answering a challenge mirrors that 401's Security-Server);
+     *  - contact_port: the Contact's port (the protected server port
+     *    port_us), 0 for local_port;
+     *  - auth_register: the REGISTER built next answers the challenge whose
+     *    temporary security associations were set up (its transaction goes
+     *    on them); the build hands it to the request and clears it.
+     */
+    const char *sec_client;
+    char sec_verify[IMS_SECAGREE_HDR_MAX];
+    uint16_t contact_port;
+    bool auth_register;
+
     uint32_t granted_expires;
     /* When the binding of the last 2xx ends (0: no binding, or its expiry
      * served): never moved but by a new 2xx, an outage included. */
@@ -439,7 +461,7 @@ struct ims_registration {
 /* Storage for one built REGISTER; the request points into it. */
 struct ims_reg_request {
     struct ims_sip_request req;
-    struct ims_sip_header headers[4];
+    struct ims_sip_header headers[8];
     char request_uri[128];
     char from_to[200];
     char expires[16];

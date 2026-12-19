@@ -268,6 +268,114 @@ static enum ims_sms_result sms_result(struct ims_service *svc, uint32_t ref, uns
 }
 
 /* ------------------------------------------------------------------------ */
+/* the security agreement of the REGISTER                                    */
+/* ------------------------------------------------------------------------ */
+
+/* The UE's side of a Security-Client value (its first mechanism). */
+static struct ims_sec_local sc_local(const char *sc)
+{
+    const char *q = strstr(sc, "spi-c=");
+    unsigned long a, b;
+    unsigned c, d;
+
+    assert(q && sscanf(q, "spi-c=%lu;spi-s=%lu;port-c=%u;port-s=%u", &a, &b, &c, &d) == 4);
+    return (struct ims_sec_local){ (uint32_t)a, (uint32_t)b, (uint16_t)c, (uint16_t)d };
+}
+
+/* The port of a Contact "<sip:user@a.b.c.d:port>...". */
+static unsigned contact_port_of(const char *text)
+{
+    char v[512];
+    const char *at, *colon;
+
+    assert(sip_hdr(text, "Contact", v, sizeof(v)) == 0);
+    at = strchr(v, '@');
+    assert(at);
+    colon = strchr(at, ':');
+    assert(colon);
+    return (unsigned)strtoul(colon + 1, NULL, 10);
+}
+
+/*
+ * ipsec = required: the initial REGISTER offers the security agreement
+ * (TS 24.229 §5.1.1.2.2, 24229a.txt:5179; RFC 3329): a Security-Client,
+ * "Require: sec-agree", "Proxy-Require: sec-agree", sec-agree in Supported,
+ * and no Security-Verify (no Security-Server known yet).
+ */
+static void test_required_initial_register_headers(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, NULL, 0);
+    struct peer_msg m;
+    char v[512];
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(sip_hdr(m.text, "Security-Client", v, sizeof(v)) == 0);
+    assert(!strncmp(v, "ipsec-3gpp;", 11) && strstr(v, "ealg=aes-gcm-us"));
+    (void)sc_local(v);
+    assert(sip_hdr(m.text, "Require", v, sizeof(v)) == 0 && !strcmp(v, "sec-agree"));
+    assert(sip_hdr(m.text, "Proxy-Require", v, sizeof(v)) == 0 && !strcmp(v, "sec-agree"));
+    assert(sip_hdr(m.text, "Supported", v, sizeof(v)) == 0 && !strcmp(v, "path, sec-agree"));
+    assert(sip_hdr(m.text, "Security-Verify", v, sizeof(v)) != 0);
+    assert(sip_hdr_count(m.text, "Security-Client") == 1);
+    /* The initial REGISTER's Authorization: empty nonce and response
+     * (24229a.txt:5169-5174), as without IPsec. */
+    assert(sip_hdr(m.text, "Authorization", v, sizeof(v)) == 0 &&
+           strstr(v, "nonce=\"\", response=\"\""));
+    finish(svc, NULL);
+    printf("test_required_initial_register_headers: ok\n");
+}
+
+/*
+ * Its Contact names the protected server port port_us of the offer
+ * (24229a.txt:5177; the REGISTER answering the challenge repeats it,
+ * :5473), chosen in [ims] ipsec_port_range, never 5062.
+ */
+static void test_required_contact_port_us(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, NULL, 0);
+    struct ue_instance_config cfg;
+    struct ims_sec_local ue;
+    struct peer_msg m;
+    char v[512];
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(sip_hdr(m.text, "Security-Client", v, sizeof(v)) == 0);
+    ue = sc_local(v);
+    assert(contact_port_of(m.text) == ue.port_us && ue.port_us != 5062);
+    assert(ue.port_us >= cfg.ims.ipsec_port_lo && ue.port_us <= cfg.ims.ipsec_port_hi);
+    assert(ue.port_uc >= cfg.ims.ipsec_port_lo && ue.port_uc <= cfg.ims.ipsec_port_hi);
+    finish(svc, NULL);
+    printf("test_required_contact_port_us: ok\n");
+}
+
+/*
+ * The initial REGISTER is the unprotected bootstrap (NR-A17; 33203.txt:1379):
+ * plaintext from 5062 to 5060, its Via sent-by 5062 (port_us only once the
+ * REGISTER is protected, 24229a.txt:5178), the offer pending, no set.
+ */
+static void test_required_initial_register_unprotected_from_5062(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, NULL, 0);
+    struct peer_msg m;
+    char via[256];
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(m.esp_set == -1 && m.src_port == 5062 && m.dst_port == 5060);
+    assert(sip_hdr(m.text, "Via", via, sizeof(via)) == 0 && strstr(via, ":5062;"));
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_OFFERED && i.status.n_sets == 0 &&
+                   i.tx_refused_unprotected == 0);
+    finish(svc, NULL);
+    printf("test_required_initial_register_unprotected_from_5062: ok\n");
+}
+
+/* ------------------------------------------------------------------------ */
 /* out                                                                       */
 /* ------------------------------------------------------------------------ */
 
@@ -732,21 +840,27 @@ static void test_temporary_set_takes_register_responses_only(void)
 
 /* A plaintext 401 with no offer pending (NONE): not the answer to a
  * bootstrap REGISTER that offered, dropped; the registration never sees
- * it. */
+ * it. The initial REGISTER offers (its own offer); the offer is withdrawn
+ * (every set and the offer gone, as the PDU's loss) before the 401. */
 static void test_required_plain_401_dropped_without_offer(void)
 {
     static struct sip_peer peer;
-    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
-    char nonce[128], www[256];
+    static const struct peer_rule silent[] = {
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, silent, 1);
+    char nonce[128], www[256], hdr[300];
     struct peer_msg m;
 
     make_nonce_rand_sqn(RAND, SQN, false, nonce);
     snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
              nonce);
-    peer_set_challenge(&peer, www, nonce);
     assert(ipinfo(svc).status.state == IMS_IPSEC_NONE);
     peer_activate(&peer);
     assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == -1);
+    assert(seam_run(svc, (struct seam){ .op = SEAM_WIPE }).st.state == IMS_IPSEC_NONE);
+    snprintf(hdr, sizeof(hdr), "WWW-Authenticate: %s\r\n", www);
+    peer_respond(&peer, &m, 401, "Unauthorized", hdr, NULL, NULL, 0);
     WAIT_INFO(svc, i.rx_refused_unprotected >= 1);
     /* No answer to the challenge (a retransmission of the first is the
      * same transaction, not a second one). */
@@ -1624,6 +1738,9 @@ int main(void)
     }
     RUN(test_seam_needs_worker);
     RUN(test_initial_register_on_live_set);
+    RUN(test_required_initial_register_headers);
+    RUN(test_required_contact_port_us);
+    RUN(test_required_initial_register_unprotected_from_5062);
     RUN(test_protected_port_never_plaintext);
     RUN(test_required_no_plain_after_security_client);
     RUN(test_refresh_offer_never_allows_plain_register);
