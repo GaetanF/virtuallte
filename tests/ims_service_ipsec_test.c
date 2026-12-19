@@ -1,0 +1,1141 @@
+/*
+ * The IMS service with ipsec = required (test build, IMS_IPSEC_TESTING):
+ * what leaves protected, what is refused, what is taken (TS 33.203 §7.1,
+ * 33203.txt:1379; §7.4, :1563-1575), against sip_test_peer in ESP mode.
+ *
+ * The sets are made on the worker by the test seam
+ * (ims_service_test_ipsec): the security agreement of the REGISTER
+ * (Security-Client, the 401's Security-Server) is not this file's.
+ */
+
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "esp_test_peer.h"
+#include "sip_test_peer.h"
+#include "ims_usim_fake.h"
+#include "aka_test_vectors.h"
+
+#include "../src/common/log.h"
+#include "../src/ims_service/ims_ip.h"
+#include "../src/ims_service/ims_ipsec.h"
+#include "../src/ims_service/ims_registration.h"
+#include "../src/ims_service/ims_service_internal.h"
+#include "../src/ims_service/ims_sip_engine.h"
+#include "../src/runtime/ue_instance_config.h"
+
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#define SLOW_SANITIZER 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer) || __has_feature(address_sanitizer)
+#define SLOW_SANITIZER 1
+#endif
+#endif
+#ifndef SLOW_SANITIZER
+#define SLOW_SANITIZER 0
+#endif
+
+static const struct ims_sip_test_timers k_timers = {
+    .t1_ms = 50, .t2_ms = 400, .timeout_ms = 64 * 50,
+};
+
+static const uint8_t CK[16] = { 0xb4, 0x0b, 0xa9, 0xa3, 0xc5, 0x8b, 0x2a, 0x05,
+                                0xbb, 0xf0, 0xd9, 0x87, 0xb2, 0x1b, 0xf8, 0xcb };
+static const uint8_t IK[16] = { 0xf7, 0x69, 0xbc, 0xd7, 0x51, 0x04, 0x46, 0x04,
+                                0x12, 0x76, 0x72, 0x71, 0x1c, 0x6d, 0x34, 0x41 };
+
+/* [SCA-len=0] SUBMIT to +33611223344, "hi". */
+static const uint8_t k_sms[] = {0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
+                                0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x02,
+                                0xe8, 0x34};
+
+static struct ims_usim_fake g_usims[16];
+static unsigned g_n_usims;
+
+static void permissive_usim(struct ims_service *svc)
+{
+    struct ims_usim_fake *f = &g_usims[g_n_usims++ % 16];
+    struct ims_usim_ops ops;
+
+    fake_init_permissive(f);
+    ops = fake_ops(f);
+    ims_service_set_usim(svc, &ops);
+}
+
+static void ms_sleep(unsigned ms)
+{
+    nanosleep(&(struct timespec){ ms / 1000, (long)(ms % 1000) * 1000000L }, NULL);
+}
+
+static struct ims_service_ipsec_info ipinfo(struct ims_service *svc)
+{
+    struct ims_service_ipsec_info i;
+
+    ims_service_ipsec_info(svc, &i);
+    return i;
+}
+
+/* The counters are published at the worker's next pass: `cond` on the
+ * snapshot `i` within a second. */
+#define WAIT_INFO(svc, cond)                                                  \
+    do {                                                                      \
+        uint64_t end_ = test_now_ms() + 1000;                                 \
+        struct ims_service_ipsec_info i;                                      \
+        for (;;) {                                                            \
+            i = ipinfo(svc);                                                  \
+            if ((cond) || test_now_ms() >= end_)                              \
+                break;                                                        \
+            ms_sleep(5);                                                      \
+        }                                                                     \
+        assert(cond);                                                         \
+    } while (0)
+
+static int is_registered(void *ud)
+{
+    return ims_service_registered(ud);
+}
+
+/* ------------------------------------------------------------------------ */
+/* the seam: sets made on the worker                                         */
+/* ------------------------------------------------------------------------ */
+
+enum seam_op {
+    SEAM_INSTALL,        /* a set: offer, 401, and its 200 when `registered` */
+    SEAM_OFFER,          /* an offer pending, no set */
+    SEAM_FAIL,           /* an initial registration failed (FAILED, r) */
+    SEAM_WIPE,           /* every set gone (as the PDU's loss) */
+    SEAM_STATUS,
+};
+
+struct seam {
+    enum seam_op op;
+    struct sip_peer *peer;      /* SEAM_INSTALL: its esp_peer gets the set too */
+    bool registered;
+    unsigned k;                 /* SEAM_INSTALL: the set's own SPIs and RAND */
+    enum ims_ipsec_reason r;
+    /* out */
+    enum ims_ipsec_reason got;
+    int peer_set;
+    struct ims_ipsec_status st;
+    bool had_ipsec;
+};
+
+static void seam_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct seam *s = ud;
+    char sc[512], srv[256], verify[512];
+    const char *v[1] = { srv };
+    struct ims_ipsec_verdict vd[4];
+    struct ims_sec_local ue;
+    uint8_t rand[16];
+    size_t nv;
+    uint32_t spi_pc = 2000001u + 10u * s->k, spi_ps = 2000002u + 10u * s->k;
+    uint16_t port_pc = (uint16_t)(6100 + 2 * s->k), port_ps = (uint16_t)(6101 + 2 * s->k);
+
+    s->had_ipsec = ip != NULL;
+    if (!ip)
+        return;
+    switch (s->op) {
+    case SEAM_OFFER:
+        assert(ims_ipsec_offer(ip, sc, sizeof(sc)) > 0);
+        break;
+    case SEAM_FAIL:
+        ims_ipsec_fail(ip, s->r);
+        break;
+    case SEAM_WIPE:
+        ims_ipsec_wipe_all(ip);
+        break;
+    case SEAM_STATUS:
+        break;
+    case SEAM_INSTALL: {
+        const char *q;
+        unsigned long a, b;
+        unsigned c, d;
+
+        assert(ims_ipsec_offer(ip, sc, sizeof(sc)) > 0);
+        q = strstr(sc, "spi-c=");
+        assert(q && sscanf(q, "spi-c=%lu;spi-s=%lu;port-c=%u;port-s=%u", &a, &b, &c, &d) == 4);
+        ue = (struct ims_sec_local){ (uint32_t)a, (uint32_t)b, (uint16_t)c, (uint16_t)d };
+        snprintf(srv, sizeof(srv), "ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=%u;spi-s=%u;"
+                 "port-c=%u;port-s=%u", spi_pc, spi_ps, port_pc, port_ps);
+        memset(rand, (int)(7 + s->k), sizeof(rand));
+        s->got = ims_ipsec_on_challenge(ip, v, 1, CK, IK, rand, ims_service_now_ms(),
+                                        verify, sizeof(verify), vd, 4, &nv);
+        assert(s->got == IMS_IPSEC_R_NONE);
+        if (s->registered)
+            ims_ipsec_on_registered(ip, 600, ims_service_now_ms());
+        pthread_mutex_lock(&s->peer->lock);
+        s->peer_set = esp_peer_install(s->peer->esp, IMS_SEC_SUITE_AES_GCM_US, CK, IK,
+                                       &ue, spi_pc, spi_ps, port_pc, port_ps);
+        pthread_mutex_unlock(&s->peer->lock);
+        assert(s->peer_set >= 0);
+        break;
+    }
+    }
+    ims_ipsec_get_status(ip, &s->st);
+}
+
+static struct seam seam_run(struct ims_service *svc, struct seam s)
+{
+    assert(ims_service_test_ipsec(svc, seam_fn, &s) == 0);
+    return s;
+}
+
+static struct seam install(struct ims_service *svc, struct sip_peer *peer, unsigned k,
+                           bool registered)
+{
+    return seam_run(svc, (struct seam){ .op = SEAM_INSTALL, .peer = peer, .k = k,
+                                        .registered = registered });
+}
+
+/* ------------------------------------------------------------------------ */
+/* setup                                                                     */
+/* ------------------------------------------------------------------------ */
+
+static struct ims_service *make(struct sip_peer *peer, struct esp_peer *esp,
+                                enum ue_ims_ipsec_mode ipsec, const struct peer_rule *rules,
+                                size_t n)
+{
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+
+    ims_sip_engine_test_set_timers(&k_timers);
+    ims_reg_test_set_backoff(1000, 60000);
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.ims.ipsec = ipsec;
+    snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
+    snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
+    assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
+    peer_init(peer, svc);
+    for (size_t i = 0; i < n; i++)
+        peer_script(peer, &rules[i]);
+    if (esp) {
+        esp_peer_init(esp);
+        peer_esp(peer, esp);
+    }
+    return svc;
+}
+
+static const struct peer_rule k_accept[] = {
+    { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    { .method = "MESSAGE", .act = PEER_ACT_ACCEPT },
+};
+
+/* Required, a set registered with the peer before the PDU: the initial
+ * REGISTER goes on it, registered on return. */
+static struct ims_service *start_on_set(struct sip_peer *peer, struct esp_peer *esp,
+                                        const struct peer_rule *rules, size_t n)
+{
+    struct ims_service *svc = make(peer, esp, UE_IMS_IPSEC_REQUIRED, rules, n);
+
+    install(svc, peer, 0, true);
+    peer_activate(peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    return svc;
+}
+
+static void finish(struct ims_service *svc, struct esp_peer *esp)
+{
+    ims_service_destroy(svc);
+    if (esp)
+        esp_peer_wipe(esp);
+    ims_sip_engine_test_set_timers(NULL);
+    ims_reg_test_set_backoff(0, 0);
+}
+
+static enum ims_sms_result sms_result(struct ims_service *svc, uint32_t ref, unsigned ms)
+{
+    uint64_t end = test_now_ms() + ms;
+    enum ims_sms_result res = IMS_SMS_RESULT_NONE;
+    bool done = false;
+
+    for (;;) {
+        assert(ims_service_poll_sms_result(svc, ref, &done, &res) == 0);
+        if (done || test_now_ms() >= end)
+            return done ? res : IMS_SMS_RESULT_NONE;
+        ms_sleep(5);
+    }
+}
+
+/* ------------------------------------------------------------------------ */
+/* out                                                                       */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * A set alive when the initial registration starts: its REGISTER goes on
+ * cur (24229a.txt:5021, :5190-5191; 33203.txt:1563-1567), not in
+ * plaintext; the sent-by of its Via is port_us.
+ */
+static void test_initial_register_on_live_set(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct seam s = install(svc, &peer, 0, true);
+    struct peer_msg m;
+    char via[256];
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    assert(peer_wait(&peer, "REGISTER", 0, &m) == 0);
+    assert(m.esp_set == s.peer_set && m.src_port == s.st.sets[0].port_uc &&
+           m.dst_port == s.st.sets[0].port_ps);
+    assert(sip_hdr(m.text, "Via", via, sizeof(via)) == 0);
+    {
+        char want[32];
+
+        snprintf(want, sizeof(want), ":%u;", s.st.sets[0].port_us);
+        assert(strstr(via, want));
+    }
+    assert(peer_esp_plain_requests(&peer) == 0);
+    assert(ipinfo(svc).required && ipinfo(svc).status.n_sets == 1 &&
+           ipinfo(svc).tx_refused_unprotected == 0);
+    finish(svc, &esp);
+    printf("test_initial_register_on_live_set: ok\n");
+}
+
+/*
+ * With a set, an MO MESSAGE goes protected; once the set is gone (the
+ * registration still standing), a MESSAGE is never sent in plaintext
+ * instead: refused, the SMS failed.
+ */
+static void test_protected_port_never_plaintext(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
+    struct peer_msg m;
+    uint32_t ref = 0;
+
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 1000, &m) == 0 && m.esp_set == 0);
+
+    seam_run(svc, (struct seam){ .op = SEAM_WIPE });
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(sms_result(svc, ref, 2000) == IMS_SMS_RESULT_SEND_FAILED);
+    assert(peer_count(&peer, "MESSAGE") == 1);
+    WAIT_INFO(svc, i.tx_refused_unprotected >= 1);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_protected_port_never_plaintext: ok\n");
+}
+
+/*
+ * After the Security-Client (an offer pending) and with a set held, the
+ * REGISTERs that follow are all protected: a refresh while an offer is
+ * pending is on cur, never the plaintext bootstrap.
+ */
+static void test_required_no_plain_after_security_client(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 4 },
+    };
+    struct ims_service *svc = start_on_set(&peer, &esp, rules, 1);
+
+    seam_run(svc, (struct seam){ .op = SEAM_OFFER });
+    /* The refresh, at half of the 4 s. */
+    assert(peer_wait(&peer, "REGISTER", 0, &(struct peer_msg){0}) == 0);
+    {
+        struct peer_msg m;
+
+        assert(peer_wait(&peer, "REGISTER", 4000, &m) == 0);
+        assert(m.esp_set == 0);
+    }
+    assert(ipinfo(svc).tx_refused_unprotected == 0);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_required_no_plain_after_security_client: ok\n");
+}
+
+/*
+ * A REGISTER that answers a challenge (auth_register) never leaves in
+ * plaintext, even with no set (the temporary set it needs is not there).
+ */
+static int g_auth_sent;
+
+
+struct egress_case {
+    struct ims_service *svc;
+    int phase;
+    int rc_auth, rc_plain, rc_msg, rc_rsp, rc_media, rc_dead, rc_plain_with_set, rc_bye;
+};
+
+static int tx_count(const uint8_t *packet, size_t len, void *ud)
+{
+    (void)packet;
+    (void)len;
+    (void)ud;
+    g_auth_sent++;
+    return 0;
+}
+
+static size_t udp_of(const char *sip, uint8_t *pkt, size_t cap)
+{
+    static const uint8_t src[4] = { 10, 45, 0, 2 }, dst[4] = { 10, 45, 0, 1 };
+    size_t n = 0;
+
+    assert(ims_ip_build_udp(5062, 5060, src, dst, (const uint8_t *)sip, strlen(sip), pkt,
+                            cap, &n) == 0);
+    return n;
+}
+
+static const char k_reg[] =
+    "REGISTER sip:ims.test SIP/2.0\r\nVia: SIP/2.0/UDP 10.45.0.2:5062;branch=z9hG4bKx\r\n"
+    "From: <sip:u@ims.test>;tag=1\r\nTo: <sip:u@ims.test>\r\nCall-ID: a\r\n"
+    "CSeq: 2 REGISTER\r\nContent-Length: 0\r\n\r\n";
+static const char k_msg[] =
+    "MESSAGE sip:x@ims.test SIP/2.0\r\nVia: SIP/2.0/UDP 10.45.0.2:5062;branch=z9hG4bKy\r\n"
+    "From: <sip:u@ims.test>;tag=1\r\nTo: <sip:x@ims.test>\r\nCall-ID: b\r\n"
+    "CSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
+static const char k_rsp[] =
+    "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKz\r\n"
+    "From: <sip:x@ims.test>;tag=1\r\nTo: <sip:u@ims.test>;tag=2\r\nCall-ID: c\r\n"
+    "CSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
+
+static const char k_bye_out[] =
+    "BYE sip:x@10.45.0.1:5060 SIP/2.0\r\nVia: SIP/2.0/UDP 10.45.0.2:5062;branch=z9hG4bKw\r\n"
+    "From: <sip:u@ims.test>;tag=1\r\nTo: <sip:x@ims.test>;tag=2\r\nCall-ID: d\r\n"
+    "CSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n";
+
+static void egress_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct egress_case *c = ud;
+    uint8_t pkt[1024];
+    size_t n;
+    struct ims_sip_tx_meta auth = { .auth_register = true };
+    struct ims_sip_tx_meta plain = { 0 };
+    struct ims_sip_tx_meta rsp = { .is_response = true, .via_port = 5060 };
+    struct ims_sip_tx_meta media = { .media = true };
+    struct ims_sip_tx_meta dead = { .tag = 999 };
+
+    (void)ip;
+    if (c->phase == 0) {
+        n = udp_of(k_reg, pkt, sizeof(pkt));
+        c->rc_auth = ims_svc_ipsec_tx(c->svc, pkt, n, &auth, tx_count, NULL);
+        c->rc_plain = ims_svc_ipsec_tx(c->svc, pkt, n, &plain, tx_count, NULL);
+        n = udp_of(k_msg, pkt, sizeof(pkt));
+        c->rc_msg = ims_svc_ipsec_tx(c->svc, pkt, n, &plain, tx_count, NULL);
+        c->rc_dead = ims_svc_ipsec_tx(c->svc, pkt, n, &dead, tx_count, NULL);
+        c->rc_media = ims_svc_ipsec_tx(c->svc, pkt, n, &media, tx_count, NULL);
+        n = udp_of(k_rsp, pkt, sizeof(pkt));
+        c->rc_rsp = ims_svc_ipsec_tx(c->svc, pkt, n, &rsp, tx_count, NULL);
+    } else if (c->phase == 1) {
+        n = udp_of(k_reg, pkt, sizeof(pkt));
+        c->rc_plain_with_set = ims_svc_ipsec_tx(c->svc, pkt, n, &plain, tx_count, NULL);
+    } else {
+        n = udp_of(k_bye_out, pkt, sizeof(pkt));
+        c->rc_bye = ims_svc_ipsec_tx(c->svc, pkt, n, &plain, tx_count, NULL);
+    }
+}
+
+/*
+ * The egress policy, datagram by datagram: with no set only the bootstrap
+ * REGISTER leaves in plaintext (not one answering a challenge, not a
+ * response, not another request); RTP/RTCP is not IMS IPsec's; a
+ * datagram of a set that is gone is never sent; with a set, no plaintext
+ * REGISTER either.
+ */
+static void test_refresh_offer_never_allows_plain_register(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct egress_case c = { .svc = svc };
+    struct ims_service_ipsec_info i;
+
+    seam_run(svc, (struct seam){ .op = SEAM_OFFER });
+    g_auth_sent = 0;
+    assert(ims_service_test_ipsec(svc, egress_fn, &c) == 0);
+    assert(c.rc_auth < 0 && c.rc_plain == 0 && c.rc_msg < 0 && c.rc_rsp < 0 &&
+           c.rc_media == 0 && c.rc_dead < 0);
+    assert(g_auth_sent == 2);
+    i = ipinfo(svc);
+    assert(i.tx_refused_unprotected == 3 && i.tx_refused_no_sa == 1 &&
+           i.tx_refused_crypto == 0);
+    install(svc, &peer, 0, true);
+    /* A protected refresh's offer pending, a set installed (ims_ipsec
+     * reports ESTABLISHED while cur exists: the rule is keyed on the sets
+     * installed, never on the state). */
+    {
+        struct seam o = seam_run(svc, (struct seam){ .op = SEAM_OFFER });
+
+        assert(o.st.n_sets == 1 && o.st.state == IMS_IPSEC_ESTABLISHED);
+    }
+    c.phase = 1;
+    assert(ims_service_test_ipsec(svc, egress_fn, &c) == 0);
+    assert(c.rc_plain_with_set < 0 && g_auth_sent == 2);
+    assert(ipinfo(svc).tx_refused_unprotected == 4);
+    /* Wiped, a dialog still known: its BYE has no set, never plaintext. */
+    seam_run(svc, (struct seam){ .op = SEAM_WIPE });
+    c.phase = 2;
+    assert(ims_service_test_ipsec(svc, egress_fn, &c) == 0);
+    assert(c.rc_bye < 0 && g_auth_sent == 2);
+    assert(ipinfo(svc).tx_refused_unprotected == 5);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_refresh_offer_never_allows_plain_register: ok\n");
+}
+
+/* ------------------------------------------------------------------------ */
+/* the bootstrap                                                             */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * No set (NONE, or FAILED after an initial registration failed): the
+ * initial REGISTER leaves in plaintext. Its plaintext 200 is a
+ * registration without security associations: not taken, IPsec FAILED
+ * with R_UNPROTECTED_OK, not registered (the new attempt is the
+ * registration's).
+ */
+static void test_required_bootstrap_register_allowed_in_failed(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct peer_msg m;
+
+    seam_run(svc, (struct seam){ .op = SEAM_FAIL, .r = IMS_IPSEC_R_AUTH });
+    assert(ipinfo(svc).status.state == IMS_IPSEC_FAILED);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == -1);
+    assert(peer_wait(&peer, "SIP/2.0 200", 0, &m) != 0);   /* the UE answers nothing */
+    WAIT_INFO(svc, i.unprotected_ok >= 1 && i.status.state == IMS_IPSEC_FAILED &&
+                   i.status.reason == IMS_IPSEC_R_UNPROTECTED_OK);
+    assert(!ims_service_registered(svc));
+    finish(svc, NULL);
+    printf("test_required_bootstrap_register_allowed_in_failed: ok\n");
+}
+
+/* The plaintext 401 to the bootstrap REGISTER, its offer pending, reaches
+ * the registration: it answers the challenge. */
+static void test_required_plain_401_accepted_in_offered(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    char nonce[128], www[256];
+    struct peer_msg m;
+    char auth[512];
+
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    seam_run(svc, (struct seam){ .op = SEAM_OFFER });
+    assert(ipinfo(svc).status.state == IMS_IPSEC_OFFERED);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == -1);
+    /* The initial REGISTER: no response (24229a.txt:5066, an empty one). */
+    assert(sip_hdr(m.text, "Authorization", auth, sizeof(auth)) != 0 ||
+           strstr(auth, "response=\"\""));
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(sip_hdr(m.text, "Authorization", auth, sizeof(auth)) == 0 &&
+           strstr(auth, "response=\"") && !strstr(auth, "response=\"\""));
+    assert(ipinfo(svc).rx_refused_unprotected == 0);
+    finish(svc, NULL);
+    printf("test_required_plain_401_accepted_in_offered: ok\n");
+}
+
+/* The plaintext 200 to the bootstrap REGISTER fails it (the half of the
+ * service: the registration's next attempt is not this file's). */
+static void test_required_plain_200_to_bootstrap_fails(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct peer_msg m;
+
+    seam_run(svc, (struct seam){ .op = SEAM_OFFER });
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == -1);
+    WAIT_INFO(svc, i.unprotected_ok >= 1 && i.status.state == IMS_IPSEC_FAILED &&
+                   i.status.reason == IMS_IPSEC_R_UNPROTECTED_OK && i.status.n_sets == 0);
+    assert(!ims_service_registered(svc));
+    finish(svc, NULL);
+    printf("test_required_plain_200_to_bootstrap_fails: ok\n");
+}
+
+/* ------------------------------------------------------------------------ */
+/* in                                                                        */
+/* ------------------------------------------------------------------------ */
+
+static const char k_message[] =
+    "MESSAGE sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org SIP/2.0\r\n"
+    "Via: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKpeermsg1\r\n"
+    "From: <sip:+33600000002@ims.test>;tag=m1\r\n"
+    "To: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>\r\n"
+    "Call-ID: peer-msg-1\r\nCSeq: 1 MESSAGE\r\nMax-Forwards: 70\r\n"
+    "Content-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi";
+
+static const char k_bye[] =
+    "BYE sip:208010123456789@10.45.0.2:5062 SIP/2.0\r\n"
+    "Via: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKpeerbye1\r\n"
+    "From: <sip:+33600000002@ims.test>;tag=b1\r\n"
+    "To: <sip:208010123456789@ims.test>;tag=b2\r\n"
+    "Call-ID: peer-bye-1\r\nCSeq: 1 BYE\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n";
+
+/* A plaintext request in NONE (no set, no offer): dropped, never answered. */
+static void test_required_plain_bye_refused_in_none(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct peer_msg m;
+
+    peer_auto_subscribe(&peer, false);
+    ims_service_set_pdu_active(svc, true, peer.ue_ip, true, peer.pcscf_ip);
+    assert(ipinfo(svc).status.state != IMS_IPSEC_ESTABLISHED);
+    while (peer_wait(&peer, NULL, 300, &m) == 0)
+        ;
+    peer_inject(&peer, k_bye);
+    assert(peer_wait(&peer, "SIP/2.0", 400, &m) != 0);
+    assert(ipinfo(svc).rx_refused_unprotected >= 1);
+    finish(svc, NULL);
+    printf("test_required_plain_bye_refused_in_none: ok\n");
+}
+
+/* A plaintext MESSAGE while the offer is pending: dropped, unanswered. */
+static void test_required_plain_inbound_message_dropped_in_offered(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule silent[] = {
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, silent, 1);
+    struct peer_msg m;
+
+    seam_run(svc, (struct seam){ .op = SEAM_OFFER });
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(ipinfo(svc).status.state == IMS_IPSEC_OFFERED);
+    peer_inject(&peer, k_message);
+    assert(peer_wait(&peer, "SIP/2.0", 400, &m) != 0);
+    assert(ipinfo(svc).rx_refused_unprotected == 1);
+    finish(svc, NULL);
+    printf("test_required_plain_inbound_message_dropped_in_offered: ok\n");
+}
+
+/* An ESP MESSAGE on cur: opened, handed to the engine with its set, its
+ * 200 back on the same set. */
+static void test_esp_dl_decapsulated_to_engine(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
+    struct peer_msg m;
+
+    while (peer_wait(&peer, NULL, 200, &m) == 0)
+        ;
+    peer_inject(&peer, k_message);
+    assert(peer_wait(&peer, "SIP/2.0 200", 1000, &m) == 0 && m.esp_set == 0);
+    assert(ipinfo(svc).rx_esp_dropped == 0 && ipinfo(svc).rx_refused_unprotected == 0);
+    /* The same MESSAGE in plaintext: refused. */
+    peer_esp(&peer, NULL);
+    peer_inject(&peer, k_message);
+    peer_esp(&peer, &esp);
+    assert(peer_wait(&peer, "SIP/2.0", 400, &m) != 0);
+    assert(ipinfo(svc).rx_refused_unprotected == 1);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_esp_dl_decapsulated_to_engine: ok\n");
+}
+
+/* With ipsec = disabled an ESP packet is dropped and counted; nothing of
+ * the IPsec side exists. The same in required with no set. */
+static void test_disabled_esp_dropped_counted(void)
+{
+    for (int k = 0; k < 2; k++) {
+        static struct sip_peer peer;
+        struct ims_service *svc = make(&peer, NULL,
+                                       k ? UE_IMS_IPSEC_REQUIRED : UE_IMS_IPSEC_DISABLED,
+                                       k_accept, 2);
+        uint8_t body[40] = { 0 }, pkt[80];
+        size_t n = 0;
+        uint64_t end;
+
+        if (!k)
+            peer_activate(&peer);
+        else
+            ims_service_set_pdu_active(svc, true, peer.ue_ip, true, peer.pcscf_ip);
+        assert(ims_ip_build_ipv4(IMS_IP_PROTO_ESP, peer.pcscf_ip, peer.ue_ip, body,
+                                 sizeof(body), pkt, sizeof(pkt), &n) == 0);
+        assert(ims_service_receive_ip(svc, 2, pkt, n) == 0);
+        end = test_now_ms() + 1000;
+        while (ipinfo(svc).esp_without_sa == 0 && test_now_ms() < end)
+            ms_sleep(5);
+        assert(ipinfo(svc).esp_without_sa == 1);
+        assert(ipinfo(svc).required == (k == 1));
+        assert(ipinfo(svc).rx_esp_dropped == 0);
+        if (!k) {
+            struct seam s = seam_run(svc, (struct seam){ .op = SEAM_STATUS });
+
+            assert(!s.had_ipsec && ipinfo(svc).status.state == IMS_IPSEC_NONE);
+        }
+        finish(svc, NULL);
+    }
+    printf("test_disabled_esp_dropped_counted: ok\n");
+}
+
+/* An ESP packet whose SPI no set has: dropped, counted. */
+static void test_esp_unknown_spi_dropped(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
+    uint8_t body[64] = { 0, 0, 0x12, 0x34, 0, 0, 0, 1 }, pkt[100];
+    size_t n = 0;
+    uint64_t end;
+
+    assert(ims_ip_build_ipv4(IMS_IP_PROTO_ESP, peer.pcscf_ip, peer.ue_ip, body,
+                             sizeof(body), pkt, sizeof(pkt), &n) == 0);
+    assert(ims_service_receive_ip(svc, 2, pkt, n) == 0);
+    end = test_now_ms() + 1000;
+    while (ipinfo(svc).rx_esp_dropped == 0 && test_now_ms() < end)
+        ms_sleep(5);
+    assert(ipinfo(svc).rx_esp_dropped == 1 && ipinfo(svc).esp_without_sa == 0);
+    assert(ipinfo(svc).status.unknown_spi == 1);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_esp_unknown_spi_dropped: ok\n");
+}
+
+/* On the temporary set only the REGISTER's responses: a MESSAGE on it is
+ * dropped and counted as on the wrong set. */
+static void test_temporary_set_takes_register_responses_only(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
+    struct seam s;
+    struct peer_msg m;
+
+    while (peer_wait(&peer, NULL, 200, &m) == 0)
+        ;
+    s = install(svc, &peer, 1, false);       /* a re-authentication's 401 */
+    assert(s.st.n_sets == 2);
+    peer_inject_on(&peer, peer.pcscf_ip, (const uint8_t *)k_message, strlen(k_message),
+                   0, 0, s.peer_set);
+    assert(peer_wait(&peer, "SIP/2.0", 400, &m) != 0);
+    assert(ipinfo(svc).status.wrong_set_dropped == 1);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_temporary_set_takes_register_responses_only: ok\n");
+}
+
+/* A plaintext 401 with no offer pending (NONE): not the answer to a
+ * bootstrap REGISTER that offered, dropped; the registration never sees
+ * it. */
+static void test_required_plain_401_dropped_without_offer(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    char nonce[128], www[256];
+    struct peer_msg m;
+
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    assert(ipinfo(svc).status.state == IMS_IPSEC_NONE);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == -1);
+    WAIT_INFO(svc, i.rx_refused_unprotected >= 1);
+    /* No answer to the challenge (a retransmission of the first is the
+     * same transaction, not a second one). */
+    ms_sleep(300);
+    assert(peer_count(&peer, "REGISTER") == 1);
+    finish(svc, NULL);
+    printf("test_required_plain_401_dropped_without_offer: ok\n");
+}
+
+/*
+ * A re-authentication's 200 makes a new cur while old retires: the
+ * response to a request that came on old goes back on old, and old stays
+ * while a transaction started on it is pending, even after a message on
+ * the new set.
+ */
+static void test_response_on_its_requests_set(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "MESSAGE", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = start_on_set(&peer, &esp, rules, 2);
+    struct peer_msg m;
+    uint32_t ref = 0;
+    struct seam s;
+    static const char mt2[] =
+        "MESSAGE sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKpeermsg2\r\n"
+        "From: <sip:+33600000002@ims.test>;tag=m2\r\n"
+        "To: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>\r\n"
+        "Call-ID: peer-msg-2\r\nCSeq: 1 MESSAGE\r\nMax-Forwards: 70\r\n"
+        "Content-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi";
+
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 1000, &m) == 0 && m.esp_set == 0);
+    WAIT_INFO(svc, i.status.n_sets == 1 && i.status.sets[0].pending_txn >= 1);
+    s = install(svc, &peer, 1, true);
+    assert(s.st.n_sets == 2 && s.peer_set == 1);
+    while (peer_wait(&peer, NULL, 100, &m) == 0)
+        ;
+    /* A MESSAGE on old: its 200 on old. */
+    peer_inject_on(&peer, peer.pcscf_ip, (const uint8_t *)k_message, strlen(k_message),
+                   0, 0, 0);
+    assert(peer_wait(&peer, "SIP/2.0 200", 1000, &m) == 0 && m.esp_set == 0);
+    /* A MESSAGE on the new cur: its 200 there; old stays, the MO MESSAGE
+     * started on it still pending. */
+    peer_inject_on(&peer, peer.pcscf_ip, (const uint8_t *)mt2, strlen(mt2), 0, 0, 1);
+    assert(peer_wait(&peer, "SIP/2.0 200", 1000, &m) == 0 && m.esp_set == 1);
+    ms_sleep(100);
+    assert(ipinfo(svc).status.n_sets == 2);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_response_on_its_requests_set: ok\n");
+}
+
+/* ------------------------------------------------------------------------ */
+/* SUBSCRIBE, NOTIFY                                                         */
+/* ------------------------------------------------------------------------ */
+
+static int got_subscribe(void *ud)
+{
+    return peer_count(ud, "SUBSCRIBE") >= 1;
+}
+
+/* The reg event SUBSCRIBE is "any other message": on cur. */
+static void test_subscribe_on_sa(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
+    struct peer_msg m;
+
+    assert(wait_until(got_subscribe, &peer, 2000) == 0);
+    assert(peer_wait(&peer, "SUBSCRIBE", 500, &m) == 0 && m.esp_set == 0);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_subscribe_on_sa: ok\n");
+}
+
+/* In required, a plaintext NOTIFY (in the subscription's dialog) is
+ * dropped and counted, never answered. */
+static void test_plain_notify_dropped_in_required(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
+    struct peer_msg m;
+    uint32_t before;
+
+    assert(wait_until(got_subscribe, &peer, 2000) == 0);
+    ms_sleep(200);
+    while (peer_wait(&peer, NULL, 0, &m) == 0)
+        ;
+    before = ipinfo(svc).rx_refused_unprotected;
+    peer_esp(&peer, NULL);
+    assert(peer_send_notify(&peer, "active;expires=600", NULL) == 0);
+    peer_esp(&peer, &esp);
+    assert(peer_wait(&peer, "SIP/2.0", 400, &m) != 0);
+    assert(ipinfo(svc).rx_refused_unprotected == before + 1);
+    /* The same NOTIFY on the set: answered on it. */
+    assert(peer_send_notify(&peer, "active;expires=600", NULL) == 0);
+    assert(peer_wait(&peer, "SIP/2.0 200", 1000, &m) == 0 && m.esp_set == 0);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_plain_notify_dropped_in_required: ok\n");
+}
+
+/* A re-authentication's 200 makes a new cur while the old one retires: the
+ * SUBSCRIBE refresh that follows goes on the new cur. */
+static void test_subscribe_refresh_during_overlap(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "SUBSCRIBE", .act = PEER_ACT_ACCEPT, .expires_s = 2 },
+    };
+    struct ims_service *svc = start_on_set(&peer, &esp, rules, 2);
+    struct peer_msg m;
+    struct seam s;
+
+    assert(peer_wait(&peer, "SUBSCRIBE", 2000, &m) == 0 && m.esp_set == 0);
+    s = install(svc, &peer, 1, true);
+    assert(s.st.n_sets == 2);
+    /* The refresh at half of the 2 s. */
+    assert(peer_wait(&peer, "SUBSCRIBE", 3000, &m) == 0);
+    assert(m.esp_set == s.peer_set && s.peer_set == 1);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_subscribe_refresh_during_overlap: ok\n");
+}
+
+/* ------------------------------------------------------------------------ */
+/* the sets' end                                                             */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The re-REGISTER's flow fails (Timer F): its sets go at the flow
+ * failure, and the initial REGISTER that follows is the bootstrap.
+ */
+static void test_flow_failure_wipes_sets(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = start_on_set(&peer, &esp, rules, 3);
+    struct peer_msg m;
+    uint64_t end;
+
+    assert(peer_wait(&peer, "REGISTER", 0, &m) == 0 && m.esp_set == 0);
+    assert(peer_wait(&peer, "REGISTER", 4000, &m) == 0 && m.esp_set == 0);
+    /* Timer F (3.2 s), then the initial REGISTER: no set, plaintext. */
+    end = test_now_ms() + 6000;
+    for (;;) {
+        assert(peer_wait(&peer, "REGISTER", (int)(end - test_now_ms()), &m) == 0);
+        if (m.esp_set == -1)
+            break;
+    }
+    assert(ipinfo(svc).status.n_sets == 0);
+    assert(svc->reg.flows_failed >= 1);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_flow_failure_wipes_sets: ok\n");
+}
+
+/* A new P-CSCF (the same address): the registration leaves the P-CSCF
+ * its sets were for, and they go (the transport rebound). */
+static void test_pcscf_change_wipes_sets(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
+    static const uint8_t other[4] = { 10, 45, 0, 9 };
+    uint64_t end;
+
+    assert(ipinfo(svc).status.n_sets == 1);
+    ims_service_set_pdu_active(svc, true, peer.ue_ip, true, other);
+    end = test_now_ms() + 2000;
+    while (ipinfo(svc).status.n_sets != 0 && test_now_ms() < end)
+        ms_sleep(5);
+    assert(ipinfo(svc).status.n_sets == 0);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_pcscf_change_wipes_sets: ok\n");
+}
+
+/*
+ * The initial REGISTER on a live set (sent on it, 24229a.txt:5190) meets
+ * Timer F: the flow
+ * failed with its sets, and the REGISTER sent at once after is the
+ * bootstrap, its Via on the plain port: never a new transaction on the
+ * dead flow's set.
+ */
+static void test_initial_register_timer_f_bootstraps(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, rules, 2);
+    struct peer_msg m;
+    char via[256];
+
+    install(svc, &peer, 0, true);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == 0);
+    for (;;) {
+        assert(peer_wait(&peer, "REGISTER", 8000, &m) == 0);
+        if (m.esp_set == -1)
+            break;
+        /* Retransmissions of the first (one transaction), on its set. */
+        assert(m.esp_set == 0 && peer_count(&peer, "REGISTER") == 1);
+    }
+    assert(peer_count(&peer, "REGISTER") == 2);
+    assert(sip_hdr(m.text, "Via", via, sizeof(via)) == 0 && strstr(via, ":5062;"));
+    WAIT_INFO(svc, i.status.n_sets == 0);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_initial_register_timer_f_bootstraps: ok\n");
+}
+
+/* The PDU's loss takes every set. */
+static void test_pdu_loss_wipes_sets(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
+    uint64_t end;
+
+    assert(ipinfo(svc).status.n_sets == 1);
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    end = test_now_ms() + 1000;
+    while (ipinfo(svc).status.n_sets != 0 && test_now_ms() < end)
+        ms_sleep(5);
+    assert(ipinfo(svc).status.n_sets == 0 &&
+           ipinfo(svc).status.state == IMS_IPSEC_NONE);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_pdu_loss_wipes_sets: ok\n");
+}
+
+/*
+ * A transaction pending on a set that goes is stopped, not retransmitted
+ * on another: an MO MESSAGE the peer leaves unanswered, its set wiped.
+ */
+static void test_transaction_of_gone_set_stopped(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "MESSAGE", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = start_on_set(&peer, &esp, rules, 2);
+    uint32_t ref = 0;
+    unsigned sends;
+    uint64_t t0;
+    enum ims_sms_result res;
+
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    {
+        struct peer_msg m;
+
+        assert(peer_wait(&peer, "MESSAGE", 1000, &m) == 0 && m.esp_set == 0);
+    }
+    t0 = test_now_ms();
+    seam_run(svc, (struct seam){ .op = SEAM_WIPE });
+    /* The MESSAGE alone was pending (the REGISTER and SUBSCRIBE answered
+     * linger, not counted); its SMS fails at once, far from Timer F. */
+    WAIT_INFO(svc, i.txn_stopped == 1);
+    res = sms_result(svc, ref, 1000);
+    printf("  SMS result %d after %llu ms\n", (int)res,
+           (unsigned long long)(test_now_ms() - t0));
+    assert(res == IMS_SMS_RESULT_SEND_FAILED && test_now_ms() - t0 < 1000);
+    sends = peer_sends(&peer, "MESSAGE");
+    ms_sleep(600);              /* T1 50: retransmissions would have come */
+    assert(peer_sends(&peer, "MESSAGE") == sends);
+    /* A request the UE ended itself loses nothing of the registration. */
+    assert(ims_service_registered(svc));
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_transaction_of_gone_set_stopped: ok\n");
+}
+
+static int no_sets(void *ud)
+{
+    return ipinfo(ud).status.n_sets == 0;
+}
+
+/*
+ * A set's expiry wakes the idle worker at its time (not at the next
+ * second's poll, never in a loop): the temporary set, its 200 never
+ * come, goes at reg-await-auth (2 x Timer F).
+ */
+static void test_sa_deadline_wakes_worker_once(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct seam s = install(svc, &peer, 0, false);
+    uint64_t expires = s.st.sets[0].expires_at_ms, late;
+    unsigned long c0, c1;
+
+    assert(s.st.n_sets == 1 && s.st.sets[0].temporary);
+    assert(expires - s.st.sets[0].installed_at_ms == 2u * 64u * 50u);
+    c0 = ims_service_test_worker_cycles(svc);
+    assert(wait_until(no_sets, svc, 8000) == 0);
+    late = ims_service_now_ms() - expires;
+    c1 = ims_service_test_worker_cycles(svc);
+    printf("  temporary set gone %llu ms after its expiry, %lu worker passes\n",
+           (unsigned long long)late, c1 - c0);
+    /* Under a sanitizer only the wake itself is asserted. */
+    if (!SLOW_SANITIZER) {
+        assert(late < 200);
+        assert(c1 - c0 < 40);
+    }
+    assert(ipinfo(svc).status.reason == IMS_IPSEC_R_TEMP_EXPIRED);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_sa_deadline_wakes_worker_once: ok\n");
+}
+
+/* Without a worker the seam refuses. */
+static void test_seam_needs_worker(void)
+{
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct seam s = { .op = SEAM_STATUS };
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.ims.enabled = false;
+    assert(ims_service_init(&svc, &cfg) == 0);
+    assert(ims_service_test_ipsec(svc, seam_fn, &s) == -ESRCH);
+    ims_service_destroy(svc);
+    printf("test_seam_needs_worker: ok\n");
+}
+
+/* TEST_ONLY=name[,name...] runs those alone. */
+static bool selected(const char *name)
+{
+    const char *only = getenv("TEST_ONLY");
+    size_t n = strlen(name);
+
+    if (!only || !*only)
+        return true;
+    for (const char *p = only; (p = strstr(p, name)); p += n)
+        if ((p == only || p[-1] == ',') && (p[n] == '\0' || p[n] == ','))
+            return true;
+    return false;
+}
+
+#define RUN(t) do { if (selected(#t)) t(); } while (0)
+
+int main(void)
+{
+    if (getenv("TEST_LOG")) {
+        log_set_level(LOG_LVL_DEBUG);
+        for (int d = 0; d < LOG_DOM_COUNT; d++)
+            log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_DEBUG);
+    }
+    RUN(test_seam_needs_worker);
+    RUN(test_initial_register_on_live_set);
+    RUN(test_protected_port_never_plaintext);
+    RUN(test_required_no_plain_after_security_client);
+    RUN(test_refresh_offer_never_allows_plain_register);
+    RUN(test_required_bootstrap_register_allowed_in_failed);
+    RUN(test_required_plain_401_accepted_in_offered);
+    RUN(test_required_plain_200_to_bootstrap_fails);
+    RUN(test_required_plain_bye_refused_in_none);
+    RUN(test_required_plain_inbound_message_dropped_in_offered);
+    RUN(test_esp_dl_decapsulated_to_engine);
+    RUN(test_disabled_esp_dropped_counted);
+    RUN(test_esp_unknown_spi_dropped);
+    RUN(test_temporary_set_takes_register_responses_only);
+    RUN(test_required_plain_401_dropped_without_offer);
+    RUN(test_response_on_its_requests_set);
+    RUN(test_subscribe_on_sa);
+    RUN(test_plain_notify_dropped_in_required);
+    RUN(test_subscribe_refresh_during_overlap);
+    RUN(test_flow_failure_wipes_sets);
+    RUN(test_initial_register_timer_f_bootstraps);
+    RUN(test_pcscf_change_wipes_sets);
+    RUN(test_pdu_loss_wipes_sets);
+    RUN(test_transaction_of_gone_set_stopped);
+    RUN(test_sa_deadline_wakes_worker_once);
+    printf("ims_service_ipsec_test: OK\n");
+    return 0;
+}

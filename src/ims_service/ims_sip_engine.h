@@ -56,7 +56,8 @@ struct ims_sip_tx_meta {
     /* The set of the message's transaction (0: plaintext). A
      * retransmission carries the tag of its first transmission. */
     ims_sip_set_tag tag;
-    /* A REGISTER answering a challenge (ims_sip_request.auth_register). */
+    /* A REGISTER answering a challenge (ims_sip_request.auth_register),
+     * with a tag or without one. */
     bool auth_register;
     bool is_response;
     /* Responses: the sent-by port of the request's top Via (5060 when it
@@ -307,8 +308,9 @@ int ims_sip_engine_rx(struct ims_sip_engine *eng,
  * since. A response outside a known transaction carries the tag of the
  * datagram being received, a request outside one ops->pick(false).
  *
- * Never cancels a transaction. ops is copied; NULL with port_us 0. Worker
- * thread only.
+ * Never cancels a transaction. ops is copied, NULL for none; kept with
+ * port_us 0, pick() then names the set of each new transaction (0:
+ * plaintext) and the sweep still works. Worker thread only.
  */
 void ims_sip_engine_set_security(struct ims_sip_engine *eng, uint16_t port_us,
                                  const struct ims_sip_sec_ops *ops);
@@ -324,10 +326,27 @@ int ims_sip_engine_rx_inner(struct ims_sip_engine *eng, const uint8_t *ip,
 /*
  * Ends, at once and with no further transmission, every transaction whose
  * tag ops->alive() no longer names (a client transaction of the engine
- * then reports IMS_SIP_OUTCOME_ABANDONED). Returns how many. Called by the
- * user after anything that may end a set.
+ * then reports IMS_SIP_OUTCOME_ABANDONED). Returns how many of them were
+ * still pending (before their final response, sent or received); those
+ * that only linger after it end too, uncounted. Called by the user after
+ * anything that may end a set, outside PJSIP's callbacks.
  */
 unsigned ims_sip_engine_sec_sweep(struct ims_sip_engine *eng);
+
+/* What one SIP message is, for the plaintext rules of a protected service
+ * (TS 33.203 §7.1: unprotected, only the REGISTER and its responses). A
+ * response is classed by its CSeq method. */
+enum ims_sip_kind {
+    IMS_SIP_KIND_REGISTER_REQ,
+    IMS_SIP_KIND_REGISTER_RSP_2XX,
+    IMS_SIP_KIND_REGISTER_RSP_OTHER,     /* 1xx, 3xx..6xx to a REGISTER */
+    IMS_SIP_KIND_OTHER,
+    IMS_SIP_KIND_MALFORMED,
+};
+/* Classifies one SIP message (UDP payload) with PJSIP's parser. Worker
+ * thread only. */
+enum ims_sip_kind ims_sip_engine_classify(struct ims_sip_engine *eng,
+                                          const uint8_t *sip, size_t len);
 
 /* Drive PJSIP timers (retransmissions, transaction timeouts). Returns the
  * delay in ms until the next timer, or -1 when none is scheduled. */

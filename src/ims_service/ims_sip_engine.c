@@ -325,7 +325,9 @@ static int sec_tag_of(struct ims_sip_engine *eng, pjsip_tx_data *tdata,
 
         *tag = eng->sec_ops.pick ? eng->sec_ops.pick(eng->sec_ops.user, want_auth)
                                  : 0;
-        *auth = *tag != 0 && want_auth;
+        /* The caller's intent, kept even without a set to carry it: the
+         * user refuses an authentication REGISTER in plaintext. */
+        *auth = want_auth;
         if (*tag != 0 && sec_track(eng, first, *tag, *auth) != 0)
             return -1;
     } else if (request) {
@@ -1298,6 +1300,44 @@ void ims_sip_engine_set_security(struct ims_sip_engine *eng, uint16_t port_us,
         eng->tp->base.local_name.port = port_us ? port_us : eng->local_port;
 }
 
+enum ims_sip_kind ims_sip_engine_classify(struct ims_sip_engine *eng,
+                                          const uint8_t *sip, size_t len)
+{
+    enum ims_sip_kind kind = IMS_SIP_KIND_MALFORMED;
+    pjsip_parser_err_report err;
+    const pjsip_cseq_hdr *cseq;
+    pj_pool_t *pool;
+    pjsip_msg *msg;
+    char *buf;
+
+    if (!eng || !eng->endpt || !sip || len == 0 || len >= PJSIP_MAX_PKT_LEN)
+        return kind;
+    pool = pjsip_endpt_create_pool(eng->endpt, "ims-kind", 4000, 4000);
+    if (!pool)
+        return kind;
+    buf = pj_pool_alloc(pool, len + 1);
+    memcpy(buf, sip, len);
+    buf[len] = '\0';
+    pj_list_init(&err);
+    msg = pjsip_parse_msg(pool, buf, len, &err);
+    cseq = msg ? PJSIP_MSG_CSEQ_HDR(msg) : NULL;
+    if (msg && cseq && pj_list_empty(&err)) {
+        bool reg = cseq->method.id == PJSIP_REGISTER_METHOD;
+
+        if (msg->type == PJSIP_REQUEST_MSG)
+            kind = reg && msg->line.req.method.id == PJSIP_REGISTER_METHOD
+                       ? IMS_SIP_KIND_REGISTER_REQ : IMS_SIP_KIND_OTHER;
+        else if (!reg)
+            kind = IMS_SIP_KIND_OTHER;
+        else if (msg->line.status.code >= 200 && msg->line.status.code < 300)
+            kind = IMS_SIP_KIND_REGISTER_RSP_2XX;
+        else
+            kind = IMS_SIP_KIND_REGISTER_RSP_OTHER;
+    }
+    pj_pool_release(pool);
+    return kind;
+}
+
 unsigned ims_sip_engine_sec_sweep(struct ims_sip_engine *eng)
 {
     unsigned n = 0;
@@ -1317,14 +1357,20 @@ unsigned ims_sip_engine_sec_sweep(struct ims_sip_engine *eng)
          * ones, the table only grows meanwhile. */
         for (unsigned i = 0; i < eng->n_sec && eng->sec_ops.alive; i++) {
             pjsip_transaction *tsx = eng->sec[i].tsx;
+            bool pending;
 
             if (tsx->state >= PJSIP_TSX_STATE_TERMINATED ||
                 eng->sec_ops.alive(eng->sec_ops.user, eng->sec[i].tag))
                 continue;
-            LOG_DBG(IMS, "IMS SIP %.*s ended: its security set is gone",
-                    (int)tsx->method.name.slen, tsx->method.name.ptr);
+            /* Counted while still awaiting or giving its final response;
+             * one that only lingers (Timer J/K/I) ends uncounted. */
+            pending = tsx->state < PJSIP_TSX_STATE_COMPLETED;
+            LOG_DBG(IMS, "IMS SIP %.*s %s: its security set is gone",
+                    (int)tsx->method.name.slen, tsx->method.name.ptr,
+                    pending ? "ended" : "forgotten");
             pjsip_tsx_terminate(tsx, PJSIP_SC_REQUEST_TERMINATED);
-            n++;
+            if (pending)
+                n++;
         }
     } while (eng->sweep_again);
     eng->sweeping = false;

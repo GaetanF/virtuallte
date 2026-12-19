@@ -87,8 +87,6 @@ static int engine_tx(const uint8_t *packet, size_t len,
                      const struct ims_sip_tx_meta *meta, void *ud)
 {
     struct ims_service *svc = ud;
-
-    (void)meta;
     ims_service_tx_ip_cb cb;
     void *data;
 
@@ -96,7 +94,8 @@ static int engine_tx(const uint8_t *packet, size_t len,
     cb = svc->tx_cb;
     data = svc->tx_cb_data;
     pthread_mutex_unlock(&svc->lock);
-    return cb ? cb(packet, len, data) : -1;
+    /* Protected, plaintext or refused: the IPsec side decides. */
+    return cb ? ims_svc_ipsec_tx(svc, packet, len, meta, cb, data) : -1;
 }
 
 static void send_register(struct ims_service *svc);
@@ -282,6 +281,9 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
         break;
     case IMS_REG_EV_DEREGISTERED:
         LOG_INF(IMS, "IMS SIP de-registered");
+        /* The registration left the P-CSCF: its sets go (at shutdown the
+         * ims_ipsec is destroyed right after). */
+        ims_svc_ipsec_wipe(svc, "de-registered");
         break;
     case IMS_REG_EV_FLOW_FAILED:
         /* Stopped by the worker cycle (stop_flow), not from within the
@@ -309,6 +311,9 @@ static void send_register(struct ims_service *svc)
         LOG_DBG(IMS, "IMS not wanted: %s not sent", what);
         return;
     }
+    /* A flow that failed took its security associations with it: the
+     * initial REGISTER that follows is the bootstrap. */
+    ims_svc_ipsec_follow_registration(svc);
     /* Via the P-CSCF the registration chose (the same one, unless the
      * worker's pass started an initial registration elsewhere). */
     if (bind_transport(svc) == 0 &&
@@ -1125,7 +1130,11 @@ static int bind_transport(struct ims_service *svc)
     if (svc->tp_bound && !memcmp(svc->tp_local, svc->bound.ipv4, 4) &&
         !memcmp(svc->tp_pcscf, pcscf, 4))
         return 0;
-    /* Rebinding abandons outstanding transactions (see set_addresses). */
+    /* Rebinding abandons outstanding transactions (see set_addresses). The
+     * registration leaves the address or the P-CSCF its security
+     * associations were for: they go too. */
+    if (svc->tp_bound)
+        ims_svc_ipsec_wipe(svc, "SIP transport rebound");
     (void)give_up_messages(svc, "SIP transport rebound");
     svc->loss_pending = false;
     svc->tp_bound = false;
@@ -1218,6 +1227,7 @@ static void apply_pdu_state(struct ims_service *svc,
         ims_voice_end(svc, IMS_CALL_END_PDU_RELEASED);
         (void)give_up_messages(svc, "PDU session gone");
         ims_sip_engine_cancel_all(svc->engine);
+        ims_svc_ipsec_wipe(svc, "PDU session gone");
         svc->loss_pending = false;
         svc->flow_failed = false;
         ims_reg_reset(&svc->reg);
@@ -1380,8 +1390,8 @@ static void publish_registered(struct ims_service *svc)
     svc->info.regevent_ignored = svc->regevent_ignored;
     svc->info.regevent_actions = svc->regevent_actions;
     svc->info.regevent_last = (int)svc->regevent_last;
-    svc->ipsec_info.esp_without_sa = svc->esp_without_sa;
     pthread_mutex_unlock(&svc->lock);
+    ims_svc_ipsec_publish(svc);
 }
 
 /*
@@ -1509,6 +1519,12 @@ static uint64_t sleep_budget(struct ims_service *svc, int engine_ms,
     deadline = ims_voice_budget(svc, now);
     if (deadline < budget)
         budget = deadline;
+    /* A set's expiry; at once when transactions of a set gone wait to be
+     * stopped. */
+    deadline = ims_svc_ipsec_deadline(svc, now);
+    if (deadline != UINT64_MAX)
+        budget = deadline > now ? (deadline - now < budget ? deadline - now : budget)
+                                : 0;
     /* SMS relay timeouts: the frontends polling them are woken then. */
     pthread_mutex_lock(&svc->lock);
     if (ims_sms_tracker_expire(&svc->sms_tracker, now, &deadline))
@@ -1857,23 +1873,6 @@ static void apply_regevent(struct ims_service *svc, bool stopping)
     }
 }
 
-/* One datagram of the receive queue, on the worker: SIP over UDP to the
- * engine; ESP is dropped and counted while there is no SA set to open it. */
-static void ims_rx_item(struct ims_service *svc, const struct ims_ip_item *ip)
-{
-    const uint8_t *pl;
-    size_t pl_len;
-    uint8_t proto;
-
-    if (ims_ip_parse_ipv4(ip->packet, ip->packet_len, &proto, &pl, &pl_len) == 0 &&
-        proto == IMS_IP_PROTO_ESP) {
-        svc->esp_without_sa++;
-        LOG_DBG(IMS, "IMS ESP packet dropped: no SA set (%zu bytes)", ip->packet_len);
-        return;
-    }
-    (void)ims_sip_engine_rx(svc->engine, ip->packet, ip->packet_len);
-}
-
 static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
                          bool stopping)
 {
@@ -1893,6 +1892,7 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
      * yet stopping) also ends the sleep. */
     if ((stopping || svc->running) && sms_queue_empty(svc) &&
         ip_queue_empty(svc) && !ims_voice_has_work_locked(svc) &&
+        !ims_svc_ipsec_has_work_locked(svc) &&
         svc->pdu_gen == svc->seen_pdu_gen &&
         svc->access_seq == svc->seen_access_seq &&
         svc->wanted_gen == svc->seen_wanted_gen &&
@@ -1958,8 +1958,11 @@ static void worker_cycle(struct ims_service *svc, uint64_t budget_ms,
         pthread_mutex_unlock(&svc->lock);
         if (!have_ip)
             break;
-        ims_rx_item(svc, &ip);
+        ims_svc_ipsec_rx(svc, &ip);
     }
+    /* The sets' expiry, a flow that failed, the transactions of a set
+     * gone: outside PJSIP's callbacks. */
+    ims_svc_ipsec_cycle(svc);
     /* Calls whose dialog a failed request ended, in those datagrams or in
      * the engine's timers just run: out of PJSIP's callbacks now. */
     ims_call_end_failed(svc->voice.mgr);
@@ -2066,9 +2069,17 @@ static void *ims_worker(void *arg)
     } else {
         ims_sip_engine_set_tx_callback(svc->engine, engine_tx, svc);
         ims_sip_engine_set_request_callback(svc->engine, on_sip_request, svc);
-        if (ims_voice_worker_start(svc) != 0) {
+        /* A `required` instance without its security association state
+         * never runs unprotected. */
+        if (ims_svc_ipsec_worker_start(svc) != 0) {
             ims_sip_engine_destroy(svc->engine);
             svc->engine = NULL;
+            rc = -ENODEV;
+        } else if (ims_voice_worker_start(svc) != 0) {
+            ims_svc_ipsec_worker_stop(svc);
+            ims_sip_engine_destroy(svc->engine);
+            svc->engine = NULL;
+            ims_svc_ipsec_worker_free(svc);
             rc = -ENODEV;
         }
     }
@@ -2098,8 +2109,10 @@ static void *ims_worker(void *arg)
 
     worker_deregister(svc);
     ims_voice_worker_stop(svc);
+    ims_svc_ipsec_worker_stop(svc);
     ims_sip_engine_destroy(svc->engine);
     svc->engine = NULL;
+    ims_svc_ipsec_worker_free(svc);
     publish_registered(svc);
     LOG_INF(IMS, "IMS service worker stopped");
     return NULL;
@@ -2133,6 +2146,17 @@ static int svc_usim_accept(void *u, const uint8_t rand[16], const uint8_t sqn[6]
 static int svc_usim_akav2_learned(void *u, const char *impi, const char *realm);
 static int svc_usim_learn_akav2(void *u, const char *impi, const char *realm);
 
+/* Whether this build may run ipsec = required: not yet in production;
+ * in the test builds that exercise the IPsec plumbing only. */
+static bool ipsec_available(void)
+{
+#ifdef IMS_IPSEC_TESTING
+    return true;
+#else
+    return false;
+#endif
+}
+
 int ims_service_init(struct ims_service **out,
                      const struct ue_instance_config *cfg)
 {
@@ -2143,10 +2167,11 @@ int ims_service_init(struct ims_service **out,
     if (!out || !cfg)
         return -EINVAL;
     *out = NULL;
-    /* This build has no protected registration. A `required` instance must
-     * never register unprotected, so it refuses to start. Nothing is created
-     * or bound before the refusal. */
-    if (cfg->ims.enabled && cfg->ims.ipsec == UE_IMS_IPSEC_REQUIRED) {
+    /* Until the protected registration is complete, a `required` instance
+     * must never register unprotected, so it refuses to start. Nothing is
+     * created or bound before the refusal. */
+    if (cfg->ims.enabled && cfg->ims.ipsec == UE_IMS_IPSEC_REQUIRED &&
+        !ipsec_available()) {
         if (cfg->ims.ipsec_policy == UE_IMS_IPSEC_POLICY_LAB_COMPAT)
             LOG_WRN(IMS, "IMS: [ims] ipsec_policy=lab-compat offers the weaker "
                     "hmac-sha2-256-128 and hmac-sha-1-96 algorithms in addition to "
@@ -2165,6 +2190,7 @@ int ims_service_init(struct ims_service **out,
         return -ENOMEM;
 
     svc->enabled = cfg->ims.enabled;
+    ims_svc_ipsec_init(svc, cfg);
     /* Wanted as configured until the bridge says otherwise. */
     svc->wanted = svc->seen_wanted = cfg->ims.enabled;
     svc->sms_enabled = cfg->sms.enabled;

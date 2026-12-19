@@ -7,6 +7,7 @@
 
 #include "../runtime/ue_instance_config.h"
 #include "ims_call.h"
+#include "ims_ipsec.h"
 #include "ims_levels.h"
 #include "ims_registration.h"
 #include "ims_sms_tracker.h"
@@ -171,10 +172,30 @@ void ims_service_registration_info(struct ims_service *svc,
  * non-conformance, TS 33.203 §7.1; the keys are never used). */
 unsigned ims_service_aka_keys_anomalies(struct ims_service *svc);
 
-/* The IMS IPsec side of the service, as the worker last published it. */
+/* The IMS IPsec side of the service, as the worker last published it. No
+ * key, salt or CK/IK. */
 struct ims_service_ipsec_info {
+    /* ipsec = required: the sets below exist and the policy applies. */
+    bool required;
+    struct ims_ipsec_status status;   /* zero without IPsec */
     /* ESP packets received with no SA set to open them (dropped). */
     uint32_t esp_without_sa;
+    /* ESP packets of a set that ims_ipsec_unprotect refused (dropped; the
+     * reason is in status: unknown SPI, ICV, replay...). */
+    uint32_t rx_esp_dropped;
+    /* SIP the UE did not send: its set gone or not held (no_sa), the
+     * protection failed (crypto), or plaintext the policy refuses. Never
+     * sent in plaintext instead. */
+    uint32_t tx_refused_no_sa;
+    uint32_t tx_refused_crypto;
+    uint32_t tx_refused_unprotected;
+    /* Plaintext SIP received that the policy refuses (dropped). */
+    uint32_t rx_refused_unprotected;
+    /* Plaintext 2xx to a REGISTER with no set: not delivered, the
+     * registration failed for IPsec (R_UNPROTECTED_OK). */
+    uint32_t unprotected_ok;
+    /* Transactions stopped because their set went. */
+    uint32_t txn_stopped;
 };
 void ims_service_ipsec_info(struct ims_service *svc,
                             struct ims_service_ipsec_info *out);

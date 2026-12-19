@@ -76,7 +76,7 @@ TESTS += ims_secagree_test ue_sm_backoff_test ue_qos_test ims_levels_test ims_re
 TESTS += fake_core_sip_test fake_core_suci_test fake_core_nas_auth_test
 TESTS += ue_usim_sqn_test usim_state_bridge_test
 TESTS += ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_flow_test
-TESTS += esp_test_peer_test
+TESTS += esp_test_peer_test ims_service_ipsec_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -150,7 +150,7 @@ endif
 # PJSIP at both compile and link time.
 PJSIP_TESTS := ims_shutdown_test ims_clock_step_test ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_flow_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_call_end_test ims_media_test ims_aka_conformance_test \
 	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test usim_state_bridge_test \
-	       esp_test_peer_test
+	       esp_test_peer_test ims_service_ipsec_test
 
 UNAME_S := $(shell uname -s)
 
@@ -407,6 +407,17 @@ else
 SIP_SEAM_CMD = echo "SKIP $(SIP_SEAM_TEST): the SIP engine needs PJSIP and OpenSSL"
 endif
 
+# ipsec = required's seam, on the daemon's objects of the service.
+IPSEC_SEAM_TEST := tests/no_ipsec_seam_in_production_test.sh
+ifeq ($(HAVE_PJSIP)$(HAVE_LIBCRYPTO),11)
+check-tools: src/ims_service/ims_service_ipsec.o src/ims_service/ims_service.o \
+             tests/ims_service_ipsec_test
+IPSEC_SEAM_CMD = $(IPSEC_SEAM_TEST) src/ims_service/ims_service_ipsec.o \
+                 src/ims_service/ims_service.o tests/ims_service_ipsec_test
+else
+IPSEC_SEAM_CMD = echo "SKIP $(IPSEC_SEAM_TEST): the IMS service needs PJSIP and OpenSSL"
+endif
+
 # Golden tests of the Python tools (tools/vlte, vlte-voice, vlte-audio).
 PYTHON3 ?= python3
 # tests/tools/test_fake_core_cmds.py drives the bench's fake core.
@@ -419,6 +430,7 @@ check-tools:
 	export VLTE_TEST_RUNDIR=$$rd; rc=0; \
 	$(RUN_IN) --name no_offset_in_production_symbols_test -- $(NO_SEAMS_CMD) || rc=1; \
 	$(RUN_IN) --name no_sip_timer_seam_in_production_test -- $(SIP_SEAM_CMD) || rc=1; \
+	$(RUN_IN) --name no_ipsec_seam_in_production_test -- $(IPSEC_SEAM_CMD) || rc=1; \
 	$(RUN_IN) --name makefile_pjproject_local_test -- tests/makefile_pjproject_local_test.sh Makefile || rc=1; \
 	$(RUN_IN) --name no_reg_await_literal_test -- tests/no_reg_await_literal_test.sh src || rc=1; \
 	if command -v $(PYTHON3) >/dev/null 2>&1; then \
@@ -671,6 +683,11 @@ tests/ims_aka_conformance_test: tests/ims_aka_conformance_test.c tests/sip_test_
 
 tests/ims_sip_tools_test: tests/ims_sip_tools_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+# The service with ipsec = required, which only this test build may run
+# (IMS_IPSEC_TESTING: the seam and the gate of ims_service.c).
+tests/ims_service_ipsec_test: tests/ims_service_ipsec_test.c tests/esp_test_peer.h tests/sip_test_peer.h tests/ims_usim_fake.h tests/aka_test_vectors.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
+	$(CC) $(CPPFLAGS) -DIMS_IPSEC_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/esp_test_peer_test: tests/esp_test_peer_test.c tests/esp_test_peer.h tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)

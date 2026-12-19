@@ -417,6 +417,11 @@ struct ims_registration {
      * marked unavailable (24229a.txt:5132-5135, 5144-5145, 5364). Never
      * reset: whoever follows the cycles compares two values. */
     uint32_t cycles_ended;
+    /* Counts the failures of the flow to a P-CSCF that start an initial
+     * registration over again (Timer F, a transport error, 305, a long
+     * 503, a request that lost the binding), where its IPsec security
+     * associations go too. Never reset: compared, like cycles_ended. */
+    uint32_t flows_failed;
     /* The Retry-After bars of the last session's P-CSCFs, kept by
      * ims_reg_reset(): an address of a later list found here keeps its bar
      * until it ends ("shall not automatically attempt an initial

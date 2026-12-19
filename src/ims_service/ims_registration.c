@@ -576,9 +576,9 @@ static void wait_bars(struct ims_registration *reg, uint64_t now_ms)
  * cycle starts, and a Retry-After barring every one is waited out; the text
  * lets the UE get a new set of P-CSCF addresses then (5132-5135, annex U
  * 23745-23753): that is the IMS session's, not this registration's.
- * IPsec, when it comes, tears the flow's security associations down here
- * and bootstraps the next initial REGISTER unprotected with a
- * Security-Client; without it there are none.
+ * The flow's IPsec security associations go with it: the service sees
+ * flows_failed move and wipes them, so that the next initial REGISTER is
+ * the unprotected bootstrap; without IPsec there are none.
  */
 static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
                                bool mark_delay, uint64_t held_until)
@@ -587,6 +587,7 @@ static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
     int next;
 
     reg->failures++;
+    reg->flows_failed++;
     delay = retry_delay_ms(reg);
     mark_pcscf(reg, mark_delay ? now_ms + delay + reg->mark_extra_ms
                                : held_until,
@@ -1047,6 +1048,7 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->failures = keep.failures;
     reg->count_reset_at_ms = keep.count_reset_at_ms;
     reg->cycles_ended = keep.cycles_ended;
+    reg->flows_failed = keep.flows_failed;
     /* Bindings keep counting, and the last loss stays readable. The random
      * source goes on: a reset never replays the same delays. */
     reg->binding = keep.binding;

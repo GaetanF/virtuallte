@@ -13,11 +13,13 @@
 #include <stdint.h>
 
 #include "ims_call.h"
+#include "ims_ipsec.h"
 #include "ims_ipsec_ports.h"
 #include "ims_levels.h"
 #include "ims_registration.h"
 #include "ims_regsub.h"
 #include "ims_service.h"
+#include "ims_sip_engine.h"
 #include "ims_sms.h"
 #include "ims_sms_tracker.h"
 
@@ -50,6 +52,40 @@ struct ims_sms_item {
 struct ims_ip_item {
     uint8_t packet[IMS_IP_PACKET_MAX];
     size_t packet_len;
+};
+
+/* ---- IMS IPsec (ims_service_ipsec.c) ---- */
+struct ims_ipsec;
+
+#ifdef IMS_IPSEC_TESTING
+/* Test builds only: a function run on the worker with its ims_ipsec (NULL
+ * when the instance has none), followed by the service's own steps after a
+ * change of the sets (ims_svc_ipsec_after). */
+typedef void (*ims_service_ipsec_test_fn)(struct ims_ipsec *ip, void *ud);
+#endif
+
+struct ims_svc_ipsec {
+    /* Copied from the configuration at init. */
+    bool required;
+    enum ue_ims_ipsec_policy policy;
+    uint16_t port_lo, port_hi;
+
+    /* --- worker-thread only --- */
+    struct ims_ipsec *ip;          /* NULL unless required */
+    uint16_t port_us;              /* what the engine was last given */
+    bool sweep_due;                /* a set may have gone: stop its transactions */
+    uint32_t seen_flows_failed;    /* ims_registration.flows_failed seen */
+    struct ims_service_ipsec_info c;   /* counters; status filled at publish */
+    enum ims_ipsec_state published_state;
+    uint8_t published_n_sets;
+    int published_reason;
+
+#ifdef IMS_IPSEC_TESTING
+    /* --- under svc->lock --- */
+    ims_service_ipsec_test_fn test_fn;
+    void *test_ud;
+    bool test_pending, test_done;
+#endif
 };
 
 /* Context of one MESSAGE transaction (worker-thread only): an MO SMS, or
@@ -178,6 +214,8 @@ struct ims_service {
     int ip_head, ip_tail;
     /* The IPsec side as last published by the worker. */
     struct ims_service_ipsec_info ipsec_info;
+    /* IPsec: configuration, worker state, test seam. */
+    struct ims_svc_ipsec ips;
 #ifdef VLTE_TEST_HOOKS
     unsigned long test_cycles;          /* worker loop passes */
 #endif
@@ -214,8 +252,6 @@ struct ims_service {
     struct ims_mo_ctx rp_ctx[IMS_SMS_QUEUE_SIZE];
     struct ims_mo_ctx rp_untracked;     /* rp_ctx all in use */
     unsigned local_send_failures;
-    /* ESP packets dropped for want of an SA set to open them. */
-    uint32_t esp_without_sa;
     /* A request's end lost the binding: applied by the worker cycle, never
      * from within the PJSIP callback that reported it. */
     bool loss_pending;
@@ -285,5 +321,55 @@ bool ims_service_request_ended(struct ims_service *svc, uint32_t binding,
 
 /* svc->lock held: tell the frontends something they poll changed. */
 void ims_service_notify_locked(struct ims_service *svc);
+
+/* ---- IMS IPsec (ims_service_ipsec.c) ----
+ * Every function but init and has_work_locked runs on the worker. Without
+ * IPsec (ipsec = disabled) each one is the service as it was: plaintext
+ * out, SIP in, ESP dropped and counted. */
+void ims_svc_ipsec_init(struct ims_service *svc, const struct ue_instance_config *cfg);
+/* After the engine is created: the ims_ipsec of a `required` instance,
+ * its temporary sets living reg-await-auth (the engine's). -1: none could
+ * be created. */
+int ims_svc_ipsec_worker_start(struct ims_service *svc);
+/* Before the engine is destroyed: the engine forgets the sets. */
+void ims_svc_ipsec_worker_stop(struct ims_service *svc);
+/* After the engine is destroyed: the sets and keys go. */
+void ims_svc_ipsec_worker_free(struct ims_service *svc);
+/* One datagram of the engine to the bridge's tx callback (cb, data): sent
+ * as it is, protected, or refused (< 0) under the policy. */
+int ims_svc_ipsec_tx(struct ims_service *svc, const uint8_t *packet, size_t len,
+                     const struct ims_sip_tx_meta *meta, ims_service_tx_ip_cb cb,
+                     void *data);
+/* One datagram of the receive queue, to the engine or dropped. */
+void ims_svc_ipsec_rx(struct ims_service *svc, const struct ims_ip_item *it);
+/* The next instant the IPsec side needs the worker (UINT64_MAX: none; at
+ * once when transactions of a gone set are to be stopped). */
+uint64_t ims_svc_ipsec_deadline(struct ims_service *svc, uint64_t now);
+/* A worker pass, outside PJSIP's callbacks: the test seam, the sets'
+ * expiry, the flow failures of the registration, the transactions of the
+ * sets gone, the snapshot. */
+void ims_svc_ipsec_cycle(struct ims_service *svc);
+/* Every set and the offer go (the PDU, the address or the P-CSCF changed,
+ * the registration ended or its flow failed); port_us is chosen again.
+ * Safe inside PJSIP's callbacks: their transactions are stopped at the
+ * next pass. */
+void ims_svc_ipsec_wipe(struct ims_service *svc, const char *why);
+/* The registration's flow failed since last seen: ims_svc_ipsec_wipe. */
+void ims_svc_ipsec_follow_registration(struct ims_service *svc);
+/* After any change of the sets (on_challenge, on_registered...): the
+ * engine's port_us and tags, the transactions to stop, the snapshot. */
+void ims_svc_ipsec_after(struct ims_service *svc);
+/* The snapshot of ims_service_ipsec_info, with every pass's registration
+ * snapshot; the frontends are told when the state, the sets or the reason
+ * changed. */
+void ims_svc_ipsec_publish(struct ims_service *svc);
+/* Under svc->lock: the worker has IPsec work queued (the test seam). */
+bool ims_svc_ipsec_has_work_locked(const struct ims_service *svc);
+#ifdef IMS_IPSEC_TESTING
+/* Test builds only: fn(ims_ipsec, ud) on the worker, then
+ * ims_svc_ipsec_after; returns once done, 0, or -ESRCH without a worker. */
+int ims_service_test_ipsec(struct ims_service *svc, ims_service_ipsec_test_fn fn,
+                           void *ud);
+#endif
 
 #endif /* IMS_SERVICE_INTERNAL_H */
