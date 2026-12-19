@@ -1407,14 +1407,16 @@ enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE,
  * the IPsec state, read in this same call so that nothing comes between
  * the check and the durable accept: after the MAC, a RAND that is the
  * temporary set's is a 401 already answered, IGNORED (nothing checked,
- * recorded, reset or answered); after the check and the round limit, the
- * 401's Security-Server (24229a.txt:5464-5467) judged keyless: refused,
- * SEC_FAILED, nothing recorded, no key kept, no answer. The accept is then
- * USIM_USE_IMS_SA (with_sa).
+ * recorded or answered; the last verdict's outcome and AUTS kept, the
+ * keys of the challenge answered wiped before the verdict as on any 401);
+ * after the check and the round limit, the 401's Security-Server
+ * (24229a.txt:5464-5467) judged keyless: refused,
+ * SEC_FAILED, nothing recorded, no key kept, no answer. The accept is
+ * USIM_USE_IMS_SA (with_sa) only for a 401 that came over a set.
  */
 /* The security agreement judges the challenges of the initial
  * registration; a re-REGISTER's, a de-REGISTER's go on as before it (on
- * the set in use, the accept with_sa). */
+ * the set in use). */
 static bool sec_now(const struct ims_registration *reg)
 {
     return reg->sec && reg->state == IMS_REG_REGISTERING;
@@ -1475,8 +1477,10 @@ static int challenge_verdict(struct ims_registration *reg,
     rc = aka_compute(&reg->id, c->nonce, &a);
     /* 2b. Authenticated, and the RAND of the temporary set: a 401 already
      *     answered (its REGISTER sent), not a new challenge. Nothing of
-     *     it is checked, recorded or answered, and nothing of the last
-     *     verdict is reset (TS 33.203 7.1: no SA set up again). */
+     *     it is checked, recorded or answered, and the last verdict's
+     *     outcome and AUTS are kept (TS 33.203 7.1: no SA set up again);
+     *     the keys already taken were wiped before the verdict, as on any
+     *     401. */
     if (rc == 0 && sec_now(reg) && reg->sec->retransmit &&
         reg->sec->retransmit(reg->sec->u, a.rand)) {
         reg->sec_retransmits++;
@@ -1579,8 +1583,10 @@ static int challenge_verdict(struct ims_registration *reg,
      *    challenge is answered or used: USIM_USE_IMS_SA with IPsec, else
      *    USIM_USE_IMS. The state checks freshness again (BASE when no
      *    longer FRESH). */
+    /* USIM_USE_IMS_SA for a challenge that came over a set; the initial
+     * registration's, in plaintext, USIM_USE_IMS. */
     st = reg->usim->accept ? reg->usim->accept(reg->usim->u, a.rand, a.sqn,
-                                               reg->sec != NULL)
+                                               reg->sec && reg->challenge_on_sa)
                            : -1;
     if (st == USIM_ST_BASE) {
         /* Fresh at check, not at accept: the same vector was used in
@@ -2218,6 +2224,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
 
         if (n > IMS_SIP_MAX_CHALLENGES)
             n = IMS_SIP_MAX_CHALLENGES;
+        reg->challenge_on_sa = rsp->on_sa;
         v = challenge_verdict(reg, list, n, &chosen);
         if (v == CHALLENGE_IGNORED)
             return IMS_REG_EV_NONE;

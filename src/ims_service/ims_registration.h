@@ -160,6 +160,8 @@ struct ims_reg_response {
     /* A 2xx that reached the UE over the security associations derived
      * from the AKA it answers (only then is AKAv2 learned for the identity). */
     bool sa_protected;
+    /* A response that came over a security association set (any). */
+    bool on_sa;
     int n_service_routes;
     char service_routes[IMS_REG_MAX_ROUTES][IMS_SIP_URI_MAX];
     int n_paths;                        /* Path (RFC 3327) */
@@ -279,11 +281,13 @@ enum ims_reg_auth_fail {
  * challenge is judged), synchronously, with the challenge's RAND:
  *  - retransmit: after the MAC, before the USIM state is asked: the RAND
  *    is the temporary set's, the 401 is one already answered: ignored,
- *    nothing checked, recorded, reset or answered;
+ *    nothing checked, recorded or answered, the last verdict kept (the
+ *    keys of the challenge answered are wiped, as on any 401);
  *  - judge: after the USIM state's check and the round limit, before the
  *    durable accept: 0 when the 401's Security-Server allows the
  *    temporary set (keyless), < 0 when not (nothing recorded then).
- * With sec set, the accept is USIM_USE_IMS_SA (with_sa).
+ * With sec set, the accept is USIM_USE_IMS_SA (with_sa) for a 401 that came
+ * over a set (on_sa), USIM_USE_IMS for the bootstrap's, in plaintext.
  */
 struct ims_reg_sec_ops {
     bool (*retransmit)(void *u, const uint8_t rand[16]);
@@ -367,6 +371,8 @@ struct ims_registration {
     char sec_verify[IMS_SECAGREE_HDR_MAX];
     uint16_t contact_port;
     bool auth_register;
+    /* The 401 being judged came over a security association set. */
+    bool challenge_on_sa;
     /* The security agreement's judgement (ims_reg_set_sec), kept across
      * resets; its failures in a row (0 again on a 2xx or a new address),
      * and the 401s ignored as retransmissions. */

@@ -241,6 +241,7 @@ static void on_register_response(void *ud, const struct ims_sip_result *res,
         /* The 200 of the REGISTER answering the challenge, over its
          * temporary set: protected (AKAv2 is learned only then). */
         r.sa_protected = ims_svc_ipsec_register_answer(svc, res);
+        r.on_sa = res->set != 0;
         if (status == 423)
             r.has_min_expires = ims_sip_msg_min_expires(rsp, &r.min_expires);
         char pau[IMS_SIP_HDR_MAX];
