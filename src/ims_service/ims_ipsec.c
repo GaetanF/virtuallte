@@ -543,12 +543,13 @@ enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
         return refuse(ip, IMS_IPSEC_R_NO_COMMON);
     if (ims_secagree_verify_value(&list, verify, cap) < 0)
         return refuse(ip, IMS_IPSEC_R_BAD_SERVER);
-    /* 7. The P-CSCF's SPIs used by no SA held, inbound or outbound
-     * (33203.txt:1318). */
+    /* 7. The P-CSCF's SPIs used by no SA of cur or old, inbound or outbound
+     * (33203.txt:1318). Not the temporary set's: this 401 ends that
+     * authentication (33203.txt:1561) and step 8 deletes it first. */
     for (i = 0; i < 2; i++) {
         const struct ipsec_set *h = &ip->s[i];
 
-        if (h->used && (spi_held(h, choice.spi_pc) || spi_held(h, choice.spi_ps)))
+        if (h->used && i != ip->next && (spi_held(h, choice.spi_pc) || spi_held(h, choice.spi_ps)))
             return refuse(ip, IMS_IPSEC_R_SPI_CLASH);
     }
     /* 8. An earlier temporary set: one registration procedure at a time

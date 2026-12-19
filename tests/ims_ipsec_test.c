@@ -1783,10 +1783,12 @@ static void test_refused_challenge_keeps_every_set(void)
     printf("test_refused_challenge_keeps_every_set: ok\n");
 }
 
-/* The P-CSCF's spi_pc or spi_ps equal to an SPI of a set held, inbound or
+/* The P-CSCF's spi_pc or spi_ps equal to an SPI of cur or old, inbound or
  * outbound (33203.txt:1318: the P-CSCF picks SPIs no existing SA uses):
  * refused with R_SPI_CLASH, every set kept; a 401 with fresh SPIs then
- * passes. With cur alone, with cur and old, with cur and a temporary set. */
+ * passes. With cur alone, with cur and old, with cur and a temporary set
+ * (cur's SPIs only: the temporary set goes with the new 401, see
+ * test_rechallenge_may_reuse_temporary_spis). */
 static void test_server_spi_of_held_set_refused(void)
 {
     char srv[256];
@@ -1810,7 +1812,9 @@ static void test_server_spi_of_held_set_refused(void)
         }
         ims_ipsec_get_status(r.ip, &st);
         for (unsigned i = 0; i < st.n_sets; i++)
-            held[nh++] = st.sets[i];
+            if (st.sets[i].role != IMS_IPSEC_ROLE_NEXT)
+                held[nh++] = st.sets[i];
+        assert(nh == (scen == 1 ? 2u : 1u));
         before = snap(r.ip);
         for (unsigned h = 0; h < nh; h++) {
             const uint32_t spis[4] = { held[h].spi_uc, held[h].spi_us, held[h].spi_pc,
@@ -1835,6 +1839,47 @@ static void test_server_spi_of_held_set_refused(void)
     }
     assert(!strcmp(ims_ipsec_reason_name(IMS_IPSEC_R_SPI_CLASH), "spi-clash"));
     printf("test_server_spi_of_held_set_refused: ok\n");
+}
+
+/* A second 401 (new RAND) whose spi_pc/spi_ps are the first 401's: the
+ * earlier authentication ends with it (33203.txt:1561), its temporary set
+ * is deleted before the new one is installed, so its SPIs are no existing
+ * SA (:1318). Accepted, the temporary set replaced; at initial
+ * registration and at a re-authentication, on the same offer and on a new
+ * one. */
+static void test_rechallenge_may_reuse_temporary_spis(void)
+{
+    char srv[256];
+    const char *v[1] = { srv };
+
+    for (int reauth = 0; reauth < 2; reauth++) {
+        for (int new_offer = 0; new_offer < 2; new_offer++) {
+            struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+            struct ims_ipsec_set_status first, second;
+            uint8_t r3[16];
+            size_t n;
+
+            if (reauth)
+                register_set(ip, CBC, 1, CK1, IK1, 600, NOW0);
+            n = ims_ipsec_installed(ip);
+            offer(ip);
+            assert(challenge(ip, CBC, 2, CK1, IK1, NOW0 + 1000) == IMS_IPSEC_R_NONE);
+            first = set_of(ip, IMS_IPSEC_ROLE_NEXT);
+            assert(first.spi_pc == 9004 && first.spi_ps == 9005);
+            if (new_offer)
+                offer(ip);
+            server_value(srv, sizeof(srv), CBC, first.spi_pc, first.spi_ps, 6100, 6101);
+            assert(challenge_v(ip, v, 1, 3, 512, NOW0 + 2000) == IMS_IPSEC_R_NONE);
+            second = set_of(ip, IMS_IPSEC_ROLE_NEXT);
+            assert(second.id > first.id);
+            assert(second.spi_pc == first.spi_pc && second.spi_ps == first.spi_ps);
+            assert(ims_ipsec_installed(ip) == n + 1 && !ims_ipsec_set_alive(ip, first.id));
+            rand_of(r3, 3);
+            assert(ims_ipsec_is_temporary_rand(ip, r3));
+            ims_ipsec_destroy(ip);
+        }
+    }
+    printf("test_rechallenge_may_reuse_temporary_spis: ok\n");
 }
 
 /* --- status ---------------------------------------------------------------- */
@@ -2208,6 +2253,7 @@ int main(void)
     test_offer_avoids_temporary_set_spis();
     test_refused_challenge_keeps_every_set();
     test_server_spi_of_held_set_refused();
+    test_rechallenge_may_reuse_temporary_spis();
     test_reason_cleared_on_success();
     test_esp_errors_summed();
     test_same_instant_expiry_ends_none();

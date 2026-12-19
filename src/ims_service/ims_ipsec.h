@@ -189,9 +189,14 @@ struct ims_ipsec_verdict { enum ims_sec_suite suite; char alg[24], ealg[24]; boo
  *  6. ims_secagree_select (highest q, then server order): R_NO_COMMON;
  *     the Security-Verify value (the server's values verbatim) into verify:
  *     R_BAD_SERVER if it does not fit;
- *  7. the chosen mechanism's spi_pc or spi_ps is an SPI of a set held,
+ *  7. the chosen mechanism's spi_pc or spi_ps is an SPI of cur or old,
  *     inbound or outbound (the P-CSCF picks SPIs no existing SA uses,
- *     33203.txt:1318; the kernel would refuse the second SA): R_SPI_CLASH;
+ *     33203.txt:1318; the kernel would refuse the second SA): R_SPI_CLASH.
+ *     The temporary set's SPIs are not checked: this 401 ends its
+ *     authentication (33203.txt:1561), so a P-CSCF may reuse them, and step
+ *     8 deletes the set before step 9 installs the new one. A caller that
+ *     mirrors the sets into the kernel keeps that order (delete the old
+ *     SAs, then add the new ones), or the kernel refuses the reused SPIs;
  *  8. a previous temporary set (an incomplete authentication,
  *     33203.txt:1561) and a retiring old set (at most two sets held) are
  *     deleted;
