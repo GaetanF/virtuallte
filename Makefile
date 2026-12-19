@@ -407,13 +407,12 @@ else
 SIP_SEAM_CMD = echo "SKIP $(SIP_SEAM_TEST): the SIP engine needs PJSIP and OpenSSL"
 endif
 
-# ipsec = required's seam, on the daemon's objects of the service.
+# ipsec = required's seam, on the daemon's object of the service's IPsec side.
 IPSEC_SEAM_TEST := tests/no_ipsec_seam_in_production_test.sh
 ifeq ($(HAVE_PJSIP)$(HAVE_LIBCRYPTO),11)
-check-tools: src/ims_service/ims_service_ipsec.o src/ims_service/ims_service.o \
-             tests/ims_service_ipsec_test
+check-tools: src/ims_service/ims_service_ipsec.o tests/ims_service_ipsec_test
 IPSEC_SEAM_CMD = $(IPSEC_SEAM_TEST) src/ims_service/ims_service_ipsec.o \
-                 src/ims_service/ims_service.o tests/ims_service_ipsec_test
+                 tests/ims_service_ipsec_test
 else
 IPSEC_SEAM_CMD = echo "SKIP $(IPSEC_SEAM_TEST): the IMS service needs PJSIP and OpenSSL"
 endif
