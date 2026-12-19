@@ -4387,6 +4387,140 @@ static void test_dereg_reauth_on_temporary_set(void)
     printf("test_dereg_reauth_on_temporary_set: ok\n");
 }
 
+static bool set_held(struct ims_service *svc, ims_ipsec_set_id id)
+{
+    struct ims_service_ipsec_info i = ipinfo(svc);
+
+    for (unsigned k = 0; k < i.status.n_sets; k++)
+        if (i.status.sets[k].id == id)
+            return true;
+    return false;
+}
+
+/*
+ * A stop during the overlap (the answer on the temporary set unanswered):
+ * the answer given up, the de-REGISTER on the set in use (cur), Expires 0,
+ * a new Security-Client, the Security-Verify of the last successful
+ * authentication (SRV_OK, not the pending one's, 24229a.txt:5649); its 200
+ * ends the stop at once, every set removed.
+ */
+static void test_dereg_during_overlap_on_cur(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct reauth ra;
+    struct peer_msg d;
+    char v[1024];
+    uint64_t t0;
+
+    reauth_start(&ra, &peer, &esp, rules, 4);
+    WAIT_INFO(ra.svc, i.status.n_sets == 2);
+    t0 = test_now_ms();
+    ims_service_stop(ra.svc);
+    assert(test_now_ms() - t0 < 1500);
+    for (;;) {
+        assert(peer_wait(&peer, "REGISTER", 0, &d) == 0);
+        hdr_of(&d, "Expires", v, sizeof(v));
+        if (!strcmp(v, "0"))
+            break;
+    }
+    assert(d.esp_set == ra.sm7.esp_set && d.dst_port == P_PORT_PS);
+    hdr_of(&d, "Security-Verify", v, sizeof(v));
+    assert(!strcmp(v, SRV_OK));
+    fresh_offer(&ra.ref, &d);
+    assert(ipinfo(ra.svc).status.n_sets == 0 && peer_esp_plain_requests(&peer) == 0);
+    finish(ra.svc, &esp);
+    printf("test_dereg_during_overlap_on_cur: ok\n");
+}
+
+/*
+ * The de-REGISTER challenged with a Security-Server the policy refuses:
+ * its re-authentication not protected, the de-registration ends there
+ * (the network expires the binding): no answer, no other REGISTER,
+ * nothing in plaintext, nothing accepted, the stop prompt.
+ */
+static void test_dereg_reauth_refused_ends(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 600 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct peer_msg sm1, sm7, d;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, rules, 2, &sm1, &sm7);
+    struct vec v;
+    uint64_t t0;
+    int n;
+
+    rearm(&peer, 0x11, SQN, false, SRV2, &v);
+    peer_set_sec_agree(&peer, "Security-Server: ipsec-3gpp;alg=null;ealg=null;spi-c=1;"
+                       "spi-s=2;port-c=6202;port-s=6203\r\n", false, IMS_SEC_SUITE_AES_GCM_US,
+                       NULL, NULL, 0, 0, 0, 0);
+    n = peer_count(&peer, "REGISTER");
+    t0 = test_now_ms();
+    ims_service_stop(svc);
+    assert(test_now_ms() - t0 < 1500);
+    assert(peer_wait(&peer, "REGISTER", 0, &d) == 0 && d.esp_set == sm7.esp_set);
+    assert(peer_count(&peer, "REGISTER") == n + 1);
+    assert(last_usim()->accepts == 1 && peer_esp_plain_requests(&peer) == 0);
+    assert(ipinfo(svc).status.n_sets == 0);
+    finish(svc, &esp);
+    printf("test_dereg_reauth_refused_ends: ok\n");
+}
+
+/*
+ * L4 item 10, D-5(b), R5-PCSCF-CALL over IPsec: the P-CSCF list loses the
+ * one in use during a protected call: the call goes on, on its set; the
+ * change waits for its end; then the sets go with the transport's rebind
+ * and the bootstrap goes to the new P-CSCF with a Security-Client.
+ */
+static void test_protected_call_through_pcscf_list_change(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static const uint8_t pb[1][4] = { { 10, 60, 0, 7 } };
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 600 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = voice_make(&peer, &esp, rules, 3);
+    struct peer_msg sm1, sm7, inv, m, b;
+    ims_ipsec_set_id a_set;
+    char v[512];
+    uint32_t id = 0;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    a_set = status_role(svc, IMS_IPSEC_ROLE_CUR, NULL);
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0 && id != 0);
+    assert(peer_wait(&peer, "INVITE ", 3000, &inv) == 0 && inv.esp_set == sm7.esp_set);
+    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+                 "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
+    assert(peer_wait(&peer, "ACK ", 3000, &m) == 0 && m.esp_set == sm7.esp_set);
+    peer_activate_list(&peer, pb, 1, 2);
+    ms_sleep(800);
+    assert(call_state(svc, id) == IMS_CALL_ACTIVE);
+    assert(set_held(svc, a_set) && peer_count(&peer, "REGISTER") == 2);
+    assert(ims_service_call_hangup(svc, id) == 0);
+    assert(peer_wait(&peer, "BYE ", 3000, &m) == 0 && m.esp_set == sm7.esp_set);
+    assert(peer_wait(&peer, "REGISTER", 3000, &b) == 0);
+    assert(!memcmp(b.dst_ip, pb[0], 4) && b.esp_set == -1 && !same_call_id(&sm7, &b));
+    hdr_of(&b, "Security-Client", v, sizeof(v));
+    assert(!set_held(svc, a_set) && peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_protected_call_through_pcscf_list_change: ok\n");
+}
+
 struct wrong_2xx { struct ims_service *svc; ims_sip_set_tag set; };
 
 static void wrong_2xx_fn(struct ims_ipsec *ip, void *ud)
@@ -4544,6 +4678,9 @@ int main(void)
     RUN(test_2xx_off_the_temporary_set_not_a_registration);
     RUN(test_reaka_ringing_invite_keeps_old_set);
     RUN(test_dereg_reauth_on_temporary_set);
+    RUN(test_dereg_during_overlap_on_cur);
+    RUN(test_dereg_reauth_refused_ends);
+    RUN(test_protected_call_through_pcscf_list_change);
     printf("ims_service_ipsec_test: OK\n");
     return 0;
 }

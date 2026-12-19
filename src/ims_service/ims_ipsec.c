@@ -627,7 +627,7 @@ enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
 #ifdef IMS_IPSEC_TESTING
     if (rc == IMS_ESP_OK && ims_ipsec_test_fail_installs > 0) {
         ims_ipsec_test_fail_installs--;
-        vlte_crypto_cleanse(&s->esp, sizeof(s->esp));
+        ims_esp_destroy(&s->esp);
         rc = IMS_ESP_E_CRYPTO;
     }
 #endif
