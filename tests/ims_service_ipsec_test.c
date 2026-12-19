@@ -3312,6 +3312,13 @@ static void sec_failure_keeps_cur(bool second_401)
     assert(m.esp_set == sm7.esp_set && !same_call_id(&init, &m) && empty_response(&m));
     WAIT_INFO(svc, i.status.n_sets >= 1 && role_of(&i.status, IMS_IPSEC_ROLE_CUR, NULL) == cur.id);
     assert(peer_esp_plain_requests(&peer) == 0);
+    /* The bootstrap's 401 came in plaintext (USIM_USE_IMS); the 401 to the
+     * initial REGISTER on cur came over it (USIM_USE_IMS_SA); the refused
+     * second 401 was never accepted. */
+    if (second_401)
+        assert(last_usim()->accepts == 2 && last_usim()->accepts_with_sa == 1);
+    else
+        assert(last_usim()->accepts == 1 && last_usim()->accepts_with_sa == 0);
     finish(svc, &esp);
 }
 
