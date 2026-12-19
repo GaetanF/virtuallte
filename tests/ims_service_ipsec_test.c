@@ -1088,6 +1088,292 @@ static void test_seam_needs_worker(void)
     printf("test_seam_needs_worker: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* the authentication REGISTER                                               */
+/* ------------------------------------------------------------------------ */
+
+static ims_ipsec_set_id role_id(const struct ims_ipsec_status *st, uint8_t role)
+{
+    for (unsigned i = 0; i < st->n_sets; i++)
+        if (st->sets[i].role == role)
+            return st->sets[i].id;
+    return 0;
+}
+
+/* An authentication REGISTER sent by the engine on the worker (the
+ * registration sends none before the security agreement is wired), its
+ * end read back on the worker too. */
+struct auth_tx {
+    struct ims_service *svc;
+    int rc;
+    bool ended;                 /* worker only */
+    struct ims_sip_result res;  /* worker only */
+    /* Their copy by auth_read_fn, for the test's thread. */
+    bool seen_ended;
+    struct ims_sip_result seen;
+    uint32_t flows_failed;
+    struct ims_ipsec_status st;
+};
+
+static void auth_ended(void *ud, const struct ims_sip_result *res,
+                       const struct ims_sip_msg *rsp)
+{
+    struct auth_tx *a = ud;
+
+    (void)rsp;
+    a->ended = true;
+    a->res = *res;
+}
+
+static void auth_send_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct auth_tx *a = ud;
+    struct ims_sip_request r;
+
+    (void)ip;
+    memset(&r, 0, sizeof(r));
+    r.method = "REGISTER";
+    r.request_uri = "sip:ims.test";
+    r.from_uri = "<sip:208010123456789@ims.test>";
+    r.from_tag = "authtx";
+    r.to_uri = "<sip:208010123456789@ims.test>";
+    r.auth_register = true;
+    a->rc = ims_sip_engine_send(a->svc->engine, &r, auth_ended, a);
+}
+
+static void auth_read_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct auth_tx *a = ud;
+
+    a->flows_failed = a->svc->reg.flows_failed;
+    a->seen_ended = a->ended;
+    a->seen = a->res;
+    memset(&a->st, 0, sizeof(a->st));
+    if (ip)
+        ims_ipsec_get_status(ip, &a->st);
+}
+
+/* The auth_tx's end within `ms`, read on the worker. */
+static bool auth_wait(struct auth_tx *a, unsigned ms)
+{
+    uint64_t end = test_now_ms() + ms;
+
+    for (;;) {
+        assert(ims_service_test_ipsec(a->svc, auth_read_fn, a) == 0);
+        if (a->seen_ended || test_now_ms() >= end)
+            return a->seen_ended;
+        ms_sleep(5);
+    }
+}
+
+/* A response to the request `m` from the P-CSCF, in plaintext (set < 0)
+ * or on the peer's set `set`. */
+static void respond_on(struct sip_peer *peer, const struct peer_msg *m, int code,
+                       const char *reason, const char *extra, int set)
+{
+    char out[PEER_MAX_MSG];
+    size_t n = peer_build_response(m->text, code, reason, extra, NULL, NULL, 0, out,
+                                   sizeof(out));
+
+    peer_inject_on(peer, peer->pcscf_ip, (const uint8_t *)out, n, 5060, 5062, set);
+}
+
+/*
+ * SM1 unprotected (no cur), the temporary set made by its 401: a failure
+ * response to the authentication REGISTER comes unprotected
+ * (33203.txt:1577), a response of an unprotected registration
+ * (:1383-1387). Taken: the REGISTER ends on it (not on Timer F), no flow
+ * failure, the set kept. 500, 504 and 503 with Retry-After alike; not a
+ * 403 (the user authentication failure) or a 401, which come on the new
+ * set (33203.txt:1577): dropped in plaintext.
+ */
+static void test_plain_failure_to_auth_register_taken(void)
+{
+    static const struct { int code; const char *reason, *extra; } k[] = {
+        { 500, "Server Internal Error", NULL },
+        { 504, "Server Time-out", NULL },
+        { 503, "Service Unavailable", "Retry-After: 5\r\n" },
+        /* Never in plaintext: dropped, the REGISTER still pending. */
+        { 403, "Forbidden", NULL },
+        { 401, "Unauthorized", NULL },
+    };
+
+    for (size_t c = 0; c < sizeof(k) / sizeof(k[0]); c++) {
+        static struct sip_peer peer;
+        static struct esp_peer esp;
+        /* The registration's own REGISTER answered 503, Retry-After 60:
+         * quiet for the test's time. */
+        const struct peer_rule rules[] = {
+            { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 503, .count = 1,
+              .has_retry_after = true, .retry_after_s = 60 },
+            { .method = "REGISTER", .act = PEER_ACT_SILENT },
+        };
+        struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, rules, 2);
+        struct auth_tx a = { .svc = svc };
+        struct peer_msg m;
+        struct seam s;
+        uint32_t ff0;
+
+        /* The bootstrap's offer pending: its plaintext 503 is taken. */
+        seam_run(svc, (struct seam){ .op = SEAM_OFFER });
+        peer_activate(&peer);
+        assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == -1);
+        while (peer_wait(&peer, NULL, 200, &m) == 0)
+            ;
+        s = install(svc, &peer, 0, false);
+        assert(s.st.n_sets == 1 && role_id(&s.st, IMS_IPSEC_ROLE_CUR) == 0 &&
+               role_id(&s.st, IMS_IPSEC_ROLE_NEXT) != 0);
+        assert(ims_service_test_ipsec(svc, auth_read_fn, &a) == 0);
+        ff0 = a.flows_failed;
+        assert(ims_service_test_ipsec(svc, auth_send_fn, &a) == 0 && a.rc == 0);
+        assert(peer_wait(&peer, "REGISTER", 1000, &m) == 0 && m.esp_set == s.peer_set);
+        respond_on(&peer, &m, k[c].code, k[c].reason, k[c].extra, -1);
+        if (k[c].code == 401 || k[c].code == 403) {
+            WAIT_INFO(svc, i.rx_refused_unprotected == 1);
+            assert(!auth_wait(&a, 300));
+            finish(svc, &esp);
+            continue;
+        }
+        /* Well before Timer F (3.2 s). */
+        assert(auth_wait(&a, 1000));
+        assert(a.seen.outcome == IMS_SIP_OUTCOME_RESPONSE && a.seen.status == k[c].code &&
+               a.seen.set == 0);
+        assert(a.flows_failed == ff0 && a.st.n_sets == 1);
+        assert(ipinfo(svc).rx_refused_unprotected == 0);
+        assert(peer_esp_plain_requests(&peer) == 0);
+        finish(svc, &esp);
+    }
+    printf("test_plain_failure_to_auth_register_taken: ok\n");
+}
+
+/*
+ * A plaintext 2xx that answers no pending REGISTER (another branch: stray
+ * or forged) is dropped and counted: the offer stays, IPsec does not fail,
+ * and the real 401 that follows is answered.
+ */
+static void test_stray_plain_200_keeps_offer(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule silent[] = {
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, silent, 1);
+    char nonce[128], www[256], extra[320], auth[512];
+    struct peer_msg m, forged;
+    char *b;
+
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    seam_run(svc, (struct seam){ .op = SEAM_OFFER });
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == -1);
+    forged = m;
+    b = strstr(forged.text, "branch=z9hG4bK");
+    assert(b);
+    b[14] = b[14] == 'q' ? 'r' : 'q';
+    respond_on(&peer, &forged, 200, "OK", NULL, -1);
+    WAIT_INFO(svc, i.rx_refused_unprotected == 1);
+    assert(ipinfo(svc).unprotected_ok == 0 &&
+           ipinfo(svc).status.state == IMS_IPSEC_OFFERED);
+    snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n", www);
+    respond_on(&peer, &m, 401, "Unauthorized", extra, -1);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(sip_hdr(m.text, "Authorization", auth, sizeof(auth)) == 0 &&
+           strstr(auth, "response=\"") && !strstr(auth, "response=\"\""));
+    assert(ipinfo(svc).unprotected_ok == 0);
+    finish(svc, NULL);
+    printf("test_stray_plain_200_keeps_offer: ok\n");
+}
+
+/*
+ * A re-authentication (cur and its temporary set): the authentication
+ * REGISTER goes on the temporary set (pick), its 200 is taken only there
+ * (33203.txt:1573); on the old set it is a message on the incorrect SA,
+ * discarded and counted (:1563). The set the 200 came on is in the result.
+ * A plaintext failure response is not taken while there is a cur.
+ */
+static void test_auth_register_200_only_on_its_set(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = start_on_set(&peer, &esp, rules, 2);
+    struct auth_tx a = { .svc = svc };
+    struct peer_msg m;
+    struct seam s1;
+    ims_ipsec_set_id next;
+
+    while (peer_wait(&peer, NULL, 200, &m) == 0)
+        ;
+    s1 = install(svc, &peer, 1, false);
+    next = role_id(&s1.st, IMS_IPSEC_ROLE_NEXT);
+    assert(s1.st.n_sets == 2 && next != 0 && role_id(&s1.st, IMS_IPSEC_ROLE_CUR) != 0);
+    assert(ims_service_test_ipsec(svc, auth_send_fn, &a) == 0 && a.rc == 0);
+    assert(peer_wait(&peer, "REGISTER", 1000, &m) == 0 && m.esp_set == s1.peer_set);
+    /* SM1 was protected (a cur): a failure response in plaintext is not
+     * taken, it comes on the old set (33203.txt:1577). */
+    respond_on(&peer, &m, 500, "Server Internal Error", NULL, -1);
+    WAIT_INFO(svc, i.rx_refused_unprotected == 1);
+    respond_on(&peer, &m, 200, "OK", NULL, 0);          /* on old (cur) */
+    WAIT_INFO(svc, i.status.wrong_set_dropped == 1);
+    assert(!auth_wait(&a, 300));
+    respond_on(&peer, &m, 200, "OK", NULL, s1.peer_set);
+    assert(auth_wait(&a, 1000));
+    assert(a.seen.status == 200 && a.seen.set == next);
+    assert(ipinfo(svc).status.wrong_set_dropped == 1);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_auth_register_200_only_on_its_set: ok\n");
+}
+
+/* Egress of an authentication REGISTER: on the temporary set it was
+ * tagged with, never on whatever set is temporary when it leaves. */
+struct auth_egress {
+    struct ims_service *svc;
+    ims_ipsec_set_id tag;
+    int rc;
+};
+
+static void auth_egress_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct auth_egress *e = ud;
+    struct ims_sip_tx_meta meta = { .tag = e->tag, .auth_register = true };
+    uint8_t pkt[1024];
+    size_t n = udp_of(k_reg, pkt, sizeof(pkt));
+
+    (void)ip;
+    e->rc = ims_svc_ipsec_tx(e->svc, pkt, n, &meta, tx_count, NULL);
+}
+
+static void test_auth_register_egress_on_its_tag(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
+    struct seam s1 = install(svc, &peer, 1, false);
+    ims_ipsec_set_id cur = role_id(&s1.st, IMS_IPSEC_ROLE_CUR);
+    ims_ipsec_set_id next = role_id(&s1.st, IMS_IPSEC_ROLE_NEXT);
+    struct auth_egress e = { .svc = svc };
+    uint64_t no_sa0;
+
+    assert(cur != 0 && next != 0 && cur != next);
+    no_sa0 = ipinfo(svc).tx_refused_no_sa;
+    g_auth_sent = 0;
+    e.tag = next;
+    assert(ims_service_test_ipsec(svc, auth_egress_fn, &e) == 0);
+    assert(e.rc == 0 && g_auth_sent == 1);
+    e.tag = cur;
+    assert(ims_service_test_ipsec(svc, auth_egress_fn, &e) == 0);
+    assert(e.rc < 0 && g_auth_sent == 1);
+    WAIT_INFO(svc, i.tx_refused_no_sa == no_sa0 + 1);
+    finish(svc, &esp);
+    printf("test_auth_register_egress_on_its_tag: ok\n");
+}
+
 /* TEST_ONLY=name[,name...] runs those alone. */
 static bool selected(const char *name)
 {
@@ -1136,6 +1422,10 @@ int main(void)
     RUN(test_pdu_loss_wipes_sets);
     RUN(test_transaction_of_gone_set_stopped);
     RUN(test_sa_deadline_wakes_worker_once);
+    RUN(test_plain_failure_to_auth_register_taken);
+    RUN(test_stray_plain_200_keeps_offer);
+    RUN(test_auth_register_200_only_on_its_set);
+    RUN(test_auth_register_egress_on_its_tag);
     printf("ims_service_ipsec_test: OK\n");
     return 0;
 }

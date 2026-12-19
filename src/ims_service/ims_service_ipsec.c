@@ -14,9 +14,12 @@
  *  - in: ESP is opened and handed to the engine with its set's tag (on the
  *    temporary set only the REGISTER's responses, 33203.txt:1563);
  *    plaintext is taken only as the non-2xx response to the bootstrap
- *    REGISTER, while its offer is pending. A plaintext 2xx to it would be
- *    a registration without security associations: never delivered, the
- *    registration fails for IPsec (R_UNPROTECTED_OK).
+ *    REGISTER while its offer is pending, or to the authentication
+ *    REGISTER while there is no cur (SM1 was unprotected, so are its
+ *    failure messages: 33203.txt:1577, :1383-1387). A plaintext 2xx to the
+ *    pending bootstrap REGISTER would be a registration without security
+ *    associations: never delivered, the registration fails for IPsec
+ *    (R_UNPROTECTED_OK); one that matches no pending REGISTER is dropped.
  * With ipsec = disabled there is no ims_ipsec and everything is as it
  * was: plaintext out, SIP in, ESP dropped and counted.
  *
@@ -79,13 +82,25 @@ static bool ops_alive(void *user, ims_sip_set_tag tag)
     return svc->ips.ip && ims_ipsec_set_alive(svc->ips.ip, tag);
 }
 
+/* A 2xx to the authentication REGISTER on a set other than its own: the
+ * engine discarded it (33203.txt:1563). */
+static void ops_wrong_set(void *user, ims_sip_set_tag got)
+{
+    struct ims_service *svc = user;
+
+    (void)got;
+    if (svc->ips.ip)
+        ims_ipsec_count_wrong_set(svc->ips.ip);
+}
+
 /* The engine's Via port and tags follow the sets: port_us while one is
  * installed, none otherwise. The ops stay, so that the transactions of a
  * set that went can still be found and stopped. */
 static void engine_security(struct ims_service *svc, bool force)
 {
     struct ims_sip_sec_ops ops = {
-        .pick = ops_pick, .txn = ops_txn, .alive = ops_alive, .user = svc,
+        .pick = ops_pick, .txn = ops_txn, .alive = ops_alive,
+        .wrong_set = ops_wrong_set, .user = svc,
     };
     uint16_t port = ims_ipsec_installed(svc->ips.ip) > 0
                         ? ims_ipsec_port_us(svc->ips.ip) : 0;
@@ -270,6 +285,16 @@ int ims_svc_ipsec_tx(struct ims_service *svc, const uint8_t *packet, size_t len,
                 meta->is_response ? "response" : "request");
         return -1;
     }
+    /* The authentication REGISTER goes on the temporary set its
+     * transaction started on, while that set is still the temporary one:
+     * never on a newer one made meanwhile (33203.txt:1563). */
+    if (meta->auth_register &&
+        meta->tag != set_in_role(svc->ips.ip, IMS_IPSEC_ROLE_NEXT)) {
+        svc->ips.c.tx_refused_no_sa++;
+        LOG_DBG(IMS, "IMS IPsec: authentication REGISTER of set %u not sent "
+                "(no longer the temporary set)", (unsigned)meta->tag);
+        return -1;
+    }
     memset(&tx, 0, sizeof(tx));
     tx.sel = meta->auth_register ? IMS_IPSEC_SEL_AUTH : IMS_IPSEC_SEL_SET;
     tx.set = meta->tag;
@@ -302,6 +327,18 @@ static enum ims_sip_kind kind_of(struct ims_service *svc, const uint8_t *ip, siz
     if (ims_ip_parse_udp_ipv4(ip, len, &udp) != 0)
         return IMS_SIP_KIND_MALFORMED;
     return ims_sip_engine_classify(svc->engine, udp.payload, udp.payload_len);
+}
+
+/* A 401 or 403 status line. */
+static bool auth_failure_status(const struct ims_udp_packet *udp)
+{
+    static const char sip[] = "SIP/2.0 ";
+    const char *p = (const char *)udp->payload;
+
+    if (udp->payload_len < sizeof(sip) - 1 + 3 || memcmp(p, sip, sizeof(sip) - 1))
+        return false;
+    p += sizeof(sip) - 1;
+    return p[0] == '4' && p[1] == '0' && (p[2] == '1' || p[2] == '3');
 }
 
 static void rx_esp(struct ims_service *svc, const struct ims_ip_item *it)
@@ -342,16 +379,37 @@ static void rx_esp(struct ims_service *svc, const struct ims_ip_item *it)
 static void rx_plain(struct ims_service *svc, const struct ims_ip_item *it)
 {
     struct ims_ipsec_status st;
+    struct ims_udp_packet udp = { 0 };
     enum ims_sip_kind k = kind_of(svc, it->packet, it->packet_len);
     bool none = ims_ipsec_installed(svc->ips.ip) == 0;
+    ims_sip_set_tag tag = 0;
+    bool pending = false, auth = false;
 
+    if ((k == IMS_SIP_KIND_REGISTER_RSP_OTHER || k == IMS_SIP_KIND_REGISTER_RSP_2XX) &&
+        ims_ip_parse_udp_ipv4(it->packet, it->packet_len, &udp) == 0)
+        pending = ims_sip_engine_register_pending(svc->engine, udp.payload,
+                                                  udp.payload_len, &tag, &auth);
     ims_ipsec_get_status(svc->ips.ip, &st);
     /* The 401 (494, 421...) to the bootstrap REGISTER, its offer pending. */
     if (k == IMS_SIP_KIND_REGISTER_RSP_OTHER && none && st.state == IMS_IPSEC_OFFERED) {
         (void)ims_sip_engine_rx(svc->engine, it->packet, it->packet_len);
         return;
     }
-    if (k == IMS_SIP_KIND_REGISTER_RSP_2XX && none) {
+    /* A failure response to the authentication REGISTER of an unprotected
+     * SM1 (no cur): unprotected too (33203.txt:1577), a response to an
+     * unprotected REGISTER's registration (33203.txt:1383-1387). Not the
+     * user authentication failure (403) nor a new challenge (401): those
+     * come on the new set (33203.txt:1577), never in plaintext. */
+    if (k == IMS_SIP_KIND_REGISTER_RSP_OTHER && pending && auth && tag != 0 &&
+        !auth_failure_status(&udp) &&
+        tag == set_in_role(svc->ips.ip, IMS_IPSEC_ROLE_NEXT) &&
+        set_in_role(svc->ips.ip, IMS_IPSEC_ROLE_CUR) == 0) {
+        (void)ims_sip_engine_rx(svc->engine, it->packet, it->packet_len);
+        return;
+    }
+    /* Only the 2xx of the pending bootstrap REGISTER fails it: a stray or
+     * forged one leaves the offer and the sets as they are. */
+    if (k == IMS_SIP_KIND_REGISTER_RSP_2XX && none && pending && tag == 0) {
         svc->ips.c.unprotected_ok++;
         if (st.state != IMS_IPSEC_FAILED || st.reason != IMS_IPSEC_R_UNPROTECTED_OK)
             LOG_WRN(IMS, "IMS IPsec: plaintext 2xx to the REGISTER, a registration "
