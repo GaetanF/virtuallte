@@ -186,6 +186,11 @@ static void levels_follow(struct ims_service *svc, const struct reg_mark *m,
     f.known = reg->n_pcscf < IMS_REG_MAX_PCSCF ? reg->n_pcscf : IMS_REG_MAX_PCSCF;
     for (unsigned i = 0; i < f.known; i++)
         memcpy(f.list[i], reg->pcscf[i].ip, 4);
+    /* Nor is it a failed REGISTER for the recycle (N4): only the failure
+     * in a row counts (c1, N1). With no P-CSCF tried, it never ends a
+     * cycle (N3). */
+    if (reg->loss.sec_agree)
+        f.on_register = false;
     f.next_at_ms = reg->state == IMS_REG_BACKOFF ? reg->retry_at_ms : 0;
     level_facts(svc, &facts);
     ims_levels_on_failure(&svc->levels, &f, &facts, now);
