@@ -46,7 +46,7 @@
 #define SLOW_SANITIZER 0
 #endif
 
-static const struct ims_sip_test_timers k_timers = {
+static struct ims_sip_test_timers k_timers = {
     .t1_ms = 50, .t2_ms = 400, .timeout_ms = 64 * 50,
 };
 
@@ -890,7 +890,8 @@ static void test_authorised_register_on_sa(void)
     assert(cur.spi_pc == P_SPI_PC && cur.spi_ps == P_SPI_PS && cur.port_ps == P_PORT_PS &&
            cur.spi_uc == ue.spi_uc && cur.spi_us == ue.spi_us);
     assert(peer_esp_plain_requests(&peer) == 0);
-    assert(last_usim()->accepts == 1 && last_usim()->accepts_with_sa == 1);
+    /* The bootstrap's 401 came in plaintext: USIM_USE_IMS. */
+    assert(last_usim()->accepts == 1 && last_usim()->accepts_with_sa == 0);
     finish(svc, &esp);
     printf("test_authorised_register_on_sa: ok\n");
 }
@@ -3156,6 +3157,307 @@ static void test_reg_event_over_sa(void)
     printf("test_reg_event_over_sa: ok\n");
 }
 
+/*
+ * A 423 to the REGISTER on the temporary set (on it, or in plaintext as a
+ * failure to an unprotected registration may come, 33203.txt:1577): the
+ * same registration goes again (24229a.txt:5123-5124) on the temporary
+ * set, with the same Call-ID, the same Security-Client, the
+ * Security-Verify and the new Expires; never in plaintext (33203.txt:1477).
+ */
+static void reg_423_to_sm7(bool on_set)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = sec_make_rules(&peer, &esp, k_srv_ok, false, k_once, 2);
+    struct peer_msg sm1, sm7, m;
+    char v[512];
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    respond_on(&peer, &sm7, 423, "Interval Too Brief", "Min-Expires: 1200\r\n",
+               on_set ? sm7.esp_set : -1);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(m.esp_set == sm7.esp_set && m.dst_port == P_PORT_PS);
+    assert(same_call_id(&sm7, &m) && !empty_response(&m) && same_offer(&sm1, &m));
+    hdr_of(&m, "Security-Verify", v, sizeof(v));
+    hdr_of(&m, "Expires", v, sizeof(v));
+    assert(atoi(v) >= 1200);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    assert(peer_count(&peer, "REGISTER") == 3);
+    finish(svc, &esp);
+}
+
+static void test_423_to_sm7_again_on_the_temporary_set(void)
+{
+    reg_423_to_sm7(true);
+    reg_423_to_sm7(false);
+    printf("test_423_to_sm7_again_on_the_temporary_set: ok\n");
+}
+
+/*
+ * The authentication REGISTER's hold on its set ends once, with its end:
+ * not again at its Timer K. With T4 at 300 ms, an unanswered MESSAGE on
+ * the set made cur keeps it pending (1) past the REGISTER's and the
+ * SUBSCRIBE's Timer K, then 0 once the MESSAGE is over (33203.txt:1575:
+ * the pending count is what keeps a set from being retired).
+ */
+static int set_pending(struct ims_service *svc)
+{
+    struct ims_ipsec_status st = seam_run(svc, (struct seam){ .op = SEAM_STATUS }).st;
+
+    assert(st.n_sets == 1);
+    return (int)st.sets[0].pending_txn;
+}
+
+static void test_auth_hold_released_once(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "SUBSCRIBE", .act = PEER_ACT_ACCEPT },
+        { .method = "MESSAGE", .act = PEER_ACT_SILENT },
+    };
+    struct ims_sip_test_timers saved = k_timers;
+    struct ims_service *svc;
+    struct peer_msg sm7, m;
+    uint32_t ref = 0;
+
+    k_timers.t4_ms = 300;
+    svc = sec_registered(&peer, &esp, rules, 3, &sm7);
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 1000, &m) == 0 && m.esp_set == sm7.esp_set);
+    ms_sleep(900);              /* past SM7's and the SUBSCRIBE's Timer K */
+    assert(sms_result(svc, ref, 0) == IMS_SMS_RESULT_NONE);
+    assert(set_pending(svc) == 1);
+    assert(sms_result(svc, ref, 4000) == IMS_SMS_RESULT_SEND_FAILED);
+    for (uint64_t end = test_now_ms() + 1000; set_pending(svc) != 0;) {
+        assert(test_now_ms() < end);
+        ms_sleep(10);
+    }
+    finish(svc, &esp);
+    k_timers = saved;
+    printf("test_auth_hold_released_once: ok\n");
+}
+
+/*
+ * Registered over the set, a refresh refused (403): an initial
+ * registration on cur, keeping it (24229a.txt:5021). A refused second 401
+ * then, or a 494: the attempt's new state goes, cur stays and the next
+ * REGISTER still goes on it (33203.txt:1577, 24229a.txt:5489: the old set
+ * is used).
+ */
+static void sec_failure_keeps_cur(bool second_401)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 403, .count = 1 },
+        { .method = "REGISTER", .act = second_401 ? PEER_ACT_ACCEPT : PEER_ACT_RESPOND,
+          .code = 494, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = sec_make_rules(&peer, &esp, k_srv_ok, false, rules, 4);
+    struct peer_msg sm1, sm7, refresh, init, auth, m;
+    struct ims_ipsec_set_status cur;
+    char nonce[128], www[256], extra[1024];
+    uint8_t rand2[16];
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    WAIT_INFO(svc, role_of(&i.status, IMS_IPSEC_ROLE_CUR, &cur) != 0);
+    /* The next challenge is a fresh one. */
+    memcpy(rand2, RAND, 16);
+    rand2[0] ^= 0x11;
+    make_nonce_rand_sqn(rand2, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    {
+        uint8_t k[16], opc[16];
+        struct ue_milenage_result r2;
+
+        hex_to(K_HEX, k, 16);
+        hex_to(OPC_HEX, opc, 16);
+        assert(ue_milenage_compute(opc, k, rand2, SQN, AMF, &r2) == 0);
+        peer_set_sec_agree(&peer, "Security-Server: ipsec-3gpp;q=0.1;alg=null;"
+                           "ealg=aes-gcm-us;spi-c=3000003;spi-s=3000004;port-c=6202;"
+                           "port-s=6203\r\n", true, IMS_SEC_SUITE_AES_GCM_US, r2.ck, r2.ik,
+                           3000003, 3000004, 6202, 6203);
+    }
+    assert(peer_wait(&peer, "REGISTER", 4000, &refresh) == 0 &&
+           refresh.esp_set == sm7.esp_set);
+    assert(peer_wait(&peer, "REGISTER", 2000, &init) == 0);
+    assert(init.esp_set == sm7.esp_set && !same_call_id(&refresh, &init) &&
+           empty_response(&init));
+    if (second_401) {
+        assert(peer_wait(&peer, "REGISTER", 2000, &auth) == 0 && auth.esp_set >= 0 &&
+               auth.esp_set != sm7.esp_set);
+        WAIT_INFO(svc, i.status.n_sets == 2);
+        memcpy(rand2, RAND, 16);
+        rand2[0] ^= 0x33;
+        make_nonce_rand_sqn(rand2, SQN, false, nonce);
+        snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", "
+                 "algorithm=AKAv1-MD5", nonce);
+        snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n"
+                 "Security-Server: ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=x\r\n", www);
+        respond_on(&peer, &auth, 401, "Unauthorized", extra, auth.esp_set);
+    }
+    /* The new attempt at once, on cur still. */
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(m.esp_set == sm7.esp_set && !same_call_id(&init, &m) && empty_response(&m));
+    WAIT_INFO(svc, i.status.n_sets >= 1 && role_of(&i.status, IMS_IPSEC_ROLE_CUR, NULL) == cur.id);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+}
+
+static void test_sec_failure_keeps_cur(void)
+{
+    sec_failure_keeps_cur(false);
+    sec_failure_keeps_cur(true);
+    printf("test_sec_failure_keeps_cur: ok\n");
+}
+
+/*
+ * An authentication that ended before its REGISTER was built (here: the
+ * offer wiped under it) leaves nothing to repeat: the next attempt offers
+ * anew and the registration completes.
+ */
+struct stale_auth { struct ims_service *svc; };
+
+static void stale_auth_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct stale_auth *a = ud;
+
+    a->svc->reg.auth_register = true;
+    ims_ipsec_wipe_all(ip);
+    ims_svc_ipsec_after(a->svc);
+}
+
+static void stale_only_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct stale_auth *a = ud;
+
+    (void)ip;
+    a->svc->reg.auth_register = true;
+}
+
+/* The same binding again (a 423 to the bootstrap REGISTER) with a stale
+ * auth_register: the offer goes again, in plaintext. */
+static void stale_auth_same_binding(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = sec_make_rules(&peer, &esp, k_srv_ok, false, rules, 2);
+    struct stale_auth a = { .svc = svc };
+    struct peer_msg first, m;
+    char v[512];
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &first) == 0);
+    assert(ims_service_test_ipsec(svc, stale_only_fn, &a) == 0);
+    respond_on(&peer, &first, 423, "Interval Too Brief", "Min-Expires: 1200\r\n", -1);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(m.esp_set == -1 && same_call_id(&first, &m) && empty_response(&m));
+    hdr_of(&m, "Security-Client", v, sizeof(v));
+    assert(wait_until(is_registered, svc, 4000) == 0);
+    finish(svc, &esp);
+}
+
+/* A new binding (the first REGISTER's Timer F) with the offer wiped. */
+static void stale_auth_wiped_offer(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = sec_make_rules(&peer, &esp, k_srv_ok, false, rules, 2);
+    struct stale_auth a = { .svc = svc };
+    struct peer_msg first, m;
+    char v[512];
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &first) == 0);
+    assert(ims_service_test_ipsec(svc, stale_auth_fn, &a) == 0);
+    /* The first REGISTER's Timer F, the retry: a fresh offer. */
+    do
+        assert(peer_wait(&peer, "REGISTER", 8000, &m) == 0);
+    while (same_call_id(&first, &m));
+    assert(m.esp_set == -1 && empty_response(&m));
+    hdr_of(&m, "Security-Client", v, sizeof(v));
+    assert(wait_until(is_registered, svc, 4000) == 0);
+    finish(svc, &esp);
+}
+
+static void test_stale_auth_register_recovers(void)
+{
+    stale_auth_same_binding();
+    stale_auth_wiped_offer();
+    printf("test_stale_auth_register_recovers: ok\n");
+}
+
+/*
+ * A mixed run (D-6): a P-CSCF's own failures, then failures of the
+ * security agreement: these count as failures in a row (c1, N1) but
+ * neither as failed REGISTERs for the recycle (N4) nor as P-CSCF tries.
+ */
+struct lv_probe { struct ims_service *svc; unsigned reg_failures, c1, n_tried; };
+
+static void lv_probe_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct lv_probe *p = ud;
+
+    (void)ip;
+    p->reg_failures = p->svc->levels.reg_failures;
+    p->c1 = p->svc->levels.c1;
+    p->n_tried = p->svc->levels.n_tried;
+}
+
+static void test_sec_failures_never_feed_recovery_past_n1(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 500, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    };
+    /* After the 500, every 401 lacks a Security-Server. */
+    struct ims_service *svc = sec_make_rules(&peer, NULL, NULL, false, rules, 2);
+    struct lv_probe a = { .svc = svc }, b = { .svc = svc };
+    struct peer_msg m;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    WAIT_REG(svc, ri.failures == 1 && !ri.loss.sec_agree);
+    assert(ims_service_test_ipsec(svc, lv_probe_fn, &a) == 0);
+    assert(a.reg_failures == 1 && a.c1 == 1);
+    /* Then sec-agree failures: two in a row, more after the delay. */
+    for (uint64_t end = test_now_ms() + 8000;;) {
+        struct ims_service_reg_info ri = reginfo(svc);
+
+        if (ri.loss.sec_agree && ri.failures >= 2)
+            break;
+        assert(test_now_ms() < end);
+        ms_sleep(10);
+    }
+    assert(ims_service_test_ipsec(svc, lv_probe_fn, &b) == 0);
+    printf("  reg_failures %u -> %u, c1 %u -> %u, tried %u -> %u\n", a.reg_failures,
+           b.reg_failures, a.c1, b.c1, a.n_tried, b.n_tried);
+    assert(b.c1 > a.c1 && b.reg_failures == a.reg_failures && b.n_tried <= a.n_tried);
+    assert(reginfo(svc).levels.level < IMS_LEVEL_N2);
+    finish(svc, NULL);
+    printf("test_sec_failures_never_feed_recovery_past_n1: ok\n");
+}
+
 static bool selected(const char *name)
 {
     const char *only = getenv("TEST_ONLY");
@@ -3218,6 +3520,11 @@ int main(void)
     RUN(test_plain_2xx_to_bootstrap_abandons_without_n2);
     RUN(test_second_401_refused_deletes_temporary_set);
     RUN(test_reg_event_over_sa);
+    RUN(test_423_to_sm7_again_on_the_temporary_set);
+    RUN(test_auth_hold_released_once);
+    RUN(test_sec_failure_keeps_cur);
+    RUN(test_stale_auth_register_recovers);
+    RUN(test_sec_failures_never_feed_recovery_past_n1);
     RUN(test_protected_port_never_plaintext);
     RUN(test_required_no_plain_after_security_client);
     RUN(test_refresh_offer_never_allows_plain_register);

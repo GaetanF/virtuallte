@@ -6338,7 +6338,8 @@ static void test_ims_sequence_order_install(void)
     start_sec(&reg, &f, &ops, &fs);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
     assert(!strcmp(f.calls, "cja"));
-    assert(f.accepts == 1 && f.accepts_with_sa == 1);
+    /* The bootstrap's 401 came in plaintext: USIM_USE_IMS. */
+    assert(f.accepts == 1 && f.accepts_with_sa == 0);
     assert(ims_reg_take_aka_keys(&reg, ck, ik, rand) == 0);
     assert(!memcmp(ck, TS1_CK, 16) && !memcmp(ik, TS1_IK, 16) && !memcmp(rand, RAND, 16));
     printf("test_ims_sequence_order_install: ok\n");
@@ -6391,8 +6392,8 @@ static void test_mac_failure_not_judged(void)
 
 /*
  * The 401 again, its RAND the temporary set's, as the answer to the
- * REGISTER answering it: nothing checked, judged, recorded or reset,
- * nothing answered (TS 33.203 §7.1: no SA set up again).
+ * REGISTER answering it: nothing checked, judged or recorded, the last
+ * verdict kept, nothing answered (TS 33.203 §7.1: no SA set up again).
  */
 static void test_ims_retransmit_resets_nothing(void)
 {
@@ -6471,8 +6472,9 @@ static void test_refresh_challenge_not_judged(void)
     assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
     assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
     assert(ims_reg_build_request(&reg, &req) == 0);
+    r.on_sa = true;                     /* the refresh's 401, on cur */
     assert(ims_reg_on_response(&reg, &r, reg.refresh_at_ms) == IMS_REG_EV_SEND);
-    assert(fs.judges == 1 && f.accepts == 2 && f.accepts_with_sa == 2);
+    assert(fs.judges == 1 && f.accepts == 2 && f.accepts_with_sa == 1);
     printf("test_refresh_challenge_not_judged: ok\n");
 }
 
@@ -6521,6 +6523,79 @@ static void test_dereg_2xx_never_learns_akav2(void)
     printf("test_dereg_2xx_never_learns_akav2: ok\n");
 }
 
+/* The accept is USIM_USE_IMS_SA only for a 401 that came over a set. */
+static void test_with_sa_only_for_401_on_a_set(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true);
+
+    fake_init_permissive(&f);
+    start_sec(&reg, &f, &ops, &fs);
+    r.on_sa = true;                     /* SM1 protected on a set in use */
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(f.accepts == 1 && f.accepts_with_sa == 1);
+    printf("test_with_sa_only_for_401_on_a_set: ok\n");
+}
+
+/*
+ * With the agreement, the answer to an accepted challenge of the initial
+ * registration is built only for the temporary set (auth_register): any
+ * other build gives that authentication up, with no response and a new
+ * Call-ID (33203.txt:1477: SM7 and all that follows protected).
+ */
+static void test_answer_built_only_for_the_temporary_set(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true);
+    struct ims_reg_request req;
+    char call_id[sizeof(reg.call_id)];
+
+    fake_init_permissive(&f);
+    start_sec(&reg, &f, &ops, &fs);
+    snprintf(call_id, sizeof(call_id), "%s", reg.call_id);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    assert(!reg.auth_register);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "response=\"\"") && !req.req.auth_register);
+    assert(strcmp(call_id, reg.call_id) && !reg.have_challenge && reg.cseq == 1);
+    /* For the temporary set (the service sets auth_register): the answer. */
+    make_nonce_vector(1, false, r.challenge.nonce);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEND);
+    reg.auth_register = true;
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strstr(req.authorization, "response=\"\"") && req.req.auth_register);
+    printf("test_answer_built_only_for_the_temporary_set: ok\n");
+}
+
+/* A stale auth_register never outlives its attempt. */
+static void test_auth_register_cleared_with_the_attempt(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { .judge_rc = -1 };
+    struct ims_reg_response r = challenge(true);
+
+    fake_init_permissive(&f);
+    start_sec(&reg, &f, &ops, &fs);
+    reg.auth_register = true;
+    snprintf(reg.sec_verify, sizeof(reg.sec_verify), "ipsec-3gpp;stale");
+    /* An attempt ended before any build: a new binding. */
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEC_FAILED);
+    assert(!reg.auth_register && !reg.sec_verify[0]);
+    reg.auth_register = true;
+    /* The second: the back-off forgets the binding. */
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_SEC_FAILED);
+    assert(reg.state == IMS_REG_BACKOFF && !reg.auth_register);
+    printf("test_auth_register_cleared_with_the_attempt: ok\n");
+}
+
 int main(void)
 {
     test_sec_agree_headers_built();
@@ -6532,6 +6607,9 @@ int main(void)
     test_refresh_challenge_not_judged();
     test_accept_without_sa_when_disabled();
     test_dereg_2xx_never_learns_akav2();
+    test_with_sa_only_for_401_on_a_set();
+    test_answer_built_only_for_the_temporary_set();
+    test_auth_register_cleared_with_the_attempt();
     test_ck_ik_wiped_on_dereg_round_limit();
     test_dereg_third_invalid_leaves_nothing();
     test_ck_ik_wiped_on_stop_before_build();
