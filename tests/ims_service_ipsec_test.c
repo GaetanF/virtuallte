@@ -119,6 +119,8 @@ enum seam_op {
     SEAM_AGE,            /* the sets' lifetimes end now_off ms from now */
     SEAM_AGE_CUR,        /* cur's alone */
     SEAM_FAIL_INSTALL,   /* the next `k` installs of a temporary set refused */
+    SEAM_KEYS,           /* nonzero: bytes not zero in the two set slots */
+    SEAM_SA,             /* sa: the two slots' SAs (SPI, seq, window) */
 };
 
 struct seam {
@@ -134,6 +136,8 @@ struct seam {
     struct ims_ipsec_status st;
     bool had_ipsec;
     char offer[512];            /* the pending offer's Security-Client, "" none */
+    size_t nonzero;
+    struct ims_esp_sa sa[2][IMS_ESP_NSLOT];
 };
 
 static void seam_fn(struct ims_ipsec *ip, void *ud)
@@ -196,6 +200,19 @@ static void seam_fn(struct ims_ipsec *ip, void *ud)
     }
     case SEAM_FAIL_INSTALL:
         ims_ipsec_test_fail_installs = s->k;
+        break;
+    case SEAM_KEYS:
+        s->nonzero = 0;
+        for (unsigned i = 0; i < 2; i++) {
+            const uint8_t *b = (const uint8_t *)ims_ipsec_test_slot(ip, i);
+
+            for (size_t k = 0; k < sizeof(struct ims_esp); k++)
+                s->nonzero += b[k] != 0;
+        }
+        break;
+    case SEAM_SA:
+        for (unsigned i = 0; i < 2; i++)
+            memcpy(s->sa[i], ims_ipsec_test_slot(ip, i)->sa, sizeof(s->sa[i]));
         break;
     case SEAM_INSTALL: {
         const char *q;
@@ -499,6 +516,19 @@ static struct ims_service_reg_info reginfo(struct ims_service *svc)
 #define WAIT_REG(svc, cond)                                                   \
     do {                                                                      \
         uint64_t end_ = test_now_ms() + 1000;                                 \
+        struct ims_service_reg_info ri;                                       \
+        for (;;) {                                                            \
+            ri = reginfo(svc);                                                \
+            if ((cond) || test_now_ms() >= end_)                              \
+                break;                                                        \
+            ms_sleep(5);                                                      \
+        }                                                                     \
+        assert(cond);                                                         \
+    } while (0)
+
+#define WAIT_REG_MS(svc, cond, ms)                                            \
+    do {                                                                      \
+        uint64_t end_ = test_now_ms() + (ms);                                 \
         struct ims_service_reg_info ri;                                       \
         for (;;) {                                                            \
             ri = reginfo(svc);                                                \
@@ -4294,6 +4324,22 @@ static enum ims_call_state call_state(struct ims_service *svc, uint32_t id)
     return IMS_CALL_RELEASED;
 }
 
+/* The call in `want` within `ms` (the call list is published by the
+ * worker at the end of its pass, after what the peer saw). */
+static bool call_reaches(struct ims_service *svc, uint32_t id, enum ims_call_state want,
+                         unsigned ms)
+{
+    uint64_t end = test_now_ms() + ms;
+
+    for (;;) {
+        if (call_state(svc, id) == want)
+            return true;
+        if (test_now_ms() >= end)
+            return false;
+        ms_sleep(5);
+    }
+}
+
 /*
  * A call ringing on the old set across a re-authentication: its INVITE
  * transaction (the 180, the 200) stays on the old set (33203.txt:1571,
@@ -4342,7 +4388,7 @@ static void test_reaka_ringing_invite_keeps_old_set(void)
                  "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
     assert(peer_wait(&peer, "ACK ", 3000, &m) == 0);
     WAIT_INFO(svc, i.status.n_sets == 1 && role_of(&i.status, IMS_IPSEC_ROLE_OLD, NULL) == 0);
-    assert(call_state(svc, id) == IMS_CALL_ACTIVE);
+    assert(call_reaches(svc, id, IMS_CALL_ACTIVE, 1000));
     assert(ims_service_call_hangup(svc, id) == 0);
     assert(peer_wait(&peer, "BYE ", 3000, &m) == 0 && m.esp_set == auth.esp_set);
     assert(peer_esp_plain_requests(&peer) == 0);
@@ -4509,7 +4555,7 @@ static void test_protected_call_through_pcscf_list_change(void)
     assert(peer_wait(&peer, "ACK ", 3000, &m) == 0 && m.esp_set == sm7.esp_set);
     peer_activate_list(&peer, pb, 1, 2);
     ms_sleep(800);
-    assert(call_state(svc, id) == IMS_CALL_ACTIVE);
+    assert(call_reaches(svc, id, IMS_CALL_ACTIVE, 1000));
     assert(set_held(svc, a_set) && peer_count(&peer, "REGISTER") == 2);
     assert(ims_service_call_hangup(svc, id) == 0);
     assert(peer_wait(&peer, "BYE ", 3000, &m) == 0 && m.esp_set == sm7.esp_set);
@@ -4557,6 +4603,434 @@ static void test_2xx_off_the_temporary_set_not_a_registration(void)
     assert(m.esp_set == -1 && !same_call_id(&sm1, &m) && empty_response(&m));
     finish(svc, &esp);
     printf("test_2xx_off_the_temporary_set_not_a_registration: ok\n");
+}
+
+/* ------------------------------------------------------------------------ */
+/* de-registration, the sets' cleanups, radio loss, dead sets               */
+/* ------------------------------------------------------------------------ */
+
+static const struct peer_rule k_accept_all[] = {
+    { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+    { .method = "MESSAGE", .act = PEER_ACT_ACCEPT },
+    { .method = "SUBSCRIBE", .act = PEER_ACT_ACCEPT },
+};
+
+/* The bootstrap after every set went: plaintext, a Security-Client offered
+ * anew (NR-A17), a new Call-ID, no Security-Verify, no response in it. */
+static void bootstrap_after(const struct peer_msg *before, const struct peer_msg *sm1,
+                            const struct peer_msg *b)
+{
+    char v[512], w[512];
+    struct ims_sec_local u, n;
+
+    assert(b->esp_set == -1 && !same_call_id(before, b));
+    hdr_of(b, "Security-Client", v, sizeof(v));
+    assert(sip_hdr(b->text, "Security-Verify", w, sizeof(w)) != 0);
+    /* New SPIs; the ports drawn anew too, port_us included (the local
+     * ports go with the sets, ims_ipsec_reset_local_ports). */
+    hdr_of(sm1, "Security-Client", w, sizeof(w));
+    u = sc_local(w);
+    n = sc_local(v);
+    assert(u.spi_uc != n.spi_uc && u.spi_us != n.spi_us);
+}
+
+/*
+ * De-registration over the set in use (24229a.txt:5648-5649): Expires 0,
+ * on cur, a new Security-Client, the Security-Verify of the last
+ * authentication; on its 200 every set removed.
+ */
+static void test_deregister_on_sa_then_deleted(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm1, sm7, d;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, k_accept_all, 3, &sm1, &sm7);
+    struct ims_ipsec_set_status cur;
+    struct peer_txn t;
+    char v[1024];
+
+    assert(status_role(svc, IMS_IPSEC_ROLE_CUR, &cur) != 0);
+    ims_service_stop(svc);
+    assert(peer_wait(&peer, "REGISTER", 0, &d) == 0);
+    assert(d.esp_set == sm7.esp_set && d.src_port == cur.port_uc && d.dst_port == P_PORT_PS);
+    hdr_of(&d, "Expires", v, sizeof(v));
+    assert(!strcmp(v, "0"));
+    hdr_of(&d, "Security-Verify", v, sizeof(v));
+    assert(!strcmp(v, SRV_OK));
+    assert(same_call_id(&sm7, &d) && !empty_response(&d));
+    fresh_offer(&sm7, &d);
+    assert(peer_txn(&peer, "REGISTER", 2, &t) == 0 && t.answer == 200);
+    assert(ipinfo(svc).status.n_sets == 0 && peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_deregister_on_sa_then_deleted: ok\n");
+}
+
+/* Bytes not zero in the two set slots (keys, SAs, counters). */
+static size_t slots_nonzero(struct ims_service *svc)
+{
+    return seam_run(svc, (struct seam){ .op = SEAM_KEYS }).nonzero;
+}
+
+/*
+ * The IMS PDU session gone: every set removed, its keys wiped (both slots
+ * all zero); back, the bootstrap, a Security-Client offered anew.
+ */
+static void test_pdu_loss_wipes_sadb_and_keys(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm1, sm7, b;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, k_accept_all, 3, &sm1, &sm7);
+    struct vec v;
+
+    assert(slots_nonzero(svc) > 0);
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    WAIT_INFO(svc, i.status.n_sets == 0 && i.status.state == IMS_IPSEC_NONE);
+    assert(slots_nonzero(svc) == 0);
+    rearm(&peer, 0x44, SQN, false, SRV2, &v);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 3000, &b) == 0);
+    bootstrap_after(&sm7, &sm1, &b);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_pdu_loss_wipes_sadb_and_keys: ok\n");
+}
+
+
+/*
+ * A new IP address on the IMS session (the P-CSCF the same): the sets go
+ * (bound to the old address), the bootstrap from the new one (IMS-6's S3
+ * part).
+ */
+static void test_new_ip_wipes_and_bootstraps(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static const uint8_t ip2[4] = { 10, 60, 0, 22 };
+    struct peer_msg sm1, sm7, b;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, k_accept_all, 3, &sm1, &sm7);
+    ims_ipsec_set_id old = status_role(svc, IMS_IPSEC_ROLE_CUR, NULL);
+    struct vec v;
+
+    assert(old != 0);
+    rearm(&peer, 0x44, SQN, false, SRV2, &v);
+    pthread_mutex_lock(&peer.lock);
+    memcpy(peer.ue_ip, ip2, 4);
+    pthread_mutex_unlock(&peer.lock);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 3000, &b) == 0);
+    bootstrap_after(&sm7, &sm1, &b);
+    assert(!set_held(svc, old));
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_new_ip_wipes_and_bootstraps: ok\n");
+}
+
+/*
+ * The P-CSCF list without the P-CSCF in use: the sets go with the
+ * transport's rebind (D-5(b)), the bootstrap to the new one (IMS-6's S3
+ * part).
+ */
+static void test_pcscf_change_wipes_and_bootstraps(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static const uint8_t pb[1][4] = { { 10, 60, 0, 7 } };
+    struct peer_msg sm1, sm7, b;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, k_accept_all, 3, &sm1, &sm7);
+    ims_ipsec_set_id old = status_role(svc, IMS_IPSEC_ROLE_CUR, NULL);
+    struct vec v;
+
+    assert(old != 0);
+    rearm(&peer, 0x44, SQN, false, SRV2, &v);
+    peer_activate_list(&peer, pb, 1, 2);
+    assert(peer_wait(&peer, "REGISTER", 3000, &b) == 0);
+    assert(!memcmp(b.dst_ip, pb[0], 4));
+    bootstrap_after(&sm7, &sm1, &b);
+    assert(!set_held(svc, old));
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_pcscf_change_wipes_and_bootstraps: ok\n");
+}
+
+/* A stop with no access (no de-REGISTER can leave): the sets go with the
+ * worker, nothing sent. */
+static void test_stop_wipes(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm7;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept_all, 3, &sm7);
+    int n;
+
+    peer_radio(&peer, false);
+    ms_sleep(100);
+    n = peer_count(&peer, "REGISTER");
+    ims_service_stop(svc);
+    assert(peer_count(&peer, "REGISTER") == n);
+    assert(ipinfo(svc).status.n_sets == 0 && ipinfo(svc).status.state == IMS_IPSEC_NONE);
+    finish(svc, &esp);
+    printf("test_stop_wipes: ok\n");
+}
+
+/*
+ * NR5-24, IMS-1's S3 part: a radio loss with the IMS PDU session and its
+ * address kept leaves the sets as they are: same SPIs, the outbound
+ * sequence numbers continue, the anti-replay windows unchanged, the ESP
+ * counters unchanged across the loss.
+ */
+static void test_sa_spi_seq_antireplay_kept_across_radio_loss_same_ip(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm7, m;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept_all, 3, &sm7);
+    struct ims_service_ipsec_info before, after;
+    struct seam s1, s2, s3;
+    uint32_t ref = 0;
+
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 2000, &m) == 0);
+    assert(sms_result(svc, ref, 300) != IMS_SMS_RESULT_SEND_FAILED);
+    ms_sleep(100);
+    before = ipinfo(svc);
+    s1 = seam_run(svc, (struct seam){ .op = SEAM_SA });
+    peer_radio(&peer, false);
+    ms_sleep(1500);
+    peer_radio(&peer, true);
+    ms_sleep(500);
+    after = ipinfo(svc);
+    s2 = seam_run(svc, (struct seam){ .op = SEAM_SA });
+    assert(before.status.n_sets == 1 && after.status.n_sets == 1);
+    assert(before.status.sets[0].id == after.status.sets[0].id);
+    assert(!memcmp(&before.status.sets[0].c, &after.status.sets[0].c,
+                   sizeof(before.status.sets[0].c)));
+    for (unsigned i = 0; i < 2; i++)
+        for (unsigned j = 0; j < IMS_ESP_NSLOT; j++) {
+            assert(s1.sa[i][j].spi == s2.sa[i][j].spi && s1.sa[i][j].seq == s2.sa[i][j].seq);
+            assert(s1.sa[i][j].replay_bitmap == s2.sa[i][j].replay_bitmap);
+        }
+    /* The next SMS: the sequence numbers continue on the same SAs (one
+     * more out, one more in: the MESSAGE and its 200). */
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 2000, &m) == 0 && m.esp_set == sm7.esp_set);
+    assert(sms_result(svc, ref, 300) != IMS_SMS_RESULT_SEND_FAILED);
+    s3 = seam_run(svc, (struct seam){ .op = SEAM_SA });
+    {
+        unsigned moved = 0;
+
+        for (unsigned i = 0; i < 2; i++)
+            for (unsigned j = 0; j < IMS_ESP_NSLOT; j++) {
+                assert(s3.sa[i][j].spi == s2.sa[i][j].spi);
+                assert(s3.sa[i][j].seq == s2.sa[i][j].seq ||
+                       s3.sa[i][j].seq == s2.sa[i][j].seq + 1);
+                moved += s3.sa[i][j].seq - s2.sa[i][j].seq;
+            }
+        assert(moved == 2);
+    }
+    finish(svc, &esp);
+    printf("test_sa_spi_seq_antireplay_kept_across_radio_loss_same_ip: ok\n");
+}
+
+/*
+ * D-12 / D-5(c): Timer F on a protected flow (the re-authentication's
+ * answer, on the temporary set, unanswered) is a dead flow: both sets
+ * destroyed (cur and the temporary one), then the bootstrap, plaintext,
+ * with a Security-Client offered anew (NR-A17).
+ */
+static void test_sa_dead_bootstrap_with_security_client(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct reauth ra;
+    struct peer_msg b;
+    struct ims_service_reg_info ri;
+    uint64_t t0;
+
+    reauth_start(&ra, &peer, &esp, k_reauth_held, 4);
+    WAIT_INFO(ra.svc, i.status.n_sets == 2);
+    t0 = test_now_ms();
+    for (;;) {
+        assert(peer_wait(&peer, "REGISTER", 6000, &b) == 0);
+        if (b.esp_set == -1)
+            break;
+        /* Retransmissions of the answer, on the temporary set. */
+        assert(b.esp_set == ra.auth.esp_set && same_call_id(&ra.auth, &b));
+    }
+    ri = reginfo(ra.svc);
+    printf("  bootstrap %llu ms after the answer: level %s c1=%u c2=%u c3=%u c4=%u\n",
+           (unsigned long long)(test_now_ms() - t0), ims_level_name(ri.levels.level),
+           ri.levels.c1, ri.levels.c2, ri.levels.c3, ri.levels.c4);
+    assert(test_now_ms() - t0 >= 3000);
+    bootstrap_after(&ra.ref, &ra.sm1, &b);
+    WAIT_INFO(ra.svc, i.status.n_sets == 0);
+    /* The flow's failure as NR5 counts it, no new level (D-5(c)): one
+     * P-CSCF known, so every known one used at once (N3, c2=1/1); with two,
+     * IMS-8's reference N2 (test_pcscf_restart_bootstrap_with_security_client). */
+    assert(ra.svc->reg.flows_failed >= 1 && ri.levels.level == IMS_LEVEL_N3 &&
+           ri.levels.c1 == 1 && ri.levels.c2 == 1 && ri.levels.c3 == 0 && ri.levels.c4 == 0);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(ra.svc, &esp);
+    printf("test_sa_dead_bootstrap_with_security_client: ok\n");
+}
+
+/*
+ * NR5-23 / IMS-8's S3 part: P-CSCF A restarted (its sets gone with it)
+ * never answers the protected refresh; at its Timer F the sets are
+ * destroyed and the bootstrap goes to B, plaintext with a Security-Client
+ * (NR-A17), at level N2 (c1=1 c2=1 c3=0 c4=0, IMS-8's reference); no SMS
+ * leaves unprotected; B's registration on its own set.
+ */
+static void test_pcscf_restart_bootstrap_with_security_client(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static const uint8_t pa[4] = { 10, 60, 0, 1 }, pb[4] = { 10, 60, 0, 7 };
+    static const uint8_t ab[2][4] = { { 10, 60, 0, 1 }, { 10, 60, 0, 7 } };
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 2, .to = pa },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .to = pa },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .to = pb },
+        { .method = "MESSAGE", .act = PEER_ACT_ACCEPT },
+        { .method = "SUBSCRIBE", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc;
+    struct peer_msg sm1, sm7, r, b, b7, m;
+    struct ims_service_reg_info ri;
+    ims_ipsec_set_id a_set;
+    struct vec v;
+    uint32_t ref = 0;
+    int rc;
+
+    ims_levels_test_set_backoff(100, 100);
+    svc = sec_make_rules(&peer, &esp, k_srv_ok, false, rules, 5);
+    ims_levels_test_set_backoff(0, 0);
+    peer_activate_list(&peer, ab, 2, 1);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0 && !memcmp(sm1.dst_ip, pa, 4));
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    a_set = status_role(svc, IMS_IPSEC_ROLE_CUR, NULL);
+    assert(a_set != 0);
+    rearm(&peer, 0x55, SQN, false, SRV2, &v);
+    assert(peer_wait(&peer, "REGISTER", 3000, &r) == 0 && r.esp_set == sm7.esp_set);
+    for (;;) {
+        assert(peer_wait(&peer, "REGISTER", 6000, &b) == 0);
+        if (!memcmp(b.dst_ip, pb, 4))
+            break;
+        assert(b.esp_set == sm7.esp_set && same_call_id(&r, &b));
+    }
+    ri = reginfo(svc);
+    printf("  A silent to the protected refresh: at B's REGISTER level %s c1=%u c2=%u "
+           "c3=%u c4=%u\n", ims_level_name(ri.levels.level), ri.levels.c1, ri.levels.c2,
+           ri.levels.c3, ri.levels.c4);
+    assert(ri.levels.level == IMS_LEVEL_N2 && ri.levels.c1 == 1 && ri.levels.c2 == 1 &&
+           ri.levels.c3 == 0 && ri.levels.c4 == 0);
+    bootstrap_after(&r, &sm1, &b);
+    assert(!set_held(svc, a_set));
+    /* No SMS leaves unprotected meanwhile. */
+    rc = ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref);
+    assert(peer_wait(&peer, "REGISTER", 2000, &b7) == 0);
+    assert(b7.esp_set >= 0 && b7.esp_set != sm7.esp_set && !memcmp(b7.dst_ip, pb, 4));
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    WAIT_INFO(svc, i.status.n_sets == 1 && role_of(&i.status, IMS_IPSEC_ROLE_CUR, NULL) != 0);
+    if (rc == 0)
+        (void)sms_result(svc, ref, 3000);
+    while (peer_wait(&peer, "MESSAGE", 200, &m) == 0)
+        assert(m.esp_set == b7.esp_set);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_pcscf_restart_bootstrap_with_security_client: ok\n");
+}
+
+/* A new service (a restart): no set restored, the registration begins
+ * with the bootstrap (NR-A9, S3-A2). */
+static void test_restart_keeps_no_sa(void)
+{
+    static struct sip_peer peer, peer2;
+    static struct esp_peer esp, esp2;
+    struct peer_msg sm1, sm7, b;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, k_accept_all, 3, &sm1, &sm7);
+    char v[512];
+
+    assert(ipinfo(svc).status.n_sets == 1);
+    finish(svc, &esp);
+    svc = sec_make_rules(&peer2, &esp2, k_srv_ok, false, k_accept_all, 3);
+    assert(ipinfo(svc).status.n_sets == 0);
+    peer_activate(&peer2);
+    assert(peer_wait(&peer2, "REGISTER", 2000, &b) == 0);
+    assert(b.esp_set == -1);
+    hdr_of(&b, "Security-Client", v, sizeof(v));
+    assert(sip_hdr(b.text, "Security-Verify", v, sizeof(v)) != 0 && empty_response(&b));
+    finish(svc, &esp2);
+    printf("test_restart_keeps_no_sa: ok\n");
+}
+
+/*
+ * IMS-4's S3 part: the binding expired during a radio loss; at the
+ * return, the initial registration (new Call-ID) carries a Security-Client
+ * (NR-A17); its set still alive, on it (D-5(a), 24229a.txt:5021).
+ */
+static void test_binding_expired_in_loss_initial_register_with_security_client(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "SUBSCRIBE", .act = PEER_ACT_ACCEPT },
+    };
+    struct peer_msg sm1, sm7, b;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, rules, 3, &sm1, &sm7);
+    struct vec vec;
+    char v[512];
+
+    peer_radio(&peer, false);
+    WAIT_REG_MS(svc, !ri.registered, 6000);
+    assert(ipinfo(svc).status.n_sets == 1);
+    /* The network's next challenge, a new vector (the first one's RAND
+     * would be refused as reused). */
+    rearm(&peer, 0x77, SQN, false, SRV2, &vec);
+    peer_radio(&peer, true);
+    assert(peer_wait(&peer, "REGISTER", 3000, &b) == 0);
+    assert(!same_call_id(&sm7, &b) && b.esp_set == sm7.esp_set);
+    hdr_of(&b, "Security-Client", v, sizeof(v));
+    fresh_offer(&sm7, &b);
+    /* Challenged, answered on its temporary set, registered on it. */
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    WAIT_INFO(svc, i.status.n_sets == 2 &&
+                       role_of(&i.status, IMS_IPSEC_ROLE_CUR, NULL) != 0 &&
+                       role_of(&i.status, IMS_IPSEC_ROLE_OLD, NULL) != 0);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_binding_expired_in_loss_initial_register_with_security_client: ok\n");
+}
+
+/*
+ * IMS-5: the sets' lifetime ends during a radio loss: removed at their
+ * expiry, nothing sent meanwhile; at the return, the bootstrap
+ * (plaintext, a Security-Client offered anew).
+ */
+static void test_sa_expiry_in_loss_bootstraps(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm1, sm7, b;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, k_accept_all, 3, &sm1, &sm7);
+    struct vec v;
+    int n;
+
+    peer_radio(&peer, false);
+    n = peer_count(&peer, "REGISTER");
+    seam_run(svc, (struct seam){ .op = SEAM_AGE, .now_off = 300 });
+    WAIT_INFO(svc, i.status.n_sets == 0);
+    assert(peer_count(&peer, "REGISTER") == n);
+    rearm(&peer, 0x66, SQN, false, SRV2, &v);
+    peer_radio(&peer, true);
+    assert(peer_wait(&peer, "REGISTER", 4000, &b) == 0);
+    bootstrap_after(&sm7, &sm1, &b);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_sa_expiry_in_loss_bootstraps: ok\n");
 }
 
 static bool selected(const char *name)
@@ -4681,6 +5155,17 @@ int main(void)
     RUN(test_dereg_during_overlap_on_cur);
     RUN(test_dereg_reauth_refused_ends);
     RUN(test_protected_call_through_pcscf_list_change);
+    RUN(test_deregister_on_sa_then_deleted);
+    RUN(test_pdu_loss_wipes_sadb_and_keys);
+    RUN(test_new_ip_wipes_and_bootstraps);
+    RUN(test_pcscf_change_wipes_and_bootstraps);
+    RUN(test_stop_wipes);
+    RUN(test_sa_spi_seq_antireplay_kept_across_radio_loss_same_ip);
+    RUN(test_sa_dead_bootstrap_with_security_client);
+    RUN(test_pcscf_restart_bootstrap_with_security_client);
+    RUN(test_restart_keeps_no_sa);
+    RUN(test_binding_expired_in_loss_initial_register_with_security_client);
+    RUN(test_sa_expiry_in_loss_bootstraps);
     printf("ims_service_ipsec_test: OK\n");
     return 0;
 }
