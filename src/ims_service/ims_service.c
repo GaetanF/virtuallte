@@ -2712,6 +2712,14 @@ int ims_service_submit_sms(struct ims_service *svc, const uint8_t *pdu,
                 "P-Associated-URI (the temporary IMPU is for REGISTER only)");
         return -EACCES;
     }
+    /* ipsec = required: never an unprotected SMS; no set in use,
+     * no SMS (AT: +CMS ERROR 302; MBIM: SMS_SEND status FAILURE). */
+    if (ims_svc_ipsec_unusable_locked(svc)) {
+        pthread_mutex_unlock(&svc->lock);
+        LOG_WRN(IMS, "IMS SMS refused: ipsec required and no security "
+                "association set in use");
+        return -EACCES;
+    }
     if (((svc->sms_tail + 1) % IMS_SMS_QUEUE_SIZE) == svc->sms_head) {
         pthread_mutex_unlock(&svc->lock);
         return -ENOSPC;

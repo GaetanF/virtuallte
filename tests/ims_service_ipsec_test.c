@@ -116,6 +116,7 @@ enum seam_op {
     SEAM_FAIL,           /* an initial registration failed (FAILED, r) */
     SEAM_WIPE,           /* every set gone (as the PDU's loss) */
     SEAM_STATUS,
+    SEAM_AGE,            /* the sets' lifetimes end now_off ms from now */
 };
 
 struct seam {
@@ -158,6 +159,16 @@ static void seam_fn(struct ims_ipsec *ip, void *ud)
         ims_ipsec_wipe_all(ip);
         break;
     case SEAM_STATUS:
+        break;
+    case SEAM_AGE:
+        /* White-box: every live set's lifetime ends now_off ms from now
+         * (no API shortens a lifetime). */
+        for (unsigned i = 0; i < 2; i++) {
+            struct ims_esp *e = (struct ims_esp *)ims_ipsec_test_slot(ip, i);
+
+            if (e->active)
+                assert(ims_esp_set_expiry(e, ims_service_now_ms() + (uint64_t)s->now_off) == 0);
+        }
         break;
     case SEAM_INSTALL: {
         const char *q;
@@ -1307,10 +1318,9 @@ static void test_protected_port_never_plaintext(void)
     assert(peer_wait(&peer, "MESSAGE", 1000, &m) == 0 && m.esp_set == 0);
 
     seam_run(svc, (struct seam){ .op = SEAM_WIPE });
-    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
-    assert(sms_result(svc, ref, 2000) == IMS_SMS_RESULT_SEND_FAILED);
+    /* Refused before it is queued: no set in use. */
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == -EACCES);
     assert(peer_count(&peer, "MESSAGE") == 1);
-    WAIT_INFO(svc, i.tx_refused_unprotected >= 1);
     assert(peer_esp_plain_requests(&peer) == 0);
     finish(svc, &esp);
     printf("test_protected_port_never_plaintext: ok\n");
@@ -2587,6 +2597,395 @@ static void test_seam_returns_when_worker_stops(void)
 }
 
 /* TEST_ONLY=name[,name...] runs those alone. */
+/* ------------------------------------------------------------------------ */
+/* registered over the set: SMS and calls on it, refused without it          */
+/* ------------------------------------------------------------------------ */
+
+/* The registration over IPsec done: registered, cur established. */
+static struct ims_service *sec_registered(struct sip_peer *peer, struct esp_peer *esp,
+                                          const struct peer_rule *rules, size_t n,
+                                          struct peer_msg *sm7)
+{
+    struct ims_service *svc = sec_make_rules(peer, esp, k_srv_ok, false, rules, n);
+    struct peer_msg sm1;
+
+    peer_activate(peer);
+    assert(peer_wait(peer, "REGISTER", 2000, &sm1) == 0 && sm1.esp_set == -1);
+    assert(peer_wait(peer, "REGISTER", 2000, sm7) == 0 && sm7->esp_set >= 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_ESTABLISHED && i.status.n_sets == 1);
+    return svc;
+}
+
+/* Registered only on the 200 over the temporary set: not before, not on a
+ * plaintext 200 (dropped: the REGISTER went protected). */
+static void test_registered_only_after_protected_200(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = sec_make_rules(&peer, &esp, k_srv_ok, false, k_once, 2);
+    struct peer_msg sm1, sm7, m;
+    struct ims_ipsec_status st;
+    static const char ok_hdrs[] =
+        "Contact: <sip:208010123456789@10.45.0.2>;expires=600\r\n"
+        "P-Associated-URI: <sip:+33600000001@ims.test>\r\n";
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    ms_sleep(200);
+    assert(!ims_service_registered(svc));
+    respond_on(&peer, &sm7, 200, "OK", ok_hdrs, -1);
+    WAIT_INFO(svc, i.rx_refused_unprotected >= 1);
+    assert(!ims_service_registered(svc));
+    respond_on(&peer, &sm7, 200, "OK", ok_hdrs, sm7.esp_set);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_ESTABLISHED && i.status.n_sets == 1);
+    /* The REGISTER's hold on the set ends with its 200, not at its
+     * transaction's end (Timer K): the SUBSCRIBE (unanswered) is the only
+     * one left. */
+    assert(peer_wait(&peer, "SUBSCRIBE", 2000, &m) == 0 && m.esp_set == sm7.esp_set);
+    st = seam_run(svc, (struct seam){ .op = SEAM_STATUS }).st;
+    assert(st.n_sets == 1 && st.sets[0].pending_txn == 1);
+    finish(svc, &esp);
+    printf("test_registered_only_after_protected_200: ok\n");
+}
+
+/* An MO SMS: the MESSAGE as ESP on cur (uc -> ps), the peer's 200 back on
+ * it (pc -> us), the SMS sent. */
+static void test_sms_on_sa(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm7, m;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept, 2, &sm7);
+    uint32_t ref = 0;
+
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 2000, &m) == 0 && m.esp_set == sm7.esp_set);
+    assert(m.src_port == sm7.src_port && m.dst_port == P_PORT_PS);
+    assert(sms_result(svc, ref, 3000) != IMS_SMS_RESULT_SEND_FAILED);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_sms_on_sa: ok\n");
+}
+
+/* RTP is the peer's own: consumed (never SIP to this peer). */
+static int rtp_sink(void *ud, const struct ims_udp_packet *udp)
+{
+    (void)ud;
+    (void)udp;
+    return 1;
+}
+
+static const char k_peer_sdp[] =
+    "v=0\r\no=- 1 1 IN IP4 10.45.0.1\r\ns=-\r\nc=IN IP4 10.45.0.1\r\nt=0 0\r\n"
+    "m=audio 50000 RTP/AVP 8 101\r\na=rtpmap:8 PCMA/8000\r\n"
+    "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\n"
+    "a=sendrecv\r\n";
+
+/*
+ * An MO call over the set: INVITE, the peer's 200, ACK, then BYE, all ESP
+ * uc -> ps; the INVITE's Contact and Via sent-by on port_us (24229a.txt:
+ * 5730-5738). The peer's RTP hook takes every non-SIP datagram: protected
+ * SIP is never taken for RTP.
+ */
+static void test_call_on_sa(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct peer_msg sm1, sm7, inv, ack, bye;
+    char v[512], port[16], nonce[128], www[256];
+    struct ims_sec_local ue;
+    uint32_t id = 0;
+
+    /* As sec_make_rules, with voice. */
+    ims_sip_engine_test_set_timers(&k_timers);
+    ims_reg_test_set_backoff(1000, 60000);
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.ims.ipsec = UE_IMS_IPSEC_REQUIRED;
+    cfg.voice.enabled = true;
+    snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
+    snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
+    assert(ims_service_init(&svc, &cfg) == 0);
+    assert(ims_service_voice_enabled(svc));
+    permissive_usim(svc);
+    peer_init(&peer, svc);
+    for (size_t i = 0; i < 2; i++)
+        peer_script(&peer, &rules[i]);
+    esp_peer_init(&esp);
+    peer_esp(&peer, &esp);
+    peer.raw_hook = rtp_sink;
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    peer_set_sec_agree(&peer, k_srv_ok, true, IMS_SEC_SUITE_AES_GCM_US, CK, IK, P_SPI_PC,
+                       P_SPI_PS, P_PORT_PC, P_PORT_PS);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    hdr_of(&sm1, "Security-Client", v, sizeof(v));
+    ue = sc_local(v);
+    snprintf(port, sizeof(port), ":%u", ue.port_us);
+
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0 && id != 0);
+    assert(peer_wait(&peer, "INVITE ", 3000, &inv) == 0);
+    assert(inv.esp_set == sm7.esp_set && inv.src_port == ue.port_uc &&
+           inv.dst_port == P_PORT_PS);
+    hdr_of(&inv, "Contact", v, sizeof(v));
+    assert(strstr(v, port));
+    hdr_of(&inv, "Via", v, sizeof(v));
+    assert(strstr(v, port));
+    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+                 "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
+    assert(peer_wait(&peer, "ACK ", 3000, &ack) == 0 && ack.esp_set == sm7.esp_set &&
+           ack.dst_port == P_PORT_PS);
+    assert(ims_service_call_hangup(svc, id) == 0);
+    assert(peer_wait(&peer, "BYE ", 3000, &bye) == 0 && bye.esp_set == sm7.esp_set &&
+           bye.src_port == ue.port_uc && bye.dst_port == P_PORT_PS);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    WAIT_INFO(svc, i.tx_refused_unprotected == 0);
+    finish(svc, &esp);
+    printf("test_call_on_sa: ok\n");
+}
+
+/* Registered, then no set in use (every set gone, the registration still
+ * standing): no SMS, -EACCES; nothing leaves. */
+static void test_required_sms_refused_unprotected(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm7;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept, 2, &sm7);
+    uint32_t ref = 0;
+
+    seam_run(svc, (struct seam){ .op = SEAM_WIPE });
+    assert(ims_service_registered(svc));
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == -EACCES);
+    assert(peer_count(&peer, "MESSAGE") == 0);
+    finish(svc, &esp);
+    printf("test_required_sms_refused_unprotected: ok\n");
+}
+
+static void test_required_call_refused_unprotected(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    uint32_t id = 0;
+
+    /* Voice on, registered over a seam set, then the set gone. */
+    ims_sip_engine_test_set_timers(&k_timers);
+    ims_reg_test_set_backoff(1000, 60000);
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.ims.ipsec = UE_IMS_IPSEC_REQUIRED;
+    cfg.voice.enabled = true;
+    snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
+    snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
+    assert(ims_service_init(&svc, &cfg) == 0);
+    permissive_usim(svc);
+    peer_init(&peer, svc);
+    peer_script(&peer, &k_accept[0]);
+    esp_peer_init(&esp);
+    peer_esp(&peer, &esp);
+    install(svc, &peer, 0, true);
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    seam_run(svc, (struct seam){ .op = SEAM_WIPE });
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == -EACCES);
+    ms_sleep(200);
+    assert(peer_count(&peer, "INVITE") == 0);
+    finish(svc, &esp);
+    printf("test_required_call_refused_unprotected: ok\n");
+}
+
+/* An MT MESSAGE on the set (pc -> us): its 200 leaves on the same set,
+ * uc -> ps (33203.txt:1369). */
+static void test_incoming_message_on_sa_answered_uc_to_ps(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm7, m;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept, 2, &sm7);
+
+    peer_inject_on(&peer, peer.pcscf_ip, (const uint8_t *)k_message, strlen(k_message), 0, 0,
+                   sm7.esp_set);
+    assert(peer_wait(&peer, "SIP/2.0 200", 2000, &m) == 0);
+    assert(m.esp_set == sm7.esp_set && m.src_port == sm7.src_port &&
+           m.dst_port == P_PORT_PS);
+    assert(ipinfo(svc).rx_refused_unprotected == 0);
+    finish(svc, &esp);
+    printf("test_incoming_message_on_sa_answered_uc_to_ps: ok\n");
+}
+
+/*
+ * SM1 unprotected (no cur), a plaintext failure to the
+ * REGISTER on the temporary set reaches the registration (no Timer F),
+ * a Retry-After honoured, never N2; the new set deleted then
+ * (33203.txt:1577).
+ */
+static void plain_failure_to_sm7(int code, const char *extra, unsigned min_wait_ms)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = sec_make_rules(&peer, &esp, k_srv_ok, false, k_once, 2);
+    struct peer_msg sm1, sm7, m;
+    uint64_t t0;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    respond_on(&peer, &sm7, code, code == 500 ? "Server Internal Error"
+                                               : "Service Unavailable", extra, -1);
+    t0 = test_now_ms();
+    WAIT_REG(svc, ri.loss.status == code && ri.failures == 1);
+    assert(test_now_ms() - t0 < 1000);       /* not Timer F (3.2 s) */
+    WAIT_INFO(svc, i.status.n_sets == 0 && i.rx_refused_unprotected == 0);
+    assert(reginfo(svc).levels.level < IMS_LEVEL_N2);
+    if (min_wait_ms) {
+        assert(peer_wait(&peer, "REGISTER", min_wait_ms - 300, &m) != 0);
+    }
+    finish(svc, &esp);
+}
+
+static void test_plain_failure_to_sm7_deletes_new_set(void)
+{
+    plain_failure_to_sm7(500, NULL, 0);
+    plain_failure_to_sm7(503, "Retry-After: 2\r\n", 2000);
+    printf("test_plain_failure_to_sm7_deletes_new_set: ok\n");
+}
+
+/* The 200 counts as protected (sa_protected, AKAv2
+ * learning) and establishes the set only when it came on the temporary
+ * set of the REGISTER answering the challenge. */
+struct answer_case {
+    struct ims_service *svc;
+    bool on_auth, on_other, refused_401;
+};
+
+static void answer_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct answer_case *c = ud;
+    struct ims_svc_ipsec *x = &c->svc->ips;
+    ims_ipsec_set_id saved = x->auth_set;
+    struct ims_sip_result res;
+
+    (void)ip;
+    x->auth_set = 41;
+    memset(&res, 0, sizeof(res));
+    res.status = 200;
+    res.set = 41;
+    c->on_auth = ims_svc_ipsec_register_answer(c->svc, &res);
+    res.set = 42;
+    c->on_other = ims_svc_ipsec_register_answer(c->svc, &res);
+    res.set = 41;
+    res.status = 401;
+    c->refused_401 = !ims_svc_ipsec_register_answer(c->svc, &res);
+    x->auth_set = saved;
+    x->rsp_set = 0;
+}
+
+static void test_not_learned_from_unrelated_sa_set(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct answer_case c = { .svc = svc };
+
+    assert(ims_service_test_ipsec(svc, answer_fn, &c) == 0);
+    assert(c.on_auth && !c.on_other && c.refused_401);
+    finish(svc, NULL);
+    printf("test_not_learned_from_unrelated_sa_set: ok\n");
+}
+
+/* AKAv2 over the real set: learned on the 200 over the temporary set. */
+static void test_learned_only_on_200_over_sa(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    char nonce[128], www[256];
+    struct peer_msg sm1, sm7;
+
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", "
+             "algorithm=AKAv2-SHA-256, qop=\"auth\"", nonce);
+    peer_set_challenge(&peer, www, nonce);
+    peer_set_sec_agree(&peer, k_srv_ok, true, IMS_SEC_SUITE_AES_GCM_US, CK, IK, P_SPI_PC,
+                       P_SPI_PS, P_PORT_PC, P_PORT_PS);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    assert(last_usim()->n_learned == 1);
+    finish(svc, &esp);
+    printf("test_learned_only_on_200_over_sa: ok\n");
+}
+
+/*
+ * The set in use expires while the registration stands on it
+ * (here a set whose lifetime ends in 0.6 s): no request can be protected,
+ * an initial registration at once (the bootstrap, a new Call-ID).
+ */
+static void test_cur_expiry_starts_initial_registration(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct peer_msg first, m;
+    char v[512];
+
+    install(svc, &peer, 0, true);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &first) == 0 && first.esp_set == 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    seam_run(svc, (struct seam){ .op = SEAM_AGE, .now_off = 500 });
+    assert(peer_wait(&peer, "REGISTER", 3000, &m) == 0);
+    assert(m.esp_set == -1 && !same_call_id(&first, &m) && empty_response(&m));
+    hdr_of(&m, "Security-Client", v, sizeof(v));
+    finish(svc, &esp);
+    printf("test_cur_expiry_starts_initial_registration: ok\n");
+}
+
+/*
+ * A REGISTER pending on the set when every set goes (the sweep abandons
+ * it): the REGISTER never got an answer from the P-CSCF and no transport
+ * failed, so it is not a P-CSCF failure: no N2, no failure counted (the
+ * NR5 rule for a REGISTER that did not leave, kept).
+ */
+static void test_sweep_abandoned_register_not_n2(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 4, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, rules, 2);
+    struct ims_service_reg_info ri;
+    struct peer_msg first, refresh;
+
+    install(svc, &peer, 0, true);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &first) == 0 && first.esp_set == 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    assert(peer_wait(&peer, "REGISTER", 4000, &refresh) == 0 && refresh.esp_set == 0);
+    seam_run(svc, (struct seam){ .op = SEAM_WIPE });
+    ms_sleep(500);
+    ri = reginfo(svc);
+    assert(ri.levels.level < IMS_LEVEL_N2 && ri.levels.c2 == 0 && ri.failures == 0);
+    finish(svc, &esp);
+    printf("test_sweep_abandoned_register_not_n2: ok\n");
+}
+
 static bool selected(const char *name)
 {
     const char *only = getenv("TEST_ONLY");
@@ -2635,6 +3034,17 @@ int main(void)
     RUN(test_ipsec_keys_present_with_diag_crypto);
     RUN(test_gcm_us_four_salts_distinct);
     RUN(test_ipsec_keys_absent_from_logs_at_trace);
+    RUN(test_registered_only_after_protected_200);
+    RUN(test_sms_on_sa);
+    RUN(test_call_on_sa);
+    RUN(test_required_sms_refused_unprotected);
+    RUN(test_required_call_refused_unprotected);
+    RUN(test_incoming_message_on_sa_answered_uc_to_ps);
+    RUN(test_plain_failure_to_sm7_deletes_new_set);
+    RUN(test_not_learned_from_unrelated_sa_set);
+    RUN(test_learned_only_on_200_over_sa);
+    RUN(test_cur_expiry_starts_initial_registration);
+    RUN(test_sweep_abandoned_register_not_n2);
     RUN(test_protected_port_never_plaintext);
     RUN(test_required_no_plain_after_security_client);
     RUN(test_refresh_offer_never_allows_plain_register);

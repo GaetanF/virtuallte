@@ -543,6 +543,7 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
                           uint32_t *call_id)
 {
     struct ims_call_cmd c;
+    bool unprotected = false;
     int rc;
 
     if (!ims_service_voice_enabled(svc))
@@ -560,6 +561,11 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
         rc = -EAGAIN;
     } else if (!svc->mo_identity) {
         rc = -EACCES;
+    } else if (ims_svc_ipsec_unusable_locked(svc)) {
+        /* ipsec = required: never an unprotected call; AT: +CME
+         * ERROR 3, MBIM: DIAL status FAILURE. */
+        rc = -EACCES;
+        unprotected = true;
     } else if (list_has_live_locked(&svc->voice)) {
         rc = -EBUSY;
     } else {
@@ -582,7 +588,10 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
         }
     }
     pthread_mutex_unlock(&svc->lock);
-    if (rc == -EACCES)
+    if (rc == -EACCES && unprotected)
+        LOG_WRN(IMS, "IMS MO call refused: ipsec required and no security "
+                "association set in use");
+    else if (rc == -EACCES)
         LOG_WRN(IMS, "IMS MO call refused: no public user identity from "
                 "P-Associated-URI (the temporary IMPU is for REGISTER only)");
     if (rc == 0 && call_id)
