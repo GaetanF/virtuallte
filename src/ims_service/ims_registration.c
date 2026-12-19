@@ -456,6 +456,8 @@ static void forget_binding(struct ims_registration *reg)
     reg->have_challenge = false;
     reg->challenge_accepted = false;
     ims_reg_wipe_aka(reg);
+    reg->auth_register = false;
+    reg->sec_verify[0] = '\0';
     reg->n_service_routes = 0;
     reg->n_paths = 0;
     forget_public_ids(reg);
@@ -723,6 +725,8 @@ static int new_binding(struct ims_registration *reg)
     reg->challenge_fresh = false;
     reg->last_min_expires = 0;
     reg->n_423 = 0;
+    reg->auth_register = false;
+    reg->sec_verify[0] = '\0';
     return 0;
 }
 

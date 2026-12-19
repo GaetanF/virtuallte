@@ -278,6 +278,12 @@ int ims_svc_ipsec_before_register(struct ims_service *svc)
         reg->contact_port = ims_ipsec_port_us(svc->ips.ip);
         return 0;
     }
+    /* A REGISTER answering a challenge only on the temporary set built for
+     * it: an attempt that ended before its build left nothing to repeat. */
+    if (reg->auth_register &&
+        (!reg->have_challenge || !svc->ips.auth_set ||
+         !ims_ipsec_set_alive(svc->ips.ip, svc->ips.auth_set)))
+        reg->auth_register = false;
     if (!reg->auth_register) {
         reg->sec_verify[0] = '\0';
         if (ims_ipsec_offer(svc->ips.ip, sc, sizeof(sc)) < 0) {
