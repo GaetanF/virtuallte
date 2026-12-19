@@ -179,7 +179,7 @@ static void levels_follow(struct ims_service *svc, const struct reg_mark *m,
     f.on_register = reg->loss.on_register;
     /* The P-CSCF that attempt used (the next one is chosen only when the
      * next attempt starts). A failed security agreement is not the
-     * P-CSCF's (D-6): none, so that no P-CSCF counts as tried and the
+     * P-CSCF's: none, so that no P-CSCF counts as tried and the
      * failure stays at N1. */
     f.has_pcscf = !reg->loss.sec_agree && ims_reg_pcscf(reg, f.pcscf);
     f.all_barred = ims_reg_all_barred(reg, now);

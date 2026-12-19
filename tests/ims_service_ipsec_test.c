@@ -370,7 +370,7 @@ static void test_required_contact_port_us(void)
 }
 
 /*
- * The initial REGISTER is the unprotected bootstrap (NR-A17; 33203.txt:1379):
+ * The initial REGISTER is the unprotected bootstrap (33203.txt:1379):
  * plaintext from 5062 to 5060, its Via sent-by 5062 (port_us only once the
  * REGISTER is protected, 24229a.txt:5178), the offer pending, no set.
  */
@@ -2664,7 +2664,12 @@ static void test_sms_on_sa(void)
     assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
     assert(peer_wait(&peer, "MESSAGE", 2000, &m) == 0 && m.esp_set == sm7.esp_set);
     assert(m.src_port == sm7.src_port && m.dst_port == P_PORT_PS);
-    assert(sms_result(svc, ref, 3000) != IMS_SMS_RESULT_SEND_FAILED);
+    /* The peer's 200 back on the set (pc -> us) is taken: no
+     * retransmission of the MESSAGE (T1 50 ms) and no failure. */
+    ms_sleep(600);
+    assert(peer_count(&peer, "MESSAGE") == 1);
+    assert(sms_result(svc, ref, 10) != IMS_SMS_RESULT_SEND_FAILED);
+    assert(ipinfo(svc).rx_refused_unprotected == 0);
     assert(peer_esp_plain_requests(&peer) == 0);
     finish(svc, &esp);
     printf("test_sms_on_sa: ok\n");
@@ -2833,34 +2838,46 @@ static void test_incoming_message_on_sa_answered_uc_to_ps(void)
  * a Retry-After honoured, never N2; the new set deleted then
  * (33203.txt:1577).
  */
-static void plain_failure_to_sm7(int code, const char *extra, unsigned min_wait_ms)
+static void plain_failure_to_sm7(int code, const char *reason, const char *extra,
+                                 bool pcscf_failure, unsigned min_delay_ms)
 {
     static struct sip_peer peer;
     static struct esp_peer esp;
     struct ims_service *svc = sec_make_rules(&peer, &esp, k_srv_ok, false, k_once, 2);
-    struct peer_msg sm1, sm7, m;
+    struct ims_service_reg_info ri;
+    struct peer_msg sm1, sm7;
     uint64_t t0;
 
     peer_activate(&peer);
     assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
     assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
-    respond_on(&peer, &sm7, code, code == 500 ? "Server Internal Error"
-                                               : "Service Unavailable", extra, -1);
+    respond_on(&peer, &sm7, code, reason, extra, -1);
     t0 = test_now_ms();
-    WAIT_REG(svc, ri.loss.status == code && ri.failures == 1);
+    WAIT_REG(svc, ri.loss.status == code);
     assert(test_now_ms() - t0 < 1000);       /* not Timer F (3.2 s) */
     WAIT_INFO(svc, i.status.n_sets == 0 && i.rx_refused_unprotected == 0);
-    assert(reginfo(svc).levels.level < IMS_LEVEL_N2);
-    if (min_wait_ms) {
-        assert(peer_wait(&peer, "REGISTER", min_wait_ms - 300, &m) != 0);
-    }
+    ri = reginfo(svc);
+    printf("  plaintext %d to the protected REGISTER: level %d, c2 %u, next attempt "
+           "in %lld ms\n", code, (int)ri.levels.level, ri.levels.c2,
+           (long long)(ri.next_attempt_ms - ims_service_now_ms()));
+    /* As the same answer on the set would be (NR5's rules: a 500 or 503
+     * marks the P-CSCF, a 504 is its failure, N2). */
+    if (pcscf_failure)
+        assert(ri.levels.level >= IMS_LEVEL_N2);
+    else
+        assert(ri.levels.level < IMS_LEVEL_N2);
+    if (min_delay_ms)                        /* Retry-After, beyond any back-off */
+        assert(ri.next_attempt_ms >= ims_service_now_ms() + min_delay_ms);
+    else
+        assert(ri.next_attempt_ms < ims_service_now_ms() + 25000);
     finish(svc, &esp);
 }
 
 static void test_plain_failure_to_sm7_deletes_new_set(void)
 {
-    plain_failure_to_sm7(500, NULL, 0);
-    plain_failure_to_sm7(503, "Retry-After: 2\r\n", 2000);
+    plain_failure_to_sm7(500, "Server Internal Error", NULL, false, 0);
+    plain_failure_to_sm7(503, "Service Unavailable", "Retry-After: 30\r\n", false, 25000);
+    plain_failure_to_sm7(504, "Server Time-out", NULL, true, 0);
     printf("test_plain_failure_to_sm7_deletes_new_set: ok\n");
 }
 
@@ -2986,6 +3003,159 @@ static void test_sweep_abandoned_register_not_n2(void)
     printf("test_sweep_abandoned_register_not_n2: ok\n");
 }
 
+/* The registration's own state, read on the worker. */
+struct reg_probe {
+    struct ims_service *svc;
+    uint32_t flows_failed;
+    bool marked, tried;
+};
+
+static void reg_probe_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct reg_probe *p = ud;
+    struct ims_registration *reg = &p->svc->reg;
+
+    (void)ip;
+    p->flows_failed = reg->flows_failed;
+    p->marked = p->tried = false;
+    for (unsigned i = 0; i < reg->n_pcscf; i++) {
+        p->marked |= reg->pcscf[i].unavailable_until_ms > ims_service_now_ms();
+        p->tried |= reg->pcscf[i].tried;
+    }
+}
+
+/*
+ * A plaintext 2xx to the bootstrap REGISTER (no set: a registration
+ * without security associations, refused): that REGISTER ends there, no
+ * retransmission leaves after the 2xx, and it is a security agreement
+ * failure of the authentication class: no P-CSCF failure (no N2, no mark,
+ * no flow failure, not tried). One new attempt at once with a new Call-ID
+ * and a fresh offer; the second such failure in a row waits the retry
+ * delay.
+ */
+static void test_plain_2xx_to_bootstrap_abandons_without_n2(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct peer_msg m1, m2, m3;
+    struct reg_probe p = { .svc = svc };
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m1) == 0 && m1.esp_set == -1);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m2) == 0 && m2.esp_set == -1);
+    assert(!same_call_id(&m1, &m2));
+    fresh_offer(&m1, &m2);
+    WAIT_REG(svc, ri.failures == 1 && ri.loss.sec_agree &&
+                  ri.loss.cls == IMS_REG_CLASS_AUTHENTICATION);
+    /* T1 50 ms: a retransmission of either would be in within 500 ms;
+     * a REGISTER after the retry delay has a Call-ID of its own. */
+    for (uint64_t end = test_now_ms() + 500; test_now_ms() < end;)
+        if (peer_wait(&peer, "REGISTER", 50, &m3) == 0)
+            assert(!same_call_id(&m1, &m3) && !same_call_id(&m2, &m3));
+    assert(!ims_service_registered(svc));
+    assert(reginfo(svc).levels.level < IMS_LEVEL_N2 && reginfo(svc).levels.c2 == 0);
+    assert(ims_service_test_ipsec(svc, reg_probe_fn, &p) == 0);
+    assert(p.flows_failed == 0 && !p.marked && !p.tried);
+    assert(ipinfo(svc).unprotected_ok >= 2);
+    finish(svc, NULL);
+    printf("test_plain_2xx_to_bootstrap_abandons_without_n2: ok\n");
+}
+
+/*
+ * A second 401 (a new RAND) to the REGISTER on the temporary set, its
+ * Security-Server refused: the earlier authentication ends, its set
+ * deleted (33203.txt:1561), nothing accepted for the new one; a new
+ * attempt with a new Call-ID.
+ */
+static void test_second_401_refused_deletes_temporary_set(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = sec_make_rules(&peer, &esp, k_srv_ok, false, k_once, 2);
+    uint8_t rand2[16];
+    char nonce[128], www[256], extra[1024];
+    struct ims_ipsec_set_status a;
+    struct peer_msg sm1, sm7, m;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    WAIT_INFO(svc, role_of(&i.status, IMS_IPSEC_ROLE_NEXT, &a) != 0 && a.c.packets == 1);
+    memcpy(rand2, RAND, 16);
+    rand2[0] ^= 0x5a;
+    make_nonce_rand_sqn(rand2, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n"
+             "Security-Server: ipsec-3gpp;alg=null;ealg=aes-gcm-us;spi-c=x\r\n", www);
+    respond_on(&peer, &sm7, 401, "Unauthorized", extra, sm7.esp_set);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(m.esp_set == -1 && !same_call_id(&sm1, &m) && empty_response(&m));
+    WAIT_INFO(svc, role_of(&i.status, IMS_IPSEC_ROLE_NEXT, NULL) != a.id);
+    assert(last_usim()->accepts == 1);
+    WAIT_REG(svc, ri.loss.sec_agree && ri.levels.c2 == 0);
+    finish(svc, &esp);
+    printf("test_second_401_refused_deletes_temporary_set: ok\n");
+}
+
+/* A NOTIFY in the reg event dialog, as ESP on the set (pc -> us). */
+static void notify_on(struct sip_peer *p, int set)
+{
+    char out[PEER_MAX_MSG];
+    int n;
+
+    pthread_mutex_lock(&p->lock);
+    assert(p->sub_on);
+    p->notify_seq++;
+    p->branch_seq++;
+    n = snprintf(out, sizeof(out),
+                 "NOTIFY %s SIP/2.0\r\n"
+                 "Via: SIP/2.0/UDP %u.%u.%u.%u:%u;branch=z9hG4bKpeernotify%u\r\n"
+                 "Max-Forwards: 70\r\n"
+                 "From: %s\r\nTo: %s\r\nCall-ID: %s\r\nCSeq: %u NOTIFY\r\n"
+                 "Contact: <sip:%u.%u.%u.%u:%u>\r\n"
+                 "Event: reg\r\nSubscription-State: active;expires=600\r\n"
+                 "Content-Length: 0\r\n\r\n",
+                 p->sub_target, p->pcscf_ip[0], p->pcscf_ip[1], p->pcscf_ip[2],
+                 p->pcscf_ip[3], P_PORT_PC, p->branch_seq, p->sub_from, p->sub_to,
+                 p->sub_call_id, p->notify_seq, p->pcscf_ip[0], p->pcscf_ip[1],
+                 p->pcscf_ip[2], p->pcscf_ip[3], P_PORT_PS);
+    pthread_mutex_unlock(&p->lock);
+    assert(n > 0 && (size_t)n < sizeof(out));
+    peer_inject_on(p, p->pcscf_ip, (const uint8_t *)out, (size_t)n, 0, 0, set);
+}
+
+/* The reg event subscription over the set: SUBSCRIBE uc -> ps, the
+ * network's NOTIFY on it (pc -> us) answered 200 uc -> ps. */
+static void test_reg_event_over_sa(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "SUBSCRIBE", .act = PEER_ACT_ACCEPT },
+    };
+    struct peer_msg sm7, sub, ok;
+    struct ims_service *svc = sec_registered(&peer, &esp, rules, 2, &sm7);
+    char cseq[64];
+
+    assert(peer_wait(&peer, "SUBSCRIBE", 2000, &sub) == 0 && sub.esp_set == sm7.esp_set &&
+           sub.src_port == sm7.src_port && sub.dst_port == P_PORT_PS);
+    WAIT_REG(svc, ri.regsub_active);
+    notify_on(&peer, sm7.esp_set);
+    for (;;) {
+        assert(peer_wait(&peer, "SIP/2.0 ", 2000, &ok) == 0);
+        sip_hdr(ok.text, "CSeq", cseq, sizeof(cseq));
+        if (strstr(cseq, "NOTIFY"))
+            break;
+    }
+    assert(atoi(ok.text + 8) == 200 && ok.esp_set == sm7.esp_set &&
+           ok.src_port == sm7.src_port && ok.dst_port == P_PORT_PS);
+    assert(ipinfo(svc).rx_refused_unprotected == 0 && peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_reg_event_over_sa: ok\n");
+}
+
 static bool selected(const char *name)
 {
     const char *only = getenv("TEST_ONLY");
@@ -3045,6 +3215,9 @@ int main(void)
     RUN(test_learned_only_on_200_over_sa);
     RUN(test_cur_expiry_starts_initial_registration);
     RUN(test_sweep_abandoned_register_not_n2);
+    RUN(test_plain_2xx_to_bootstrap_abandons_without_n2);
+    RUN(test_second_401_refused_deletes_temporary_set);
+    RUN(test_reg_event_over_sa);
     RUN(test_protected_port_never_plaintext);
     RUN(test_required_no_plain_after_security_client);
     RUN(test_refresh_offer_never_allows_plain_register);
