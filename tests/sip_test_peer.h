@@ -581,8 +581,10 @@ static size_t peer_accept_register(struct sip_peer *p,
             ok = p->nonce_known && resp[0] && !strcmp(nonce, p->nonce);
         if (!ok) {
             p->nonce_known = true;
-            snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n%s", p->www,
-                     p->sec_hdrs);
+            int n = snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\n%s", p->www,
+                             p->sec_hdrs);
+
+            assert(n > 0 && (size_t)n < sizeof(extra));
             if (p->sec_hdrs[0])
                 p->sec_401s++;
             if (p->sec_hdrs[0] && p->sec_install && p->esp &&
