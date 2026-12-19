@@ -272,12 +272,6 @@ int ims_svc_ipsec_before_register(struct ims_service *svc)
         reg->contact_port = 0;
         return 0;
     }
-    if (reg->state != IMS_REG_REGISTERING) {
-        /* The binding's Contact stays on port_us. */
-        reg->sec_verify[0] = '\0';
-        reg->contact_port = ims_ipsec_port_us(svc->ips.ip);
-        return 0;
-    }
     /* A REGISTER answering a challenge only on the temporary set built for
      * it: an attempt that ended before its build left nothing to repeat. */
     if (reg->auth_register &&
@@ -285,7 +279,16 @@ int ims_svc_ipsec_before_register(struct ims_service *svc)
          !ims_ipsec_set_alive(svc->ips.ip, svc->ips.auth_set)))
         reg->auth_register = false;
     if (!reg->auth_register) {
-        reg->sec_verify[0] = '\0';
+        /* Every REGISTER offers anew: the initial one (24229a.txt:5179),
+         * a refresh (§5.1.1.4.2, :5402) and a de-REGISTER (§5.1.1.6.2,
+         * :5648): new spi_uc, spi_us and port_uc, port_us kept. A refresh
+         * and a de-REGISTER also carry the Security-Verify of the last
+         * successful authentication (:5403, :5649); the initial one none. */
+        if (reg->state == IMS_REG_REGISTERING)
+            reg->sec_verify[0] = '\0';
+        else
+            snprintf(reg->sec_verify, sizeof(reg->sec_verify), "%s",
+                     svc->ips.last_verify);
         if (ims_ipsec_offer(svc->ips.ip, sc, sizeof(sc)) < 0) {
             struct ims_ipsec_status st;
 
@@ -423,6 +426,7 @@ int ims_svc_ipsec_challenged(struct ims_service *svc)
     }
     x->auth_set = set_in_role(x->ip, IMS_IPSEC_ROLE_NEXT);
     snprintf(reg->sec_verify, sizeof(reg->sec_verify), "%s", verify);
+    snprintf(x->auth_verify, sizeof(x->auth_verify), "%s", verify);
     reg->auth_register = true;
     ims_ipsec_get_status(x->ip, &st);
     log_set("temporary", &st, x->auth_set);
@@ -469,6 +473,7 @@ void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event
             ims_ipsec_on_registered(x->ip, svc->reg.granted_expires, ims_service_now_ms());
             ims_ipsec_get_status(x->ip, &st);
             log_set("established", &st, x->auth_set);
+            snprintf(x->last_verify, sizeof(x->last_verify), "%s", x->auth_verify);
         } else {
             ims_ipsec_on_refresh_ok(x->ip, svc->reg.granted_expires, ims_service_now_ms());
         }

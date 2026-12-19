@@ -131,6 +131,7 @@ struct seam {
     int peer_set;
     struct ims_ipsec_status st;
     bool had_ipsec;
+    char offer[512];            /* the pending offer's Security-Client, "" none */
 };
 
 static void seam_fn(struct ims_ipsec *ip, void *ud)
@@ -198,6 +199,7 @@ static void seam_fn(struct ims_ipsec *ip, void *ud)
     }
     }
     ims_ipsec_get_status(ip, &s->st);
+    snprintf(s->offer, sizeof(s->offer), "%s", ims_ipsec_current_offer(ip));
 }
 
 static struct seam seam_run(struct ims_service *svc, struct seam s)
@@ -2602,20 +2604,29 @@ static void test_seam_returns_when_worker_stops(void)
 /* registered over the set: SMS and calls on it, refused without it          */
 /* ------------------------------------------------------------------------ */
 
-/* The registration over IPsec done: registered, cur established. */
-static struct ims_service *sec_registered(struct sip_peer *peer, struct esp_peer *esp,
-                                          const struct peer_rule *rules, size_t n,
-                                          struct peer_msg *sm7)
+/* The registration over IPsec done: registered, cur established; SM1 and
+ * SM7 as the peer saw them. */
+static struct ims_service *sec_registered_full(struct sip_peer *peer, struct esp_peer *esp,
+                                               const struct peer_rule *rules, size_t n,
+                                               struct peer_msg *sm1, struct peer_msg *sm7)
 {
     struct ims_service *svc = sec_make_rules(peer, esp, k_srv_ok, false, rules, n);
-    struct peer_msg sm1;
 
     peer_activate(peer);
-    assert(peer_wait(peer, "REGISTER", 2000, &sm1) == 0 && sm1.esp_set == -1);
+    assert(peer_wait(peer, "REGISTER", 2000, sm1) == 0 && sm1->esp_set == -1);
     assert(peer_wait(peer, "REGISTER", 2000, sm7) == 0 && sm7->esp_set >= 0);
     assert(wait_until(is_registered, svc, 2000) == 0);
     WAIT_INFO(svc, i.status.state == IMS_IPSEC_ESTABLISHED && i.status.n_sets == 1);
     return svc;
+}
+
+static struct ims_service *sec_registered(struct sip_peer *peer, struct esp_peer *esp,
+                                          const struct peer_rule *rules, size_t n,
+                                          struct peer_msg *sm7)
+{
+    struct peer_msg sm1;
+
+    return sec_registered_full(peer, esp, rules, n, &sm1, sm7);
 }
 
 /* Registered only on the 200 over the temporary set: not before, not on a
@@ -3465,6 +3476,174 @@ static void test_sec_failures_never_feed_recovery_past_n1(void)
     printf("test_sec_failures_never_feed_recovery_past_n1: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* the protected refresh                                                     */
+/* ------------------------------------------------------------------------ */
+
+/* The peer grants 4 s: a refresh 2 s after each 200 (half the lifetime,
+ * TS 24.229 §5.1.1.4.1, on_success). */
+static const struct peer_rule k_short[] = {
+    { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 4 },
+    { .method = "MESSAGE", .act = PEER_ACT_ACCEPT },
+};
+
+/* The Contact and the top Via of a request carry `port`. */
+static void on_port_us(const struct peer_msg *m, unsigned port)
+{
+    char v[512], want[16];
+
+    snprintf(want, sizeof(want), ":%u;", port);
+    hdr_of(m, "Via", v, sizeof(v));
+    assert(strstr(v, want));
+    assert(contact_port_of(m->text) == port);
+}
+
+/* The sec-agree option tags of a REGISTER offering a Security-Client. */
+static void sec_agree_tags(const struct peer_msg *m)
+{
+    char v[512];
+
+    hdr_of(m, "Require", v, sizeof(v));
+    assert(!strcmp(v, "sec-agree"));
+    hdr_of(m, "Proxy-Require", v, sizeof(v));
+    assert(!strcmp(v, "sec-agree"));
+    hdr_of(m, "Supported", v, sizeof(v));
+    assert(strstr(v, "sec-agree"));
+}
+
+/*
+ * A protected refresh offers anew: new spi_uc, spi_us and port_uc, port_us
+ * kept, none of them the set in use's (TS 24.229 §5.1.1.4.2,
+ * 24229a.txt:5402: "new parameter values needed for the setup of two new
+ * pairs"), with the Security-Verify of the last successful
+ * authentication's Security-Server (:5403), Contact and Via sent-by on
+ * port_us (:5400-5401), the sec-agree option tags; the same Call-ID and an
+ * Authorization answering the stored challenge.
+ */
+static void test_refresh_offers_new_params_keeps_port_us(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm1, sm7, ref;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, k_short, 2, &sm1, &sm7);
+    struct ims_ipsec_set_status cur;
+    struct ims_sec_local b;
+    char v[1024];
+
+    assert(status_role(svc, IMS_IPSEC_ROLE_CUR, &cur) != 0);
+    assert(peer_wait(&peer, "REGISTER", 4000, &ref) == 0);
+    assert(same_call_id(&sm7, &ref) && !empty_response(&ref));
+    fresh_offer(&sm1, &ref);
+    hdr_of(&ref, "Security-Client", v, sizeof(v));
+    b = sc_local(v);
+    assert(b.spi_uc != cur.spi_uc && b.spi_us != cur.spi_us && b.spi_uc != cur.spi_us &&
+           b.spi_us != cur.spi_uc && b.port_uc != cur.port_uc && b.port_us == cur.port_us);
+    hdr_of(&ref, "Security-Verify", v, sizeof(v));
+    assert(!strcmp(v, SRV_OK));
+    sec_agree_tags(&ref);
+    on_port_us(&ref, cur.port_us);
+    finish(svc, &esp);
+    printf("test_refresh_offers_new_params_keeps_port_us: ok\n");
+}
+
+/*
+ * The refresh goes on the set in use, from its port_uc to its port_ps
+ * (33203.txt:1563, :1571: SM1 protected with the old outbound SA), its 200
+ * taken there: still registered on the same set, nothing in plaintext.
+ */
+static void test_refresh_on_current_set(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm1, sm7, ref, ref2;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, k_short, 2, &sm1, &sm7);
+    struct ims_ipsec_set_status cur;
+
+    assert(status_role(svc, IMS_IPSEC_ROLE_CUR, &cur) != 0);
+    assert(peer_wait(&peer, "REGISTER", 4000, &ref) == 0);
+    assert(ref.esp_set == sm7.esp_set && ref.src_port == cur.port_uc &&
+           ref.dst_port == P_PORT_PS);
+    /* Its 200 taken: the next refresh comes, on the same set. */
+    assert(peer_wait(&peer, "REGISTER", 4000, &ref2) == 0);
+    assert(ref2.esp_set == sm7.esp_set && same_call_id(&ref, &ref2));
+    assert(ims_service_registered(svc));
+    assert(status_role(svc, IMS_IPSEC_ROLE_CUR, NULL) == cur.id);
+    assert(peer_esp_plain_requests(&peer) == 0 && ipinfo(svc).tx_refused_unprotected == 0);
+    finish(svc, &esp);
+    printf("test_refresh_on_current_set: ok\n");
+}
+
+/*
+ * The refresh's 200 without a challenge: the offer it carried is spent
+ * (no set made of it), cur's lifetime extended to the registration's plus
+ * 30 s (33203.txt:1579, 24229a.txt:5406), never shortened.
+ */
+static void test_refresh_200_extends_lifetime_drops_offer(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    static const char ok_hdrs[] =
+        "Contact: <sip:208010123456789@10.45.0.2>;expires=600\r\n"
+        "P-Associated-URI: <sip:+33600000001@ims.test>\r\n";
+    struct peer_msg sm1, sm7, ref;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, rules, 2, &sm1, &sm7);
+    struct ims_ipsec_set_status cur, after;
+    struct seam s;
+    char v[512];
+
+    assert(status_role(svc, IMS_IPSEC_ROLE_CUR, &cur) != 0);
+    assert(peer_wait(&peer, "REGISTER", 4000, &ref) == 0 && ref.esp_set == sm7.esp_set);
+    /* Pending: the refresh's offer, no set of it. */
+    s = seam_run(svc, (struct seam){ .op = SEAM_STATUS });
+    hdr_of(&ref, "Security-Client", v, sizeof(v));
+    assert(!strcmp(s.offer, v) && s.st.n_sets == 1);
+    respond_on(&peer, &ref, 200, "OK", ok_hdrs, ref.esp_set);
+    WAIT_INFO(svc, role_of(&i.status, IMS_IPSEC_ROLE_CUR, &after) == cur.id &&
+                       after.expires_at_ms > cur.expires_at_ms);
+    /* 600 s granted: cur lives until then plus 30 s. */
+    assert(after.expires_at_ms >= cur.installed_at_ms + 600000u);
+    s = seam_run(svc, (struct seam){ .op = SEAM_STATUS });
+    assert(s.offer[0] == '\0' && s.st.n_sets == 1 && s.st.state == IMS_IPSEC_ESTABLISHED);
+    assert(ims_service_registered(svc));
+    finish(svc, &esp);
+    printf("test_refresh_200_extends_lifetime_drops_offer: ok\n");
+}
+
+/*
+ * The refresh instant (TS 24.229 §5.1.1.4.1, on_success): half of a
+ * lifetime of 1200 s or less. 4 s granted: the refresh 2 s after the 200,
+ * the next 2 s after that one's (real time, a margin of 3x; under a
+ * sanitizer, only that refreshes happen).
+ */
+static void test_refresh_count_matches_policy(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm1, sm7, r1, r2;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, k_short, 2, &sm1, &sm7);
+    uint64_t t0 = test_now_ms(), t1, t2;
+
+    assert(peer_wait(&peer, "REGISTER", 7000, &r1) == 0);
+    t1 = test_now_ms();
+    assert(peer_wait(&peer, "REGISTER", 7000, &r2) == 0);
+    t2 = test_now_ms();
+    assert(r1.esp_set == sm7.esp_set && r2.esp_set == sm7.esp_set);
+    printf("  refreshes at +%llu ms, then +%llu ms\n", (unsigned long long)(t1 - t0),
+           (unsigned long long)(t2 - t1));
+    if (!SLOW_SANITIZER) {
+        /* t0 is read after the 200 was taken (registered seen): the first
+         * refresh at most 2 s after it; never early. */
+        assert(t1 - t0 <= 6000 && t1 - t0 >= 1500);
+        assert(t2 - t1 >= 1800 && t2 - t1 <= 6000);
+    }
+    finish(svc, &esp);
+    printf("test_refresh_count_matches_policy: ok\n");
+}
+
 static bool selected(const char *name)
 {
     const char *only = getenv("TEST_ONLY");
@@ -3562,6 +3741,10 @@ int main(void)
     RUN(test_egress_expired_and_too_big_refused);
     RUN(test_ipsec_change_notifies);
     RUN(test_seam_returns_when_worker_stops);
+    RUN(test_refresh_offers_new_params_keeps_port_us);
+    RUN(test_refresh_on_current_set);
+    RUN(test_refresh_200_extends_lifetime_drops_offer);
+    RUN(test_refresh_count_matches_policy);
     printf("ims_service_ipsec_test: OK\n");
     return 0;
 }

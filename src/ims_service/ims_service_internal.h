@@ -100,6 +100,12 @@ struct ims_svc_ipsec {
     ims_ipsec_set_id rsp_set;
     bool await_expiry;
     bool icv_on_register;
+    /* The Security-Verify of the authentication in progress (its 401's
+     * Security-Server, mirrored), and that of the last successful one,
+     * which the REGISTERs sent on its set carry (TS 24.229 §5.1.1.4.2,
+     * 24229a.txt:5403; §5.1.1.6.2, :5649). "" : none. */
+    char auth_verify[IMS_SECAGREE_HDR_MAX];
+    char last_verify[IMS_SECAGREE_HDR_MAX];
 
 #ifdef IMS_IPSEC_TESTING
     /* --- under svc->lock --- */
