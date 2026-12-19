@@ -571,6 +571,9 @@ struct sec_obs {
     int ended;
     struct ims_sip_result last;
     ims_sip_set_tag kill_in_callback;
+    /* Responses discarded for coming on the wrong set, and the last set. */
+    int wrong;
+    ims_sip_set_tag wrong_got;
 };
 
 static struct sec_obs g_sec;
@@ -622,8 +625,17 @@ static bool sec_alive(void *user, ims_sip_set_tag tag)
     return tag < 8 && !o->dead[tag];
 }
 
+static void sec_wrong_set(void *user, ims_sip_set_tag got)
+{
+    struct sec_obs *o = user;
+
+    o->wrong++;
+    o->wrong_got = got;
+}
+
 static const struct ims_sip_sec_ops SEC_OPS = {
-    .pick = sec_pick, .txn = sec_txn, .alive = sec_alive, .user = &g_sec,
+    .pick = sec_pick, .txn = sec_txn, .alive = sec_alive,
+    .wrong_set = sec_wrong_set, .user = &g_sec,
 };
 
 static void sec_answer_200(void *ud, struct ims_sip_uas *uas,
@@ -1095,6 +1107,67 @@ static void test_late_answer_and_ack_keep_their_set(void)
     printf("test_late_answer_and_ack_keep_their_set: ok\n");
 }
 
+/* A response sent while another request is dispatched goes on its own
+ * request's set, not the dispatched one's: the 487 of a plaintext INVITE,
+ * sent while its CANCEL (on set 3, the same branch) is received, stays
+ * plaintext; the CANCEL's 200 goes on set 3. */
+static void test_response_in_dispatch_matched_by_transaction(void)
+{
+    static const char sdp[] =
+        "v=0\r\no=- 1 1 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
+        "m=audio 50000 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\na=sendrecv\r\n";
+    const struct ims_call_hooks hooks = {
+        .changed = sec_call_changed, .alloc_id = sec_call_id,
+        .request_ended = sec_call_ended,
+    };
+    struct ims_call_identity id = {
+        .from = "<sip:+33600000001@ims.test>",
+        .contact = "<sip:208010123456789@10.60.0.2:5100>",
+        .realm = "ims.test", .local_ip = {10, 60, 0, 2}, .binding = 1,
+    };
+    struct ims_call_mgr *mgr = NULL;
+    char inv[2048], cancel[1024];
+    int before, r487, r200;
+
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    assert(ims_call_mgr_create(g_sec_eng, &hooks, &mgr) == 0);
+    ims_call_set_identity(mgr, &id);
+    snprintf(inv, sizeof(inv),
+             "INVITE sip:208010123456789@10.60.0.2:5062 SIP/2.0\r\n"
+             "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKmtcancel\r\n"
+             "Max-Forwards: 70\r\n"
+             "From: <sip:+33611223344@ims.test>;tag=mc9\r\n"
+             "To: <sip:+33600000001@ims.test>\r\n"
+             "Call-ID: mtcancel@ims.test\r\nCSeq: 1 INVITE\r\n"
+             "Contact: <sip:remote@10.60.0.1:5060>\r\n"
+             "Content-Type: application/sdp\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(sdp), sdp);
+    assert(sec_inject(inv, 5060, 5062, 0) == 0);
+    assert(g_sec.n >= 1);
+    for (int i = 0; i < g_sec.n; i++)
+        assert(g_sec.out[i].meta.tag == 0);
+    snprintf(cancel, sizeof(cancel),
+             "CANCEL sip:208010123456789@10.60.0.2:5062 SIP/2.0\r\n"
+             "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKmtcancel\r\n"
+             "Max-Forwards: 70\r\n"
+             "From: <sip:+33611223344@ims.test>;tag=mc9\r\n"
+             "To: <sip:+33600000001@ims.test>\r\n"
+             "Call-ID: mtcancel@ims.test\r\nCSeq: 1 CANCEL\r\n"
+             "Content-Length: 0\r\n\r\n");
+    before = g_sec.n;
+    assert(sec_inject(cancel, 5060, 5100, 3) == 0);
+    r487 = sec_find("SIP/2.0 487", before);
+    r200 = sec_find("SIP/2.0 200", before);
+    assert(r487 >= 0 && r200 >= 0);
+    assert(strstr(g_sec.out[r200].text, "CANCEL") && g_sec.out[r200].meta.tag == 3);
+    assert(g_sec.out[r487].meta.tag == 0);
+    ims_call_mgr_destroy(mgr);
+    sec_engine_end();
+    printf("test_response_in_dispatch_matched_by_transaction: ok\n");
+}
+
 /* Turning security on or off leaves the transactions running: the pending
  * request still gets its response. */
 static void test_set_security_keeps_transactions(void)
@@ -1127,6 +1200,93 @@ static void test_rx_plain_on_protected_port_refused(void)
     assert(g_sec.n == 1 && g_sec.out[0].meta.tag == 1);
     sec_engine_end();
     printf("test_rx_plain_on_protected_port_refused: ok\n");
+}
+
+
+/*
+ * The response to an authentication REGISTER is taken only on the set the
+ * REGISTER went on (33203.txt:1563: a message on the incorrect SA is
+ * discarded; :1573: SM12 on the new inbound SA): a 200 on another set is
+ * discarded and reported, the REGISTER still pending. Its set is in the
+ * result. Plaintext answers are the user's to filter (a failure response
+ * to an unprotected SM1, 33203.txt:1577). Any other response may come on
+ * another set (24229a.txt:7045).
+ */
+static void test_auth_response_only_on_its_set(void)
+{
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 1;
+    g_sec.auth = 2;
+    sec_request("REGISTER", true, NULL);
+    assert(g_sec.n == 1 && g_sec.out[0].meta.tag == 2);
+    /* On cur (the old set): discarded. */
+    sec_respond(0, 200, NULL, NULL, NULL, 1);
+    assert(g_sec.ended == 0 && g_sec.wrong == 1 && g_sec.wrong_got == 1);
+    /* On its own set: taken, the set in the result. */
+    sec_respond(0, 200, NULL, NULL, NULL, 2);
+    assert(g_sec.ended == 1 && g_sec.last.status == 200 && g_sec.last.set == 2);
+    /* A failure response on the old set (SM1 protected, 33203.txt:1577). */
+    sec_request("REGISTER", true, NULL);
+    sec_respond(g_sec.n - 1, 500, NULL, NULL, NULL, 1);
+    assert(g_sec.ended == 2 && g_sec.last.status == 500 && g_sec.last.set == 1);
+    /* A plaintext failure response: the engine takes it, set 0. */
+    sec_request("REGISTER", true, NULL);
+    sec_respond(g_sec.n - 1, 500, NULL, NULL, NULL, 0);
+    assert(g_sec.ended == 3 && g_sec.last.status == 500 && g_sec.last.set == 0);
+    /* Not an authentication REGISTER: another set is fine. */
+    sec_request("REGISTER", false, NULL);
+    assert(g_sec.out[g_sec.n - 1].meta.tag == 1);
+    sec_respond(g_sec.n - 1, 200, NULL, NULL, NULL, 2);
+    assert(g_sec.ended == 4 && g_sec.last.status == 200 && g_sec.last.set == 2);
+    assert(g_sec.wrong == 1);
+    sec_engine_end();
+    printf("test_auth_response_only_on_its_set: ok\n");
+}
+
+/* A response matches a pending REGISTER by its top Via branch and CSeq
+ * method, until its final response. */
+static void test_register_pending_matches_by_branch(void)
+{
+    char rsp[4200], other[4200];
+    ims_sip_set_tag tag = 99;
+    bool auth = true;
+    size_t n;
+    char *b;
+
+    sec_engine();
+    sec_request("REGISTER", false, NULL);
+    assert(g_sec.n == 1);
+    n = peer_build_response(g_sec.out[0].text, 200, "OK", NULL, NULL, NULL, 0, rsp,
+                            sizeof(rsp));
+    rsp[n] = '\0';
+    assert(ims_sip_engine_register_pending(g_sec_eng, (const uint8_t *)rsp, n, &tag,
+                                           &auth));
+    assert(tag == 0 && !auth);
+    /* Another branch: no match. */
+    memcpy(other, rsp, n + 1);
+    b = strstr(other, "branch=z9hG4bK");
+    assert(b);
+    b[14] = b[14] == 'x' ? 'y' : 'x';
+    assert(!ims_sip_engine_register_pending(g_sec_eng, (const uint8_t *)other, n, NULL,
+                                            NULL));
+    /* Another method on the same branch: no match. */
+    sec_request("MESSAGE", false, NULL);
+    n = peer_build_response(g_sec.out[g_sec.n - 1].text, 200, "OK", NULL, NULL, NULL, 0,
+                            other, sizeof(other));
+    other[n] = '\0';
+    assert(!ims_sip_engine_register_pending(g_sec_eng, (const uint8_t *)other, n, NULL,
+                                            NULL));
+    /* Answered: no longer pending. */
+    sec_respond(0, 401, NULL, NULL, NULL, 0);
+    assert(g_sec.ended == 1);
+    assert(!ims_sip_engine_register_pending(g_sec_eng, (const uint8_t *)rsp, strlen(rsp),
+                                            NULL, NULL));
+    /* Not SIP. */
+    assert(!ims_sip_engine_register_pending(g_sec_eng, (const uint8_t *)"xyz", 3, NULL,
+                                            NULL));
+    sec_engine_end();
+    printf("test_register_pending_matches_by_branch: ok\n");
 }
 
 /* A set that ends ends its transactions at once: no retransmission after,
@@ -1204,6 +1364,9 @@ int main(void)
     test_set_security_keeps_transactions();
     test_rx_plain_on_protected_port_refused();
     test_sweep_ends_transactions_of_dead_sets();
+    test_auth_response_only_on_its_set();
+    test_register_pending_matches_by_branch();
+    test_response_in_dispatch_matched_by_transaction();
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     /* No subscriber number anywhere: SMS never needs one. */

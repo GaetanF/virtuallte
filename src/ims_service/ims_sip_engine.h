@@ -93,11 +93,15 @@ typedef int (*ims_sip_engine_tx_cb)(const uint8_t *packet,
  *    0: plaintext.
  *  - txn: a transaction carrying `tag` (never 0) started (+1) or ended (-1).
  *  - alive: whether `tag` still names a set (ims_sip_engine_sec_sweep).
+ *  - wrong_set (optional): a 2xx to an authentication REGISTER came
+ *    protected on `got`, a set other than the one the REGISTER went on; the
+ *    engine discarded it (TS 33.203 §7.4, 33203.txt:1563, :1573).
  */
 struct ims_sip_sec_ops {
     ims_sip_set_tag (*pick)(void *user, bool auth_register);
     void (*txn)(void *user, ims_sip_set_tag tag, int delta);
     bool (*alive)(void *user, ims_sip_set_tag tag);
+    void (*wrong_set)(void *user, ims_sip_set_tag got);
     void *user;
 };
 
@@ -160,6 +164,9 @@ struct ims_sip_result {
     /* At least one transmission of the request left the UE (a datagram
      * held for the connection did not). */
     bool sent;
+    /* The security set the final response came protected on (its tag,
+     * ims_sip_engine_rx_inner); 0: plaintext, or no response. */
+    ims_sip_set_tag set;
 };
 
 /*
@@ -347,6 +354,17 @@ enum ims_sip_kind {
  * thread only. */
 enum ims_sip_kind ims_sip_engine_classify(struct ims_sip_engine *eng,
                                           const uint8_t *sip, size_t len);
+
+/*
+ * Whether a SIP response (UDP payload) answers one of the engine's REGISTER
+ * client transactions still awaiting its final response: the same top Via
+ * branch and CSeq method (RFC 3261 §17.1.3). *tag and *auth (either may be
+ * NULL): that transaction's set and whether it is an authentication
+ * REGISTER (0 and false for one sent in plaintext). Worker thread only.
+ */
+bool ims_sip_engine_register_pending(struct ims_sip_engine *eng,
+                                     const uint8_t *sip, size_t len,
+                                     ims_sip_set_tag *tag, bool *auth);
 
 /* Drive PJSIP timers (retransmissions, transaction timeouts). Returns the
  * delay in ms until the next timer, or -1 when none is scheduled. */

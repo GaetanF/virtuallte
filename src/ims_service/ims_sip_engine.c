@@ -263,6 +263,44 @@ static void sec_untrack(struct ims_sip_engine *eng, unsigned i)
     pj_grp_lock_dec_ref(t.lock);
 }
 
+/*
+ * Ahead of the transaction layer: the 2xx to an authentication REGISTER is
+ * taken only on the set that REGISTER went on, the new inbound SA of SM12
+ * (33203.txt:1573); on another set it is a message on the incorrect SA,
+ * discarded (33203.txt:1563). A failure response may come on the old set
+ * (SM1 protected) or the new one (the user authentication failure),
+ * 33203.txt:1577; any other response on any set (24229a.txt:7045). A
+ * plaintext one is the user's to rule on.
+ */
+static pj_bool_t sec_on_rx_response(pjsip_rx_data *rdata)
+{
+    struct ims_sip_engine *eng = g_engine;
+    const pjsip_via_hdr *via = rdata->msg_info.via;
+    const pjsip_cseq_hdr *cseq = rdata->msg_info.cseq;
+
+    if (!eng || !eng->in_rx || eng->rx_tag == 0 || !via || !cseq ||
+        cseq->method.id != PJSIP_REGISTER_METHOD ||
+        rdata->msg_info.msg->line.status.code / 100 != 2)
+        return PJ_FALSE;
+    for (unsigned i = 0; i < eng->n_sec; i++) {
+        const struct ims_sec_txn *t = &eng->sec[i];
+
+        if (t->tsx->role != PJSIP_ROLE_UAC || !t->auth_register ||
+            pj_strcmp(&t->tsx->branch, &via->branch_param) ||
+            t->tsx->method.id != PJSIP_REGISTER_METHOD)
+            continue;
+        if (t->tag == eng->rx_tag)
+            return PJ_FALSE;
+        LOG_DBG(IMS, "IMS SIP: %d to an authentication REGISTER on set %u, "
+                "sent on set %u: discarded",
+                rdata->msg_info.msg->line.status.code, eng->rx_tag, t->tag);
+        if (eng->sec_ops.wrong_set)
+            eng->sec_ops.wrong_set(eng->sec_ops.user, eng->rx_tag);
+        return PJ_TRUE;
+    }
+    return PJ_FALSE;
+}
+
 /* The transactions that terminated since: their end reported once. */
 static void sec_reap(struct ims_sip_engine *eng)
 {
@@ -304,6 +342,22 @@ static struct ims_sec_txn *sec_match(struct ims_sip_engine *eng,
     return NULL;
 }
 
+/* Whether the response `tdata` answers the request being received: the
+ * same top Via branch and CSeq method (RFC 3261 §17.2.3; a CANCEL shares
+ * its INVITE's branch, not its method). */
+static bool answers_rx(const struct ims_sip_engine *eng, const pjsip_tx_data *tdata)
+{
+    const pjsip_msg *req = eng->rx_rdata ? eng->rx_rdata->msg_info.msg : NULL;
+    const pjsip_via_hdr *via = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
+    const pjsip_cseq_hdr *cseq = PJSIP_MSG_CSEQ_HDR(tdata->msg);
+    const pjsip_via_hdr *rvia = eng->rx_rdata ? eng->rx_rdata->msg_info.via : NULL;
+
+    if (!req || req->type != PJSIP_REQUEST_MSG || !via || !cseq || !rvia)
+        return false;
+    return !pj_strcmp(&via->branch_param, &rvia->branch_param) &&
+           !pj_stricmp(&cseq->method.name, &req->line.req.method.name);
+}
+
 /*
  * The tag of a datagram the transport is about to send, assigned on its
  * first transmission and kept on its tx data for the others. -1: it must
@@ -340,7 +394,7 @@ static int sec_tag_of(struct ims_sip_engine *eng, pjsip_tx_data *tdata,
         t = sec_match(eng, tdata, PJSIP_ROLE_UAS);
         if (t) {
             *tag = t->tag;
-        } else if (eng->in_rx) {
+        } else if (eng->in_rx && answers_rx(eng, tdata)) {
             /* Answering the datagram being received: its set, and its
              * server transaction followed from now on. */
             pjsip_transaction *uas = pjsip_rdata_get_tsx(eng->rx_rdata);
@@ -351,6 +405,11 @@ static int sec_tag_of(struct ims_sip_engine *eng, pjsip_tx_data *tdata,
                 sec_track(eng, uas, *tag, false) != 0)
                 return -1;
         }
+        /* Otherwise a response to another request than the one being
+         * received: no set known for it, plaintext (which a protected
+         * service refuses). Not reached through ims_call today: the
+         * responses of an earlier server transaction reuse its last answer,
+         * whose tag is already set (the 487 sent on a CANCEL). */
     }
     tdata->mod_data[eng->sec_mod.id] = tag_word(*tag, *auth);
     return 0;
@@ -606,6 +665,7 @@ bool ims_sip_tsx_result(const struct ims_sip_engine *eng,
         res->outcome = IMS_SIP_OUTCOME_RESPONSE;
         res->status = msg->line.status.code;
         res->sent = true;
+        res->set = eng->in_rx ? eng->rx_tag : 0;
         view->msg = msg;
         return true;
     }
@@ -824,7 +884,9 @@ int ims_sip_engine_create(struct ims_sip_engine **out)
         goto fail;
     eng->sec_mod.name = pj_str((char *)"virtuallte-ims-sec");
     eng->sec_mod.id = -1;
-    eng->sec_mod.priority = PJSIP_MOD_PRIORITY_APPLICATION;
+    /* Before the transaction layer sees a response (sec_on_rx_response). */
+    eng->sec_mod.priority = PJSIP_MOD_PRIORITY_TSX_LAYER - 1;
+    eng->sec_mod.on_rx_response = &sec_on_rx_response;
     if (pjsip_endpt_register_module(eng->endpt, &eng->sec_mod) != PJ_SUCCESS)
         goto fail;
 
@@ -1336,6 +1398,60 @@ enum ims_sip_kind ims_sip_engine_classify(struct ims_sip_engine *eng,
     }
     pj_pool_release(pool);
     return kind;
+}
+
+bool ims_sip_engine_register_pending(struct ims_sip_engine *eng,
+                                     const uint8_t *sip, size_t len,
+                                     ims_sip_set_tag *tag, bool *auth)
+{
+    pjsip_parser_err_report err;
+    const pjsip_cseq_hdr *cseq;
+    const pjsip_via_hdr *via;
+    bool found = false;
+    pj_pool_t *pool;
+    pjsip_msg *msg;
+    char *buf;
+
+    if (tag)
+        *tag = 0;
+    if (auth)
+        *auth = false;
+    if (!eng || !eng->endpt || !sip || len == 0 || len >= PJSIP_MAX_PKT_LEN)
+        return false;
+    pool = pjsip_endpt_create_pool(eng->endpt, "ims-pend", 4000, 4000);
+    if (!pool)
+        return false;
+    buf = pj_pool_alloc(pool, len + 1);
+    memcpy(buf, sip, len);
+    buf[len] = '\0';
+    pj_list_init(&err);
+    msg = pjsip_parse_msg(pool, buf, len, &err);
+    cseq = msg ? PJSIP_MSG_CSEQ_HDR(msg) : NULL;
+    via = msg ? pjsip_msg_find_hdr(msg, PJSIP_H_VIA, NULL) : NULL;
+    if (msg && msg->type == PJSIP_RESPONSE_MSG && pj_list_empty(&err) && cseq &&
+        cseq->method.id == PJSIP_REGISTER_METHOD && via &&
+        via->branch_param.slen > 0) {
+        for (unsigned i = 0; i < IMS_SIP_MAX_UAC && !found; i++) {
+            const pjsip_transaction *tsx = eng->uac[i].tsx;
+            ims_sip_set_tag t;
+            bool a;
+
+            /* done: its final response delivered (Completed and on). */
+            if (!eng->uac[i].in_use || eng->uac[i].done || !tsx ||
+                tsx->method.id != PJSIP_REGISTER_METHOD ||
+                pj_strcmp(&tsx->branch, &via->branch_param))
+                continue;
+            found = true;
+            if (tag_read(tsx->mod_data[eng->sec_mod.id], &t, &a)) {
+                if (tag)
+                    *tag = t;
+                if (auth)
+                    *auth = a;
+            }
+        }
+    }
+    pj_pool_release(pool);
+    return found;
 }
 
 unsigned ims_sip_engine_sec_sweep(struct ims_sip_engine *eng)
