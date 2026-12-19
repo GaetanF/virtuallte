@@ -89,7 +89,7 @@ struct ims_sip_engine {
     bool in_rx;
     ims_sip_set_tag rx_tag;
     pjsip_rx_data *rx_rdata;
-    bool sweeping;
+    bool sweeping, sweep_again;
 };
 
 /*

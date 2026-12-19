@@ -59,8 +59,8 @@ struct ims_sip_tx_meta {
     /* A REGISTER answering a challenge (ims_sip_request.auth_register). */
     bool auth_register;
     bool is_response;
-    /* Responses: the port their top Via sends them to (RFC 3581's rport,
-     * else the sent-by port, else 5060: RFC 3261 §18.2.2); 0 for requests. */
+    /* Responses: the sent-by port of the request's top Via (5060 when it
+     * has none), never its rport; 0 for requests. */
     uint16_t via_port;
     /* Not SIP: a call's RTP or RTCP (ims_call), which no SA carries (the
      * SAs cover the SIP ports only, TS 33.203 §7.1); tag 0. */

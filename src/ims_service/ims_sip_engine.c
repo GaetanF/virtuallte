@@ -354,17 +354,18 @@ static int sec_tag_of(struct ims_sip_engine *eng, pjsip_tx_data *tdata,
     return 0;
 }
 
-/* The port a response goes to by its top Via (RFC 3261 §18.2.2 for UDP,
- * RFC 3581's rport first). `remote` cannot say it: the resolver always
- * answers with the P-CSCF's SIP port. */
+/* The sent-by port of a response's top Via, the request's (5060 when it
+ * has none, RFC 3261 §18.2.2): the port the P-CSCF named for its
+ * responses, port_ps on a protected request (TS 33.203 §7.1). Not rport,
+ * which PJSIP fills with the request's source port (RFC 3581), port_pc
+ * then; not `remote` either: the resolver always answers with the
+ * P-CSCF's SIP port. */
 static uint16_t response_via_port(const pjsip_tx_data *tdata)
 {
     const pjsip_via_hdr *via = pjsip_msg_find_hdr(tdata->msg, PJSIP_H_VIA, NULL);
 
     if (!via)
         return 0;
-    if (via->rport_param > 0)
-        return (uint16_t)via->rport_param;
     return via->sent_by.port > 0 ? (uint16_t)via->sent_by.port : 5060;
 }
 
@@ -1301,22 +1302,31 @@ unsigned ims_sip_engine_sec_sweep(struct ims_sip_engine *eng)
 {
     unsigned n = 0;
 
-    if (!eng || eng->sweeping || !eng->sec_ops.alive)
+    if (!eng || !eng->sec_ops.alive)
         return 0;
-    eng->sweeping = true;
-    /* Ending one may start others (on live sets): only those present now
-     * are looked at, the reap below removes the ended ones. */
-    for (unsigned i = 0, count = eng->n_sec; i < count && i < eng->n_sec; i++) {
-        pjsip_transaction *tsx = eng->sec[i].tsx;
-
-        if (tsx->state >= PJSIP_TSX_STATE_TERMINATED ||
-            eng->sec_ops.alive(eng->sec_ops.user, eng->sec[i].tag))
-            continue;
-        LOG_DBG(IMS, "IMS SIP %.*s ended: its security set is gone",
-                (int)tsx->method.name.slen, tsx->method.name.ptr);
-        pjsip_tsx_terminate(tsx, PJSIP_SC_REQUEST_TERMINATED);
-        n++;
+    if (eng->sweeping) {
+        /* From a callback of the sweep running (a set ended there): that
+         * sweep looks again once its pass is over. */
+        eng->sweep_again = true;
+        return 0;
     }
+    eng->sweeping = true;
+    do {
+        eng->sweep_again = false;
+        /* Ending one may start others: the reap below removes the ended
+         * ones, the table only grows meanwhile. */
+        for (unsigned i = 0; i < eng->n_sec && eng->sec_ops.alive; i++) {
+            pjsip_transaction *tsx = eng->sec[i].tsx;
+
+            if (tsx->state >= PJSIP_TSX_STATE_TERMINATED ||
+                eng->sec_ops.alive(eng->sec_ops.user, eng->sec[i].tag))
+                continue;
+            LOG_DBG(IMS, "IMS SIP %.*s ended: its security set is gone",
+                    (int)tsx->method.name.slen, tsx->method.name.ptr);
+            pjsip_tsx_terminate(tsx, PJSIP_SC_REQUEST_TERMINATED);
+            n++;
+        }
+    } while (eng->sweep_again);
     eng->sweeping = false;
     sec_reap(eng);
     return n;

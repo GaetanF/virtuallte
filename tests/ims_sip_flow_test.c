@@ -570,6 +570,7 @@ struct sec_obs {
     /* The engine's requests that ended, and how. */
     int ended;
     struct ims_sip_result last;
+    ims_sip_set_tag kill_in_callback;
 };
 
 static struct sec_obs g_sec;
@@ -641,6 +642,12 @@ static void sec_ended(void *ud, const struct ims_sip_result *res,
     (void)rsp;
     o->ended++;
     o->last = *res;
+    /* A set ended from within the callback of a sweep. */
+    if (o->kill_in_callback) {
+        o->dead[o->kill_in_callback] = true;
+        o->kill_in_callback = 0;
+        assert(ims_sip_engine_sec_sweep(g_sec_eng) == 0);
+    }
 }
 
 /* T1 50 ms, Timer F 2 s, T4 (Timer K) 50 ms: retransmissions and ends come
@@ -935,19 +942,28 @@ static void test_response_carries_request_tag_and_via_port(void)
     sec_engine();
     ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
     g_sec.cur = 1;
-    snprintf(msg, sizeof(msg), SEC_MESSAGE, 5555u, "rsp1", "rsp1");
-    assert(sec_inject(msg, 5555, 5100, 3) == 0);
+    /* Sent-by 5555 from source port 6666, with rport: the sent-by port. */
+    snprintf(msg, sizeof(msg), SEC_MESSAGE, 5555u, "rsp1;rport", "rsp1");
+    assert(sec_inject(msg, 6666, 5100, 3) == 0);
     assert(g_sec.n == 1 && strstr(g_sec.out[0].text, "SIP/2.0 200"));
     assert(g_sec.out[0].meta.tag == 3 && g_sec.out[0].meta.is_response);
     assert(g_sec.out[0].meta.via_port == 5555 && !g_sec.out[0].meta.auth_register);
     assert(g_sec.ref[3] == 1);
     /* The request again, from the current set: the same 200, on set 3. */
-    assert(sec_inject(msg, 5555, 5100, 1) == 0);
+    assert(sec_inject(msg, 6666, 5100, 1) == 0);
     assert(g_sec.n == 2 && g_sec.out[1].meta.tag == 3);
     assert(!strcmp(g_sec.out[1].text, g_sec.out[0].text));
-    /* A plaintext request: its response carries no tag. */
+    assert(strstr(g_sec.out[0].text, "rport=6666"));
+    /* A plaintext request: its response carries no tag; a Via with no
+     * port names 5060. */
     snprintf(msg, sizeof(msg), SEC_MESSAGE, 5060u, "rsp2", "rsp2");
-    assert(sec_inject(msg, 5060, 5062, 0) == 0);
+    {
+        char *port = strstr(msg, "10.60.0.1:5060");
+
+        assert(port);
+        memmove(port + 9, port + 14, strlen(port + 14) + 1);
+    }
+    assert(sec_inject(msg, 7000, 5062, 0) == 0);
     n = g_sec.n - 1;
     assert(g_sec.out[n].meta.tag == 0 && g_sec.out[n].meta.via_port == 5060);
     /* Timer J ends the server transaction. */
@@ -1135,6 +1151,21 @@ static void test_sweep_ends_transactions_of_dead_sets(void)
     for (int i = n; i < g_sec.n; i++)
         assert(g_sec.out[i].meta.tag == 2);
     assert(ims_sip_engine_pending(g_sec_eng) == 1);
+    sec_engine_end();
+
+    /* Set 2 ends from the callback of set 1's end: the sweep under way
+     * ends set 2's request too, though it looked at it already. */
+    sec_engine();
+    ims_sip_engine_set_security(g_sec_eng, 5100, &SEC_OPS);
+    g_sec.cur = 2;
+    sec_request("MESSAGE", false, NULL);
+    g_sec.cur = 1;
+    sec_request("MESSAGE", false, NULL);
+    g_sec.dead[1] = true;
+    g_sec.kill_in_callback = 2;
+    assert(ims_sip_engine_sec_sweep(g_sec_eng) == 2);
+    assert(g_sec.ended == 2 && ims_sip_engine_pending(g_sec_eng) == 0);
+    assert(g_sec.ref[1] == 0 && g_sec.ref[2] == 0);
     sec_engine_end();
     printf("test_sweep_ends_transactions_of_dead_sets: ok\n");
 }
