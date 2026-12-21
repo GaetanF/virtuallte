@@ -3969,6 +3969,71 @@ static void test_reaka_old_set_deleted_when_idle_after_first_on_new(void)
 /* A second re-authentication while the first's old set still retires: the
  * old set goes at its 401 (at most two sets; D-S3-3), cur and the new
  * temporary one held. */
+/*
+ * A second valid 401, to the re-authentication's answer (SM7, on the
+ * temporary set): the earlier temporary set deleted, a new one built from
+ * the same Security-Client (24229a.txt:5480) and the new Security-Server,
+ * the answer on it only (33203.txt:1569): uc -> the new port_ps, the new
+ * nonce, Security-Verify mirroring the new Security-Server. The peer holds
+ * two sets: it drops its side of cur to make room, so the set the answer
+ * goes on is seen.
+ */
+static void test_reaka_second_401_answer_on_new_temporary_set(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 600 },
+    };
+    struct reauth ra;
+    struct ims_ipsec_set_status first;
+    struct peer_msg ans;
+    struct ims_sec_local ue;
+    struct vec v3;
+    char v[1024], w[1024], extra[1024];
+    int set3;
+
+    reauth_start(&ra, &peer, &esp, rules, 4);
+    WAIT_INFO(ra.svc, i.status.n_sets == 2 &&
+                          role_of(&i.status, IMS_IPSEC_ROLE_NEXT, &first) != 0);
+    assert(ra.auth.esp_set >= 0 && ra.auth.esp_set != ra.sm7.esp_set &&
+           ra.auth.dst_port == 6203);
+    rearm(&peer, 0x22, SQN, false, SRV3, &v3);
+    hdr_of(&ra.auth, "Security-Client", v, sizeof(v));
+    ue = sc_local(v);
+    pthread_mutex_lock(&peer.lock);
+    esp_peer_remove(&esp, ra.sm7.esp_set);
+    set3 = esp_peer_install(&esp, peer.sec_suite, peer.sec_ck, peer.sec_ik, &ue,
+                            peer.sec_spi_pc, peer.sec_spi_ps, peer.sec_port_pc,
+                            peer.sec_port_ps);
+    peer.nonce_known = true;            /* the 401 below is the peer's */
+    pthread_mutex_unlock(&peer.lock);
+    assert(set3 >= 0 && set3 != ra.auth.esp_set);
+    snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\nSecurity-Server: %s\r\n",
+             v3.www, SRV3);
+    respond_on(&peer, &ra.auth, 401, "Unauthorized", extra, ra.auth.esp_set);
+    assert(peer_wait(&peer, "REGISTER", 2000, &ans) == 0);
+    assert(ans.esp_set == set3 && ans.dst_port == 6205);
+    hdr_of(&ans, "Authorization", w, sizeof(w));
+    assert(strstr(w, v3.nonce) && !empty_response(&ans));
+    hdr_of(&ans, "Security-Client", w, sizeof(w));
+    assert(!strcmp(v, w));
+    hdr_of(&ans, "Security-Verify", w, sizeof(w));
+    assert(!strcmp(w, SRV3));
+    assert(same_call_id(&ra.ref, &ans));
+    /* Its 200: the new set cur, the first temporary one gone. */
+    WAIT_INFO(ra.svc, role_of(&i.status, IMS_IPSEC_ROLE_CUR, NULL) != ra.old.id &&
+                          role_of(&i.status, IMS_IPSEC_ROLE_CUR, NULL) != first.id);
+    for (unsigned k = 0; k < ipinfo(ra.svc).status.n_sets; k++)
+        assert(ipinfo(ra.svc).status.sets[k].id != first.id);
+    assert(ims_service_registered(ra.svc) && peer_esp_plain_requests(&peer) == 0);
+    finish(ra.svc, &esp);
+    printf("test_reaka_second_401_answer_on_new_temporary_set: ok\n");
+}
+
 static void test_reaka_second_reauth_deletes_retiring_set(void)
 {
     static struct sip_peer peer;
@@ -4691,6 +4756,19 @@ static void bootstrap_after(const struct peer_msg *before, const struct peer_msg
  * on cur, a new Security-Client, the Security-Verify of the last
  * authentication; on its 200 every set removed.
  */
+/* Called under the service's lock at each publish: the sets gone while
+ * the state still counts its packets (a wipe; the worker's free publishes
+ * an empty status, totals zero). */
+static bool g_wiped_live;
+
+static void note_wiped_live(void *ud)
+{
+    const struct ims_ipsec_status *st = &((struct ims_service *)ud)->ipsec_info.status;
+
+    if (st->n_sets == 0 && st->totals.packets > 0)
+        __atomic_store_n(&g_wiped_live, true, __ATOMIC_SEQ_CST);
+}
+
 static void test_deregister_on_sa_then_deleted(void)
 {
     static struct sip_peer peer;
@@ -4702,7 +4780,13 @@ static void test_deregister_on_sa_then_deleted(void)
     char v[1024];
 
     assert(status_role(svc, IMS_IPSEC_ROLE_CUR, &cur) != 0);
+    __atomic_store_n(&g_wiped_live, false, __ATOMIC_SEQ_CST);
+    ims_service_set_notify_callback(svc, note_wiped_live, svc);
     ims_service_stop(svc);
+    ims_service_set_notify_callback(svc, NULL, NULL);
+    /* The sets went on the de-REGISTER's 200, before the worker freed
+     * its state. */
+    assert(__atomic_load_n(&g_wiped_live, __ATOMIC_SEQ_CST));
     assert(peer_wait(&peer, "REGISTER", 0, &d) == 0);
     assert(d.esp_set == sm7.esp_set && d.src_port == cur.port_uc && d.dst_port == P_PORT_PS);
     hdr_of(&d, "Expires", v, sizeof(v));
@@ -5193,6 +5277,7 @@ int main(void)
     RUN(test_reaka_accepts_changed_port_ps);
     RUN(test_reaka_old_set_deleted_when_idle_after_first_on_new);
     RUN(test_reaka_second_reauth_deletes_retiring_set);
+    RUN(test_reaka_second_401_answer_on_new_temporary_set);
     RUN(test_403_keeps_old_sa_set);
     RUN(test_temporary_set_expiry);
     RUN(test_mac_sqn_failure_over_old_sa);
