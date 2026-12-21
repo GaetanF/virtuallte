@@ -87,6 +87,8 @@ for obj in "$@"; do
             exit 1
         fi
     done
-    all="$all $seams"
+    for sym in $seams; do
+        case " $all " in *" $sym "*) ;; *) all="$all $sym" ;; esac
+    done
 done
 echo "PASS $0:$all in the test build $test_bin, none in $*"
