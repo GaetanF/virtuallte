@@ -3,6 +3,7 @@ the legacy --device path)."""
 
 import json
 import os
+import re
 import select
 import struct
 import subprocess
@@ -360,6 +361,92 @@ class Commands(CliTest):
         self.assertEqual((out, err, rc),
                          ("", "error: not_supported: not supported\n", 1))
 
+    def test_cli_ims_verbs(self):
+        st = {"enabled": True, "pdu_active": True, "registered": True,
+              "pcscf": "10.45.0.1", "impu": "sip:u@ims.test",
+              "registration_expires_in_s": 3599, "recovery_level": "none",
+              "aka": {"policy": "standard", "algorithm": "AKAv1-MD5",
+                      "v1_answers": 1, "learn_failures": 1,
+                      "learn_io_failures": 1, "challenge_retransmits": 0},
+              "aka_learned": "pending (not durable)",
+              "ipsec": {"mode": "required", "policy": "standard",
+                        "state": "failed", "reason": "spi-clash",
+                        "suite": "alg=null;ealg=aes-gcm-us", "n_sets": 0}}
+        sets = [{"id": 4, "role": "cur", "temporary": False,
+                 "suite": "alg=null;ealg=aes-gcm-us", "spi_uc": 1001,
+                 "spi_us": 1002, "spi_pc": 3000001, "spi_ps": 3000002,
+                 "port_uc": 6100, "port_us": 6101, "port_pc": 6200,
+                 "port_ps": 6201, "age_s": 12, "expires_in_s": 3618,
+                 "lifetime_s": 3630, "pending_txn": 1}]
+        ips = {"mode": "required", "state": "established", "reason": "none",
+               "sets": sets}
+        stats = {"mode": "required", "state": "established", "reason": "none",
+                 "sets": [{"id": 4, "role": "cur",
+                           "counters": {"packets": 9, "bytes": 4096}}],
+                 "rekeys": 2, "via_mismatch": 0,
+                 "rx": {"flushed_sip": 13, "flushed_esp": 14},
+                 "tx": {"refused_no_sa": 17},
+                 "totals": {"packets": 9}, "esp_errors": {"crypto_fail": 0}}
+        srv = self.server("ue1", {"ims status": st, "ims ipsec status": ips,
+                                  "ims ipsec stats": stats})
+        out, err, rc = self.vlte("ims", "status")
+        self.assertEqual((err, rc), ("", 0))
+        lines = out.splitlines()
+        for want in ("registered: yes", "pcscf: 10.45.0.1",
+                     "impu: sip:u@ims.test", "registration_expires_in_s: 3599",
+                     "aka: policy=standard algorithm=AKAv1-MD5 v1_answers=1 "
+                     "learn_failures=1 learn_io_failures=1 challenge_retransmits=0",
+                     "aka_learned: pending (not durable)",
+                     "ipsec: mode=required policy=standard state=failed "
+                     "reason=spi-clash suite=alg=null;ealg=aes-gcm-us n_sets=0",
+                     "  reason spi-clash: the P-CSCF's SPIs clash with SPIs "
+                     "already in use"):
+            self.assertIn(want, lines)
+        out, err, rc = self.vlte("ims", "ipsec", "status")
+        self.assertEqual((err, rc), ("", 0))
+        self.assertEqual(out.splitlines(), [
+            "ipsec: required, established (reason none)",
+            "set 4 cur: temporary=no suite=alg=null;ealg=aes-gcm-us "
+            "spi_uc=1001 spi_us=1002 spi_pc=3000001 spi_ps=3000002 "
+            "port_uc=6100 port_us=6101 port_pc=6200 port_ps=6201 age_s=12 "
+            "expires_in_s=3618 lifetime_s=3630 pending_txn=1"])
+        out, err, rc = self.vlte("ims", "ipsec", "stats")
+        self.assertEqual((err, rc), ("", 0))
+        lines = out.splitlines()
+        for want in ("ipsec: required, established (reason none)",
+                     "set 4 cur: packets=9 bytes=4096",
+                     "rekeys: 2", "via_mismatch: 0",
+                     "rx: flushed_sip=13 flushed_esp=14",
+                     "tx: refused_no_sa=17", "totals: packets=9",
+                     "esp_errors: crypto_fail=0"):
+            self.assertIn(want, lines)
+        out, err, rc = self.vlte("--json", "ims", "ipsec", "stats")
+        self.assertEqual(json.loads(out), stats)
+        self.assertEqual(srv.requests, ["ims status", "ims ipsec status",
+                                        "ims ipsec stats", "ims ipsec stats"])
+        out, err, rc = self.vlte("ims", "ipsec")
+        self.assertEqual(rc, 2)
+
+    def test_ims_not_supported_exit_1(self):
+        self.server("ue1", {"ims status": Err("not_supported", "IMS is not enabled")})
+        out, err, rc = self.vlte("ims", "status")
+        self.assertEqual((out, err, rc),
+                         ("", "error: not_supported: IMS is not enabled\n", 1))
+
+    def test_every_ipsec_reason_described(self):
+        """Each reason the IPsec module names (ims_ipsec.c) has a
+        description in the CLI, and the CLI describes no other."""
+        from vlte import cli
+        src = open(os.path.join(HERE, "..", "..", "src", "ims_service",
+                                "ims_ipsec.c")).read()
+        body = src[src.index("const char *ims_ipsec_reason_name"):]
+        body = body[:body.index("};")]
+        names = re.findall(r'\[IMS_IPSEC_R_\w+\] = "([^"]+)"', body)
+        self.assertEqual(len(names), 18)
+        self.assertEqual(sorted(cli.IPSEC_REASONS), sorted(names))
+        for name in names:
+            self.assertTrue(cli.IPSEC_REASONS[name].strip(), name)
+
     def test_error_exit_1(self):
         self.server("ue1", {"radio on": Err("busy", "busy")})
         out, err, rc = self.vlte("radio", "on")
@@ -557,6 +644,26 @@ class Streaming(CliTest):
         self.assertEqual(norm_time(out), "HH:MM:SS state radio on=no\n"
                                          "HH:MM:SS no calls\n"
                                          "HH:MM:SS sms received, index 4\n")
+
+    def test_monitor_ims_events(self):
+        evs = [{"event": "ims", "seq": 1, "data": {
+                    "type": "ims_registration", "registered": True,
+                    "recovery_level": "none", "pcscf": "10.45.0.1"}},
+               {"event": "ims", "seq": 2, "data": {"type": "aka_v1_only",
+                                                   "count": 2}},
+               {"event": "ims", "seq": 3, "data": {"type": "usim_state_io",
+                                                   "count": 1}},
+               {"event": "ims", "seq": 4, "data": {
+                    "type": "ipsec", "state": "failed", "reason": "spi-clash",
+                    "n_sets": 0, "rekeys": 1}}]
+        self.server("ue1", after={"subscribe": evs + [DROP]})
+        out, err, rc = self.vlte("monitor")
+        self.assertEqual(norm_time(out).splitlines(), [
+            "HH:MM:SS ims registered=yes recovery_level=none pcscf=10.45.0.1",
+            "HH:MM:SS ims aka_v1_only count=2",
+            "HH:MM:SS ims usim_state_io count=1",
+            "HH:MM:SS ims ipsec state=failed reason=spi-clash n_sets=0 rekeys=1"
+            " (the P-CSCF's SPIs clash with SPIs already in use)"])
 
     def test_voice_monitor_auto_answer(self):
         inc = {"id": 5, "state": "incoming", "direction": "mt", "number": NUM}

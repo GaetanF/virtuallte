@@ -137,6 +137,35 @@ def _flat(sections):
     return "; ".join(parts)
 
 
+# What each IMS IPsec reason (the daemon's names, src/ims_service/ims_ipsec.c)
+# means; the tests check that every reason has one.
+IPSEC_REASONS = {
+    "none": "no failure",
+    "no-server": "the 401 carries no Security-Server",
+    "bad-server": "the P-CSCF's Security-Server is malformed or unusable",
+    "no-common": "no algorithm in common with the P-CSCF",
+    "auth": "the AKA challenge could not be answered",
+    "rejected-494": "the P-CSCF refused the security agreement (494)",
+    "rejected-421": "the P-CSCF required an extension (421)",
+    "unprotected-ok": "a REGISTER was accepted without protection: refused",
+    "icv-on-register": "a protected answer to a REGISTER failed its integrity check",
+    "temp-expired": "the temporary set expired before the 200",
+    "no-port": "no protected port left to offer",
+    "rand-reused": "the challenge's RAND was already used by a set",
+    "retransmit": "a retransmitted 401 (same RAND), answered once",
+    "state-io": "the USIM state could not record the challenge",
+    "crypto": "the SA keys could not be derived or installed",
+    "sa-dead": "the set in use is gone",
+    "spi-clash": "the P-CSCF's SPIs clash with SPIs already in use",
+    "no-room": "two sets already held: no room for another",
+}
+
+
+def _reason_note(reason):
+    desc = IPSEC_REASONS.get(reason)
+    return " (%s)" % desc if desc and reason != "none" else ""
+
+
 def render_event(ev):
     stamp = time.strftime("%H:%M:%S ")
     kind, data = ev.get("event"), ev.get("data") or {}
@@ -146,6 +175,14 @@ def render_event(ev):
         return [stamp + "state " + _flat(data)]
     if kind == "sms":
         return [stamp + "sms received, index %s" % data.get("index")]
+    if kind == "ims":
+        rest = dict(data)
+        typ = rest.pop("type", "?")
+        words = " ".join("%s=%s" % (k, _value(v)) for k, v in rest.items())
+        if typ == "ims_registration":
+            return [stamp + "ims " + words]
+        return [stamp + "ims %s %s%s" % (typ, words,
+                                         _reason_note(rest.get("reason")))]
     return [stamp + json.dumps(ev, ensure_ascii=False)]
 
 
@@ -170,6 +207,43 @@ def render_stats(res):
 def cmd_stats(client, args):
     res = client.request("stats")
     return res, render_stats(res)
+
+
+def render_ims_status(res):
+    lines = ["%s: %s" % (k, _value(v)) for k, v in res.items()]
+    reason = (res.get("ipsec") or {}).get("reason")
+    if reason and reason != "none":
+        lines.append("  reason %s: %s" % (reason, IPSEC_REASONS.get(reason, "?")))
+    return lines
+
+
+def _ipsec_head(res):
+    reason = res.get("reason")
+    return "ipsec: %s, %s (reason %s)%s" % (res.get("mode"), res.get("state"),
+                                            reason, _reason_note(reason))
+
+
+def render_ipsec(res, stats):
+    lines = [_ipsec_head(res)]
+    for s in res.get("sets") or []:
+        body = dict(s.get("counters") or {}) if stats else {
+            k: v for k, v in s.items() if k not in ("id", "role")}
+        lines.append("set %s %s: %s" % (s.get("id"), s.get("role"), " ".join(
+            "%s=%s" % (k, _value(v)) for k, v in body.items())))
+    if stats:
+        lines.extend("%s: %s" % (k, _value(v)) for k, v in res.items()
+                     if k not in ("mode", "state", "reason", "sets"))
+    return lines
+
+
+def cmd_ims_status(client, args):
+    res = client.request("ims", "status")
+    return res, render_ims_status(res)
+
+
+def cmd_ims_ipsec(client, args):
+    res = client.request("ims", "ipsec", args.what)
+    return res, render_ipsec(res, args.what == "stats")
 
 
 def cmd_radio(client, args):
@@ -300,6 +374,8 @@ COMMANDS = {
     "sms read": cmd_sms_read,
     "sms delete": cmd_sms_delete,
     "sms send": cmd_sms_send,
+    "ims status": cmd_ims_status,
+    "ims ipsec": cmd_ims_ipsec,
 }
 
 
@@ -724,7 +800,13 @@ def build_parser():
     opt.add_argument("text", nargs="+",
                      help="message text, words joined by one space "
                      "(put -- before a text starting with '-')")
-    add(sub, "monitor", help="every event (state, calls, sms)")
+    ims = add(sub, "ims", help="IMS registration, AKA and IPsec")
+    isub = ims.add_subparsers(dest="sub", required=True, metavar="WHAT")
+    add(isub, "status", help="registration, P-CSCF, identity, AKA, IPsec summary")
+    opt = add(isub, "ipsec", help="IPsec security associations")
+    opt.add_argument("what", choices=["status", "stats"], metavar="status|stats",
+                     help="per-set parameters, or the counters")
+    add(sub, "monitor", help="every event (state, calls, sms, ims)")
     opt = add(sub, "shell", help="commands from stdin, events as they come")
     opt.add_argument("--auto-answer", action="store_true")
     add(sub, "audio", help="vlte-audio on the instance's audio socket "
