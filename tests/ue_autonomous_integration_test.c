@@ -1,5 +1,6 @@
 /* Scripted loopback gNB/core. All UE transitions are driven by RLS/NAS PDUs. */
 #include "../src/state_bridge/state_bridge.h"
+#include "../src/at/at_engine.h"
 #include "../src/ue_engine/ue_engine.h"
 #include "../src/ue_engine/ue_nas_decode.h"
 #include "../src/ue_engine/ue_nas_security.h"
@@ -5648,6 +5649,53 @@ static void expect_internet_untouched(const struct loopback *lb,
  * sent, past the return's spread too; the recovery levels never move; no
  * 5GSM procedure for the IMS session.
  */
+/* The bytes of `key`, raw or in hex (either case), nowhere in [p, p+n). */
+static void expect_key_absent(const void *p, size_t n, const uint8_t key[16])
+{
+    char hex[33];
+
+    assert(!memmem(p, n, key, 16));
+    for (int c = 0; c < 2; c++) {
+        for (int i = 0; i < 16; i++)
+            snprintf(hex + 2 * i, 3, c ? "%02X" : "%02x", key[i]);
+        assert(!memmem(p, n, hex, 32));
+    }
+}
+
+/*
+ * vlte ims status through the live bridge (S3-30): the IMS generation has
+ * moved since the start, the status reads registered with the identity and
+ * the binding's time left on the service's clock (at most what was
+ * granted), and no K or OPc of the subscriber is in either view.
+ */
+static void expect_ims_status_live(unsigned granted_s)
+{
+    static const uint8_t k[16] = {
+        0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,
+        0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff
+    };
+    static const uint8_t opc[16] = {
+        0x63,0xbf,0xa5,0x0e,0xe6,0x52,0x33,0x65,
+        0xff,0x14,0xc1,0xf4,0x5f,0x88,0x73,0x7d
+    };
+    struct at_ims_status st;
+    struct at_ims_ipsec ips;
+
+    assert(state_bridge_ims_generation() != 0);
+    assert(state_bridge_ims_status(&st, &ips) == 0);
+    printf("  ims status: registered %d, impu %s, expires in %llu s, level %s, "
+           "aka %s/%s, ipsec %s\n", (int)st.registered, st.impu,
+           (unsigned long long)st.expires_in_s, st.level, st.aka_policy, st.aka_alg,
+           st.ipsec_state);
+    assert(st.registered && st.pcscf_in_use && st.impu[0]);
+    assert(st.has_expiry && st.expires_in_s > 0 && st.expires_in_s <= granted_s);
+    assert(!strcmp(st.level, "none"));
+    expect_key_absent(&st, sizeof(st), k);
+    expect_key_absent(&st, sizeof(st), opc);
+    expect_key_absent(&ips, sizeof(ips), k);
+    expect_key_absent(&ips, sizeof(ips), opc);
+}
+
 static void test_short_radio_loss_keeps_ims_registration(void)
 {
     static struct sip_peer peer;
@@ -5659,6 +5707,7 @@ static void test_short_radio_loss_keeps_ims_registration(void)
 
     sc_start(&lb, &peer, 3600, NULL);
     assert(state_bridge_ims_registration(&gen0));
+    expect_ims_status_live(3600);
     assert(state_bridge_get_snapshot(&before) == 0);
     sc_lose(&lb, 500, &snap);
     assert(snap.ims_pdu_active &&

@@ -1578,6 +1578,28 @@ static uint32_t expect_call_list_ind(uint32_t *state0)
     return get_le32(info);
 }
 
+/* The control socket's IMS views (S3-30) through the AT port's real op
+ * table: the bridge's generation and its views, registered. */
+static void expect_ims_ops_forward(void)
+{
+    const struct at_ops *ops = at_port_ops();
+    struct at_ims_status st, bst;
+    struct at_ims_ipsec ips, bips;
+
+    assert(ops->ims_generation && ops->ims_status && ops->ims_ipsec);
+    assert(ops->ims_generation(NULL) == state_bridge_ims_generation());
+    assert(state_bridge_ims_generation() != 0);
+    assert(ops->ims_status(NULL, &st) == 0 && state_bridge_ims_status(&bst, &bips) == 0);
+    assert(ops->ims_ipsec(NULL, &ips) == 0);
+    assert(st.registered && bst.registered && st.impu[0] && !strcmp(st.impu, bst.impu));
+    assert(st.has_expiry && st.expires_in_s > 0 && st.expires_in_s <= 6000);
+    assert(ips.required == bips.required && !strcmp(ips.state, bips.state) &&
+           ips.n_sets == bips.n_sets);
+    printf("  ims ops through the AT port: generation %u, %s, expires in %llu s ok\n",
+           (unsigned)ops->ims_generation(NULL), st.impu,
+           (unsigned long long)st.expires_in_s);
+}
+
 /* Core turns every change of the IMS call list into exactly one CALL_LIST
  * indication, keeps it pending across a full response queue, and drops it
  * on MBIM reset. Uses a voice-enabled IMS service in place of the bridge's. */
@@ -1607,6 +1629,7 @@ static void test_voice_indications(void)
     drain_responses();
     set_ims_pdu_state(true);
     ims_accept_register();
+    expect_ims_ops_forward();
     g_core_ctx.voice_gen_seen = state_bridge_voice_generation();
 
     /* Nothing changed: nothing to send. */
