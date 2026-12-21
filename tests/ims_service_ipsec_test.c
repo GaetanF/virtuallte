@@ -6606,6 +6606,42 @@ static void test_inner_pcap_mode_0640(void)
     printf("test_inner_pcap_mode_0640: ok\n");
 }
 
+/* On the way in, recorded as ESP releases it: a MESSAGE that arrives on
+ * the temporary set (dropped there) is in the inner capture. */
+static void test_inner_pcap_records_message_dropped_on_temporary_set(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static struct pcap_rec r[32];
+    struct ims_service *svc;
+    struct seam s;
+    struct peer_msg m;
+    bool found = false;
+    int n;
+
+    pcap_dir();
+    snprintf(g_inner_path, sizeof(g_inner_path), "%s/inner.pcap", g_pcap_dir);
+    svc = start_on_set(&peer, &esp, k_accept, 2);
+    while (peer_wait(&peer, NULL, 200, &m) == 0)
+        ;
+    s = install(svc, &peer, 1, false);       /* a re-authentication's 401 */
+    assert(s.st.n_sets == 2);
+    peer_inject_on(&peer, peer.pcscf_ip, (const uint8_t *)k_message, strlen(k_message),
+                   0, 0, s.peer_set);
+    assert(peer_wait(&peer, "SIP/2.0", 400, &m) != 0);
+    assert(ipinfo(svc).status.wrong_set_dropped == 1);
+    finish(svc, &esp);
+    n = pcap_read(g_inner_path, r, 32);
+    assert(n > 0);
+    for (int i = 0; i < n && !found; i++)
+        for (size_t j = 0; j + 22 <= r[i].len && !found; j++)
+            found = !memcmp(r[i].b + j, "branch=z9hG4bKpeermsg1", 22);
+    assert(found);
+    pcap_dir_rm();
+    g_inner_path[0] = '\0';
+    printf("test_inner_pcap_records_message_dropped_on_temporary_set: ok\n");
+}
+
 /* What the service hands to the IMS PDU (what the bridge's main capture
  * writes, state_bridge.c bridge_ims_ip_uplink_cb) stays ESP with the inner
  * capture on: the inner one is a second view, never a change of the wire. */
@@ -7122,6 +7158,7 @@ int main(int argc, char **argv)
     RUN(test_inner_pcap_off_by_default);
     RUN(test_inner_pcap_plain_sip_both_directions);
     RUN(test_inner_pcap_mode_0640);
+    RUN(test_inner_pcap_records_message_dropped_on_temporary_set);
     RUN(test_main_pcap_still_esp);
     RUN(test_export_lines_match_sa);
     RUN(test_export_never_has_usim_key);

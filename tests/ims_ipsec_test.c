@@ -942,6 +942,45 @@ static bool udp_csum_ok(const uint8_t *pkt, size_t len)
     return sum == 0xffff;
 }
 
+static unsigned g_inner_seen;
+
+static void inner_count(void *ud, const uint8_t *ip_udp, size_t len)
+{
+    (void)ud;
+    (void)ip_udp;
+    assert(len > 28);
+    g_inner_seen++;
+}
+
+/* The inner observer sees what ESP protected, never a datagram ESP
+ * refused (here: no room for the ESP packet). */
+static void test_inner_observer_only_on_encap_success(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+    struct ims_ipsec_set_status s;
+    uint8_t pkt[1024], esp[2048];
+    size_t n, k;
+    ims_ipsec_set_id used;
+
+    register_set(ip, CBC, 1, CK1, IK1, 600, NOW0);
+    s = set_of(ip, IMS_IPSEC_ROLE_CUR);
+    g_inner_seen = 0;
+    ims_ipsec_set_inner_observer(ip, inner_count, NULL);
+    k = udp_pkt(pkt, sizeof(pkt), "MESSAGE sip:x SIP/2.0\r\n\r\n");
+    {
+        struct ims_ipsec_tx tx = { IMS_IPSEC_SEL_SET, s.id, false, 0 };
+
+        assert(ims_ipsec_protect(ip, &tx, pkt, k, esp, k, &n, &used, NOW0) ==
+               IMS_ESP_E_TOO_BIG);
+        assert(g_inner_seen == 0);
+        assert(ims_ipsec_protect(ip, &tx, pkt, k, esp, sizeof(esp), &n, &used, NOW0) ==
+               IMS_ESP_OK);
+        assert(g_inner_seen == 1);
+    }
+    ims_ipsec_destroy(ip);
+    printf("test_inner_observer_only_on_encap_success: ok\n");
+}
+
 static void test_response_ports_uc_to_ps_of_set(void)
 {
     struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
@@ -2522,6 +2561,7 @@ int main(void)
     test_new_requests_on_new_set_after_200();
     test_pending_transaction_stays_on_old_set();
     test_response_ports_uc_to_ps_of_set();
+    test_inner_observer_only_on_encap_success();
     test_via_mismatch_counted();
     test_stale_set_id_no_sa();
     test_subscribe_follows_set_rules();
