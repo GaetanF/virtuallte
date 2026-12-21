@@ -6949,8 +6949,20 @@ static void test_auth_register_cleared_with_the_attempt(void)
     printf("test_auth_register_cleared_with_the_attempt: ok\n");
 }
 
+/* The algorithm's name as the status prints it: each its own. */
+static void test_aka_alg_names(void)
+{
+    assert(!strcmp(ims_reg_aka_alg_name(IMS_REG_ALG_NONE), "none"));
+    assert(!strcmp(ims_reg_aka_alg_name(IMS_REG_ALG_DIGEST_MD5), "MD5"));
+    assert(!strcmp(ims_reg_aka_alg_name(IMS_REG_ALG_AKAV1), "AKAv1-MD5"));
+    assert(!strcmp(ims_reg_aka_alg_name(IMS_REG_ALG_AKAV2), "AKAv2-SHA-256"));
+    assert(!strcmp(ims_reg_aka_alg_name((enum ims_reg_aka_alg)(IMS_REG_ALG_AKAV2 + 1)), "?"));
+    printf("test_aka_alg_names: ok\n");
+}
+
 int main(void)
 {
+    test_aka_alg_names();
     test_sec_agree_headers_built();
     test_ims_sequence_order_install();
     test_sec_refused_not_accepted();

@@ -258,6 +258,22 @@ bool state_bridge_ims_enabled(void);
  * engine's. -ENODEV without a bridge or with IMS disabled. */
 int state_bridge_ims_recovery(const char **level, bool *has_next,
                               uint64_t *next_in_ms);
+/* `vlte ims ...` (S3-30): the generation of what the ims events carry
+ * (ims_service_generation; 0 without IMS), and the status and IPsec view
+ * (either may be NULL), named and with times left on the service's clock.
+ * Take the IMS service's lock only. -ENODEV without a bridge or with IMS
+ * disabled. No key, salt, CK/IK, K or OPc. */
+struct at_ims_status;
+struct at_ims_ipsec;
+struct ims_service_reg_info;
+struct ims_service_ipsec_info;
+uint32_t state_bridge_ims_generation(void);
+int state_bridge_ims_status(struct at_ims_status *st, struct at_ims_ipsec *ips);
+/* The view of two published snapshots at now_ms (the service's clock):
+ * what state_bridge_ims_status fills. Pure. */
+void state_bridge_ims_view(const struct ims_service_reg_info *ri,
+                           const struct ims_service_ipsec_info *ii, uint64_t now_ms,
+                           struct at_ims_status *st, struct at_ims_ipsec *ips);
 bool state_bridge_sms_enabled(void);
 
 /* IMS voice (MMTel). Errors as ims_service_call_*: -ENOTSUP voice off,

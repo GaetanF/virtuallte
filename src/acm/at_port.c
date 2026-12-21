@@ -223,6 +223,17 @@ static int op_ims_recovery(void *u, struct at_ims_recovery *out)
         snprintf(out->level, sizeof(out->level), "%s", level);
     return rc;
 }
+static uint32_t op_ims_generation(void *u) { (void)u; return state_bridge_ims_generation(); }
+static int op_ims_status(void *u, struct at_ims_status *out)
+{
+    (void)u;
+    return state_bridge_ims_status(out, NULL);
+}
+static int op_ims_ipsec(void *u, struct at_ims_ipsec *out)
+{
+    (void)u;
+    return state_bridge_ims_status(NULL, out);
+}
 static bool op_voice_enabled(void *u) { (void)u; return state_bridge_voice_enabled(); }
 static bool op_sms_enabled(void *u) { (void)u; return state_bridge_sms_enabled(); }
 static bool op_host_data_busy(void *u) { (void)u; return core_connect_pending(); }
@@ -310,6 +321,9 @@ static const struct at_ops g_ops = {
     .usim_info = op_usim_info,
     .usim_admin = op_usim_admin,
     .wake_stats = op_wake_stats,
+    .ims_generation = op_ims_generation,
+    .ims_status = op_ims_status,
+    .ims_ipsec = op_ims_ipsec,
 };
 
 const struct at_ops *at_port_ops(void)

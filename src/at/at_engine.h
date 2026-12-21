@@ -125,6 +125,72 @@ struct at_ims_recovery {
     uint64_t next_in_ms;
 };
 
+/*
+ * `vlte ims status` and `vlte ims ipsec status|stats` (S3-30), as the IMS
+ * service last published them, with their names and times left already
+ * worked out: never a key, a salt, CK/IK, K or OPc. Strings are "" when
+ * they do not apply.
+ */
+#define AT_IMS_URI_MAX 256
+struct at_ims_status {
+    bool registered;
+    bool pcscf_in_use;
+    uint8_t pcscf[4];                 /* the P-CSCF in use */
+    char impu[AT_IMS_URI_MAX];        /* the public identity registered */
+    bool has_expiry;
+    uint64_t expires_in_s;            /* the binding's time left */
+    char level[8];                    /* recovery level: none, N1..N4 */
+    bool has_next;
+    uint64_t next_in_ms;              /* the next attempt's time left */
+    char aka_policy[16];              /* standard, strict, lab-legacy */
+    char aka_alg[16];                 /* the last challenge's: none, AKAv1-MD5, ... */
+    unsigned akav1_answers, learn_failures, learn_io_failures, challenge_retransmits;
+    bool akav2_held;
+    bool ipsec_required;
+    char ipsec_policy[16];            /* standard, lab-compat */
+    char ipsec_state[16];             /* none, offered, temporary, established, failed */
+    char ipsec_reason[24];            /* the last refusal or failure, "none" */
+    char ipsec_suite[48];             /* the set in use's, "" without one */
+    unsigned ipsec_sets;
+};
+
+struct at_esp_counters {
+    uint64_t packets, bytes, icv_fail, replay, malformed, pad_err, nh_err,
+             port_mismatch, seq_exhausted, expired;
+};
+
+struct at_ims_ipsec_set {
+    uint32_t id;
+    char role[8];                     /* cur, next, old */
+    bool temporary;
+    char suite[48];
+    uint32_t spi_uc, spi_us, spi_pc, spi_ps;
+    uint16_t port_uc, port_us, port_pc, port_ps;
+    uint64_t age_s, expires_in_s, lifetime_s;
+    uint32_t pending_txn;
+    struct at_esp_counters c;         /* its four SAs together */
+};
+
+struct at_ims_ipsec {
+    bool required;
+    char state[16];
+    char reason[24];
+    unsigned n_sets;
+    struct at_ims_ipsec_set sets[2];
+    uint32_t rekeys, via_mismatch, wrong_set_dropped, no_sa, unknown_spi, txn_lost,
+             txn_stopped, challenge_retransmit;
+    /* received */
+    uint32_t esp_opened, esp_dropped, esp_without_sa, flushed_sip, flushed_esp,
+             rx_refused_unprotected, unprotected_ok;
+    /* not sent */
+    uint32_t tx_refused_no_sa, tx_refused_crypto, tx_refused_unprotected;
+    struct at_esp_counters totals;    /* every set, deleted ones included */
+    struct {
+        uint64_t unknown_spi, malformed, too_big, rng_fail, not_active, no_sa, expired,
+                 crypto_fail;
+    } esp_errors;
+};
+
 struct at_ops {
     void (*view)(void *user, struct at_modem_view *v);
     int (*set_radio)(void *user, bool on);
@@ -198,6 +264,13 @@ struct at_ops {
                       size_t cap);
     /* Reads counters only: never takes the engine lock nor wakes it. */
     int (*wake_stats)(void *user, struct at_wake_stats *out);
+    /* The IMS status (S3-30), the IMS service's own lock only: the
+     * generation of what the ims events carry (ims_service_generation),
+     * and the status: 0 and *out, or < 0 without an IMS service. NULL:
+     * not supported. */
+    uint32_t (*ims_generation)(void *user);
+    int (*ims_status)(void *user, struct at_ims_status *out);
+    int (*ims_ipsec)(void *user, struct at_ims_ipsec *out);
 };
 
 struct at_config {

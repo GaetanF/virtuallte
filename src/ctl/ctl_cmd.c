@@ -84,6 +84,21 @@ static struct {
     uint32_t state_gen;         /* reference generations */
     uint32_t calls_gen;
     uint32_t usim_gen;
+    uint32_t ims_gen;
+    /* What the last ims events carried (or would have, with nobody
+     * listening): the next ones are told against it. */
+    struct ims_ref {
+        bool known;
+        bool registered, pcscf_in_use;
+        uint8_t pcscf[4];
+        char level[8];
+        unsigned akav1, learn_io;
+        bool ipsec_known;
+        char state[16], reason[24];
+        unsigned n_sets;
+        bool temporary;
+        uint32_t rekeys;
+    } ims;
     uint8_t text_mr;            /* last TP-MR, as AT's text mode */
     unsigned nsms;              /* used slots in sms[] */
     struct sms_pending sms[SMS_PENDING_MAX];
@@ -839,12 +854,143 @@ static bool listened(void)
     return ctl_port_subscribers() > 0;
 }
 
+/* ---- ims events (S3-30) ----------------------------------------------------
+ * One family, "ims", coalesced by the IMS generation: each look compares
+ * what the service publishes now with what the last events carried, and
+ * tells each change once. A transition missed between two looks (an
+ * established set re-keyed and re-keyed again) shows in the counters
+ * (rekeys, the AKA counts) the events carry. */
+
+/* The largest ims reply: the ims status, its identity 6 bytes per byte at
+ * worst, the rest short names and numbers. */
+#define IMS_JSON_FIXED_MAX 3072
+_Static_assert(6 * (AT_IMS_URI_MAX + CTL_ID_MAX) + IMS_JSON_FIXED_MAX <= CTL_CMD_JSON_MAX,
+               "worst-case ims status does not fit CTL_CMD_JSON_MAX");
+
+static uint32_t ims_generation(void)
+{
+    return g.ops->ims_generation ? g.ops->ims_generation(g.user) : 0;
+}
+
+/* The IPsec event's state: negotiating while an offer or a temporary set
+ * waits, established (rekeyed: a new set in use since the last one told),
+ * failed, deleted once the sets went. */
+static const char *ipsec_event_state(const struct at_ims_ipsec *ips, bool temporary,
+                                     const struct ims_ref *ref)
+{
+    if (!strcmp(ips->state, "failed"))
+        return "failed";
+    if (!strcmp(ips->state, "offered") || !strcmp(ips->state, "temporary") || temporary)
+        return "negotiating";
+    if (!strcmp(ips->state, "established"))
+        return ref->ipsec_known && ips->rekeys != ref->rekeys ? "rekeyed" : "established";
+    return "deleted";
+}
+
+static void publish_ims_begin(struct jw *w, char *buf, size_t cap, const char *type)
+{
+    jw_init(w, buf, cap);
+    jw_obj(w, NULL);
+    jw_kstr(w, "event", "ims");
+    jw_kuint(w, "seq", g.seq + 1);
+    jw_obj(w, "data");
+    jw_kstr(w, "type", type);
+}
+
+static void publish_ims_end(struct jw *w)
+{
+    jw_obj_end(w);
+    jw_obj_end(w);
+    if (w->over) {
+        /* Unreachable within the static bound; no seq is consumed. */
+        LOG_ERR(CORE, "ctl: ims event exceeds %d bytes", CTL_CMD_JSON_MAX);
+        return;
+    }
+    g.seq++;
+    ctl_port_broadcast(w->b);
+}
+
+static void publish_ims_count(const char *type, unsigned count)
+{
+    char buf[256];
+    struct jw w;
+
+    publish_ims_begin(&w, buf, sizeof(buf), type);
+    jw_kuint(&w, "count", count);
+    publish_ims_end(&w);
+}
+
+/* Takes the IMS status as the references; publishes what changed when
+ * someone listens. */
+static void ims_events(bool publish)
+{
+    struct at_ims_status st;
+    struct at_ims_ipsec ips;
+    struct ims_ref *r = &g.ims;
+    bool temporary = false, reg_changed, ipsec_changed;
+    char buf[512];
+    struct jw w;
+
+    if (!g.ops->ims_status || !g.ops->ims_ipsec || g.ops->ims_status(g.user, &st) < 0 ||
+        g.ops->ims_ipsec(g.user, &ips) < 0)
+        return;
+    for (unsigned i = 0; i < ips.n_sets && i < 2; i++)
+        temporary |= ips.sets[i].temporary;
+    reg_changed = !r->known || r->registered != st.registered ||
+                  r->pcscf_in_use != st.pcscf_in_use ||
+                  (st.pcscf_in_use && memcmp(r->pcscf, st.pcscf, 4)) ||
+                  strncmp(r->level, st.level, sizeof(r->level));
+    if (publish && reg_changed) {
+        publish_ims_begin(&w, buf, sizeof(buf), "ims_registration");
+        jw_kbool(&w, "registered", st.registered);
+        jw_kfield(&w, "recovery_level", st.level);
+        if (st.pcscf_in_use)
+            jw_ip(&w, "pcscf", st.pcscf);
+        publish_ims_end(&w);
+    }
+    /* Counters: an event per change seen, with the count (several AKAv1
+     * answers between two looks are one event). */
+    if (publish && r->known && st.akav1_answers > r->akav1)
+        publish_ims_count("aka_v1_only", st.akav1_answers);
+    if (publish && r->known && st.learn_io_failures > r->learn_io)
+        publish_ims_count("usim_state_io", st.learn_io_failures);
+    ipsec_changed = ips.required &&
+                    (!r->ipsec_known || strncmp(r->state, ips.state, sizeof(r->state)) ||
+                     strncmp(r->reason, ips.reason, sizeof(r->reason)) ||
+                     r->n_sets != ips.n_sets || r->temporary != temporary ||
+                     r->rekeys != ips.rekeys);
+    if (publish && ipsec_changed) {
+        publish_ims_begin(&w, buf, sizeof(buf), "ipsec");
+        jw_kstr(&w, "state", ipsec_event_state(&ips, temporary, r));
+        jw_kfield(&w, "reason", ips.reason);
+        jw_kuint(&w, "n_sets", ips.n_sets);
+        jw_kuint(&w, "rekeys", ips.rekeys);
+        publish_ims_end(&w);
+    }
+    r->known = true;
+    r->registered = st.registered;
+    r->pcscf_in_use = st.pcscf_in_use;
+    memcpy(r->pcscf, st.pcscf, 4);
+    memcpy(r->level, st.level, sizeof(r->level));
+    r->akav1 = st.akav1_answers;
+    r->learn_io = st.learn_io_failures;
+    if (ips.required) {
+        r->ipsec_known = true;
+        memcpy(r->state, ips.state, sizeof(r->state));
+        memcpy(r->reason, ips.reason, sizeof(r->reason));
+        r->n_sets = ips.n_sets;
+        r->temporary = temporary;
+        r->rekeys = ips.rekeys;
+    }
+}
+
 /* Publishes what changed since the reference generations. With no current
  * subscriber nobody can receive an event: only the references move (and
  * no seq is consumed). */
 static void compare_generations(void)
 {
     uint32_t sg = state_generation(), cg = calls_generation(), ug = usim_generation();
+    uint32_t ig = ims_generation();
 
     if (sg != g.state_gen) {
         g.state_gen = sg;
@@ -860,6 +1006,10 @@ static void compare_generations(void)
         g.usim_gen = ug;
         if (listened())
             publish("usim", SEC_SIM);
+    }
+    if (ig != g.ims_gen) {
+        g.ims_gen = ig;
+        ims_events(listened());
     }
 }
 
@@ -1932,6 +2082,196 @@ static void cmd_usim(struct ctl_client *c, const char *id, const char *args)
     }
 }
 
+/* ---- ims (S3-30): status, IPsec status and counters ------------------------
+ * Read-only, from the IMS service's published snapshots: no key, salt,
+ * CK/IK, K or OPc reaches them. */
+
+/* The AKAv2 learning as the USIM state and the registration hold it: a
+ * learning whose write failed is "pending (not durable)", never reported
+ * as validated against the durable policy. */
+static const char *aka_learned(const struct at_ims_status *st)
+{
+    struct at_usim_info u;
+    bool have = g.ops->usim_info && g.ops->usim_info(g.user, &u) == 0;
+
+    if (have && u.learn_pending)
+        return "pending (not durable)";
+    if (st->akav2_held)
+        return "held (not durable)";
+    if (have && u.learned > 0)
+        return "durable";
+    return "none";
+}
+
+static void write_esp_counters(struct jw *w, const char *k, const struct at_esp_counters *c)
+{
+    jw_obj(w, k);
+    jw_ku64(w, "packets", c->packets);
+    jw_ku64(w, "bytes", c->bytes);
+    jw_ku64(w, "icv_fail", c->icv_fail);
+    jw_ku64(w, "replay", c->replay);
+    jw_ku64(w, "malformed", c->malformed);
+    jw_ku64(w, "pad_err", c->pad_err);
+    jw_ku64(w, "nh_err", c->nh_err);
+    jw_ku64(w, "port_mismatch", c->port_mismatch);
+    jw_ku64(w, "seq_exhausted", c->seq_exhausted);
+    jw_ku64(w, "expired", c->expired);
+    jw_obj_end(w);
+}
+
+static void ims_status_reply(struct ctl_client *c, const char *id,
+                             const struct at_ims_status *st)
+{
+    char buf[CTL_CMD_JSON_MAX];
+    struct modem md;
+    struct jw w;
+
+    read_modem(&md);
+    result_begin(&w, buf, sizeof(buf), id);
+    /* The status's ims section, unchanged... */
+    jw_kbool(&w, "enabled", call_op(g.ops->ims_enabled));
+    if (md.have_snap)
+        jw_kbool(&w, "pdu_active", md.s.ims_pdu_active);
+    jw_kbool(&w, "registered", call_op(g.ops->ims_registered));
+    /* ...and what only this verb says. */
+    if (st->pcscf_in_use)
+        jw_ip(&w, "pcscf", st->pcscf);
+    jw_kfield_opt(&w, "impu", st->impu);
+    if (st->has_expiry)
+        jw_ku64(&w, "registration_expires_in_s", st->expires_in_s);
+    jw_kfield(&w, "recovery_level", st->level);
+    if (st->has_next)
+        jw_ku64(&w, "next_attempt_in_ms", st->next_in_ms);
+    jw_obj(&w, "aka");
+    jw_kfield(&w, "policy", st->aka_policy);
+    jw_kfield(&w, "algorithm", st->aka_alg);
+    jw_kuint(&w, "v1_answers", st->akav1_answers);
+    jw_kuint(&w, "learn_failures", st->learn_failures);
+    jw_kuint(&w, "learn_io_failures", st->learn_io_failures);
+    jw_kuint(&w, "challenge_retransmits", st->challenge_retransmits);
+    jw_obj_end(&w);
+    jw_kstr(&w, "aka_learned", aka_learned(st));
+    jw_obj(&w, "ipsec");
+    jw_kstr(&w, "mode", st->ipsec_required ? "required" : "disabled");
+    jw_kfield(&w, "policy", st->ipsec_policy);
+    jw_kfield(&w, "state", st->ipsec_state);
+    jw_kfield(&w, "reason", st->ipsec_reason);
+    jw_kfield_opt(&w, "suite", st->ipsec_suite);
+    jw_kuint(&w, "n_sets", st->ipsec_sets);
+    jw_obj_end(&w);
+    reply_result(c, id, &w);
+}
+
+static void ims_ipsec_reply(struct ctl_client *c, const char *id,
+                            const struct at_ims_ipsec *ips, bool stats)
+{
+    char buf[CTL_CMD_JSON_MAX];
+    struct jw w;
+
+    result_begin(&w, buf, sizeof(buf), id);
+    jw_kstr(&w, "mode", ips->required ? "required" : "disabled");
+    jw_kfield(&w, "state", ips->state);
+    jw_kfield(&w, "reason", ips->reason);
+    jw_arr(&w, "sets");
+    for (unsigned i = 0; i < ips->n_sets && i < 2; i++) {
+        const struct at_ims_ipsec_set *s = &ips->sets[i];
+
+        jw_obj(&w, NULL);
+        jw_kuint(&w, "id", s->id);
+        jw_kfield(&w, "role", s->role);
+        if (stats) {
+            write_esp_counters(&w, "counters", &s->c);
+        } else {
+            jw_kbool(&w, "temporary", s->temporary);
+            jw_kfield(&w, "suite", s->suite);
+            jw_kuint(&w, "spi_uc", s->spi_uc);
+            jw_kuint(&w, "spi_us", s->spi_us);
+            jw_kuint(&w, "spi_pc", s->spi_pc);
+            jw_kuint(&w, "spi_ps", s->spi_ps);
+            jw_kuint(&w, "port_uc", s->port_uc);
+            jw_kuint(&w, "port_us", s->port_us);
+            jw_kuint(&w, "port_pc", s->port_pc);
+            jw_kuint(&w, "port_ps", s->port_ps);
+            jw_ku64(&w, "age_s", s->age_s);
+            jw_ku64(&w, "expires_in_s", s->expires_in_s);
+            jw_ku64(&w, "lifetime_s", s->lifetime_s);
+            jw_kuint(&w, "pending_txn", s->pending_txn);
+        }
+        jw_obj_end(&w);
+    }
+    jw_arr_end(&w);
+    if (stats) {
+        jw_kuint(&w, "rekeys", ips->rekeys);
+        jw_kuint(&w, "via_mismatch", ips->via_mismatch);
+        jw_kuint(&w, "wrong_set_dropped", ips->wrong_set_dropped);
+        jw_kuint(&w, "no_sa", ips->no_sa);
+        jw_kuint(&w, "unknown_spi", ips->unknown_spi);
+        jw_kuint(&w, "txn_lost", ips->txn_lost);
+        jw_kuint(&w, "txn_stopped", ips->txn_stopped);
+        jw_kuint(&w, "challenge_retransmit", ips->challenge_retransmit);
+        jw_obj(&w, "rx");
+        jw_kuint(&w, "esp_opened", ips->esp_opened);
+        jw_kuint(&w, "esp_dropped", ips->esp_dropped);
+        jw_kuint(&w, "esp_without_sa", ips->esp_without_sa);
+        jw_kuint(&w, "flushed_sip", ips->flushed_sip);
+        jw_kuint(&w, "flushed_esp", ips->flushed_esp);
+        jw_kuint(&w, "refused_unprotected", ips->rx_refused_unprotected);
+        jw_kuint(&w, "unprotected_ok", ips->unprotected_ok);
+        jw_obj_end(&w);
+        jw_obj(&w, "tx");
+        jw_kuint(&w, "refused_no_sa", ips->tx_refused_no_sa);
+        jw_kuint(&w, "refused_crypto", ips->tx_refused_crypto);
+        jw_kuint(&w, "refused_unprotected", ips->tx_refused_unprotected);
+        jw_obj_end(&w);
+        write_esp_counters(&w, "totals", &ips->totals);
+        jw_obj(&w, "esp_errors");
+        jw_ku64(&w, "unknown_spi", ips->esp_errors.unknown_spi);
+        jw_ku64(&w, "malformed", ips->esp_errors.malformed);
+        jw_ku64(&w, "too_big", ips->esp_errors.too_big);
+        jw_ku64(&w, "rng_fail", ips->esp_errors.rng_fail);
+        jw_ku64(&w, "not_active", ips->esp_errors.not_active);
+        jw_ku64(&w, "no_sa", ips->esp_errors.no_sa);
+        jw_ku64(&w, "expired", ips->esp_errors.expired);
+        jw_ku64(&w, "crypto_fail", ips->esp_errors.crypto_fail);
+        jw_obj_end(&w);
+    }
+    reply_result(c, id, &w);
+}
+
+/* ims status | ipsec status | ipsec stats */
+static void cmd_ims(struct ctl_client *c, const char *id, const char *args)
+{
+    char buf[CTL_LINE_MAX], *w[ARGS_MAX];
+    int n = split_args(args, buf, sizeof(buf), w, ARGS_MAX);
+    bool status = n == 1 && !strcmp(w[0], "status");
+    bool ipsec = n == 2 && !strcmp(w[0], "ipsec") &&
+                 (!strcmp(w[1], "status") || !strcmp(w[1], "stats"));
+
+    if (!status && !ipsec) {
+        reply_invalid(c, id, "usage: ims status|ipsec status|ipsec stats");
+        return;
+    }
+    if (!g.ops->ims_status || !g.ops->ims_ipsec) {
+        reply_error(c, id, "not_supported", "not supported");
+        return;
+    }
+    if (status) {
+        struct at_ims_status st;
+
+        if (g.ops->ims_status(g.user, &st) < 0)
+            reply_error(c, id, "not_supported", "IMS is not enabled");
+        else
+            ims_status_reply(c, id, &st);
+    } else {
+        struct at_ims_ipsec ips;
+
+        if (g.ops->ims_ipsec(g.user, &ips) < 0)
+            reply_error(c, id, "not_supported", "IMS is not enabled");
+        else
+            ims_ipsec_reply(c, id, &ips, !strcmp(w[1], "stats"));
+    }
+}
+
 static const struct {
     const char *verb;
     void (*fn)(struct ctl_client *c, const char *id, const char *args);
@@ -1943,6 +2283,7 @@ static const struct {
     { "sms", cmd_sms },
     { "diag", cmd_diag },
     { "usim", cmd_usim },
+    { "ims", cmd_ims },
 };
 
 void ctl_cmd_exec(struct ctl_client *c, const char *id, const char *line, void *user)
@@ -2013,6 +2354,8 @@ int ctl_cmd_init(const struct at_ops *ops, void *user, const char *instance)
     g.state_gen = state_generation();
     g.usim_gen = usim_generation();
     g.calls_gen = calls_generation();
+    g.ims_gen = ims_generation();
+    ims_events(false);
     return 0;
 }
 

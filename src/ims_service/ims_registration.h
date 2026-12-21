@@ -257,6 +257,8 @@ int ims_reg_select_challenge(const struct ims_sip_challenge *ch, int n,
                              enum ue_ims_aka_policy pol, bool akav2_learned,
                              const char **why);
 enum ims_reg_aka_alg ims_reg_challenge_alg(const struct ims_sip_challenge *c);
+/* "none", "MD5", "AKAv1-MD5", "AKAv2-SHA-256"; "?" for another value. */
+const char *ims_reg_aka_alg_name(enum ims_reg_aka_alg a);
 
 /* Why the last challenge was not answered with a response (OK: it was). */
 enum ims_reg_auth_fail {

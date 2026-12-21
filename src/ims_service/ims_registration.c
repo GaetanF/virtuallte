@@ -1283,6 +1283,16 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
     }
 }
 
+const char *ims_reg_aka_alg_name(enum ims_reg_aka_alg a)
+{
+    static const char *const N[] = {
+        [IMS_REG_ALG_NONE] = "none", [IMS_REG_ALG_DIGEST_MD5] = "MD5",
+        [IMS_REG_ALG_AKAV1] = "AKAv1-MD5", [IMS_REG_ALG_AKAV2] = "AKAv2-SHA-256",
+    };
+
+    return (unsigned)a < sizeof(N) / sizeof(N[0]) && N[a] ? N[a] : "?";
+}
+
 enum ims_reg_aka_alg ims_reg_challenge_alg(const struct ims_sip_challenge *c)
 {
     if (!c)

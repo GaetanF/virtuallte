@@ -881,8 +881,94 @@ static void test_bridge_refused_ignores_authentication_request(void)
     log_set_level(LOG_LVL_INFO);
 }
 
+#include "../src/at/at_engine.h"
+#include "../src/ims_service/ims_service.h"
+
+/* vlte ims (S3-30): the view of the IMS service's snapshots, named, with
+ * the times left on the service's clock; a key-free copy. */
+static void test_ims_view_names_and_times(void)
+{
+    struct ims_service_reg_info ri;
+    struct ims_service_ipsec_info ii;
+    struct at_ims_status st;
+    struct at_ims_ipsec ips;
+    const uint64_t now = 1000000;
+
+    memset(&ri, 0, sizeof(ri));
+    memset(&ii, 0, sizeof(ii));
+    ri.registered = true;
+    ri.pcscf_in_use = true;
+    memcpy(ri.pcscf_used, (uint8_t[]){10, 45, 0, 1}, 4);
+    snprintf(ri.impu, sizeof(ri.impu), "sip:u@ims.test");
+    ri.expires_at_ms = now + 3599500;
+    ri.levels.level = IMS_LEVEL_N2;
+    ri.next_attempt_ms = now + 1500;
+    ri.aka_policy = UE_IMS_AKA_POLICY_STRICT;
+    ri.aka_alg = IMS_REG_ALG_AKAV2;
+    ri.akav1_answers = 1;
+    ri.learn_failures = 2;
+    ri.learn_io_failures = 1;
+    ri.challenge_retransmits = 3;
+    ri.akav2_held = true;
+    ii.required = true;
+    ii.policy = UE_IMS_IPSEC_POLICY_LAB_COMPAT;
+    ii.status.state = IMS_IPSEC_ESTABLISHED;
+    ii.status.reason = IMS_IPSEC_R_SPI_CLASH;
+    ii.status.n_sets = 2;
+    ii.status.sets[0] = (struct ims_ipsec_set_status){
+        .id = 7, .role = IMS_IPSEC_ROLE_OLD, .suite = IMS_SEC_SUITE_AES_GCM_US,
+        .installed_at_ms = now - 600000, .expires_at_ms = now - 1 };
+    ii.status.sets[1] = (struct ims_ipsec_set_status){
+        .id = 8, .role = IMS_IPSEC_ROLE_CUR, .suite = IMS_SEC_SUITE_HMAC_SHA256_AES_CBC,
+        .spi_uc = 1, .spi_us = 2, .spi_pc = 3, .spi_ps = 4, .port_uc = 5, .port_us = 6,
+        .port_pc = 7, .port_ps = 8, .installed_at_ms = now - 12500,
+        .expires_at_ms = now + 3630000, .pending_txn = 2, .c = { .packets = 9 } };
+    ii.status.rekeys = 4;
+    ii.status.totals.bytes = 99;
+    ii.rx_flushed_sip = 5;
+    ii.rx_flushed_esp = 6;
+    ii.tx_refused_crypto = 7;
+    state_bridge_ims_view(&ri, &ii, now, &st, &ips);
+    CHECK(st.registered && st.pcscf_in_use && st.pcscf[3] == 1);
+    CHECK_STR(st.impu, "sip:u@ims.test");
+    CHECK(st.has_expiry && st.expires_in_s == 3599);
+    CHECK_STR(st.level, "N2");
+    CHECK(st.has_next && st.next_in_ms == 1500);
+    CHECK_STR(st.aka_policy, "strict");
+    CHECK_STR(st.aka_alg, "AKAv2-SHA-256");
+    CHECK(st.akav1_answers == 1 && st.learn_failures == 2 && st.learn_io_failures == 1 &&
+          st.challenge_retransmits == 3 && st.akav2_held);
+    CHECK(st.ipsec_required && st.ipsec_sets == 2);
+    CHECK_STR(st.ipsec_policy, "lab-compat");
+    CHECK_STR(st.ipsec_state, "established");
+    CHECK_STR(st.ipsec_reason, "spi-clash");
+    CHECK_STR(st.ipsec_suite, "alg=hmac-sha2-256-128;ealg=aes-cbc");   /* cur's */
+    CHECK(ips.required && ips.n_sets == 2 && ips.rekeys == 4 && ips.totals.bytes == 99);
+    CHECK_STR(ips.state, "established");
+    CHECK_STR(ips.reason, "spi-clash");
+    CHECK_STR(ips.sets[0].role, "old");
+    CHECK(ips.sets[0].expires_in_s == 0 && ips.sets[0].age_s == 600);
+    CHECK_STR(ips.sets[1].role, "cur");
+    CHECK_STR(ips.sets[1].suite, "alg=hmac-sha2-256-128;ealg=aes-cbc");
+    CHECK(ips.sets[1].id == 8 && ips.sets[1].spi_ps == 4 && ips.sets[1].port_ps == 8);
+    CHECK(ips.sets[1].age_s == 12 && ips.sets[1].expires_in_s == 3630 &&
+          ips.sets[1].lifetime_s == 3642 && ips.sets[1].pending_txn == 2 &&
+          ips.sets[1].c.packets == 9);
+    CHECK(ips.flushed_sip == 5 && ips.flushed_esp == 6 && ips.tx_refused_crypto == 7 &&
+          ips.challenge_retransmit == 3);
+    /* Not registered: no expiry; nothing planned. */
+    ri.registered = false;
+    ri.next_attempt_ms = 0;
+    state_bridge_ims_view(&ri, &ii, now, &st, NULL);
+    CHECK(!st.has_expiry && st.expires_in_s == 0 && !st.has_next);
+    /* Without a bridge: no IMS status. */
+    CHECK(state_bridge_ims_status(&st, &ips) == -ENODEV);
+    CHECK(state_bridge_ims_generation() == 0);
+}
+
 int main(void)
 {
+    RUN(test_ims_view_names_and_times);
     RUN(test_bridge_refused_ignores_authentication_request);
     RUN(test_bridge_no_registration_never_provisioned);
     RUN(test_bridge_no_registration_lost);

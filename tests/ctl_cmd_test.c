@@ -195,6 +195,12 @@ static struct {
     int usim_rc;                    /* returned by usim_admin */
     const char *usim_why;
     int usim_calls; enum at_usim_op usim_op; char usim_arg[160]; bool usim_arg_null;
+    /* the IMS status (S3-30; ims_rc != 0: the ops report none) */
+    uint32_t ims_gen;
+    int ims_rc;
+    struct at_ims_status ims;
+    struct at_ims_ipsec ips;
+    int ims_calls;
 } m;
 
 static void f_view(void *u, struct at_modem_view *v) { (void)u; *v = m.v; }
@@ -270,6 +276,24 @@ static int f_usim_admin(void *u, enum at_usim_op op, const char *arg, char *why,
     snprintf(m.usim_arg, sizeof(m.usim_arg), "%s", arg ? arg : "");
     snprintf(why, cap, "%s", m.usim_why ? m.usim_why : "");
     return m.usim_rc;
+}
+
+static uint32_t f_ims_gen(void *u) { (void)u; return m.ims_gen; }
+static int f_ims_status(void *u, struct at_ims_status *out)
+{
+    (void)u;
+    m.ims_calls++;
+    if (m.ims_rc == 0)
+        *out = m.ims;
+    return m.ims_rc;
+}
+static int f_ims_ipsec(void *u, struct at_ims_ipsec *out)
+{
+    (void)u;
+    m.ims_calls++;
+    if (m.ims_rc == 0)
+        *out = m.ips;
+    return m.ims_rc;
 }
 
 static int f_set_radio(void *u, bool on) { (void)u; m.radio_calls++; m.radio_on_arg = on; return m.rc; }
@@ -433,6 +457,9 @@ static const struct at_ops ops = {
     .usim_info = f_usim_info,
     .usim_admin = f_usim_admin,
     .wake_stats = f_wake_stats,
+    .ims_generation = f_ims_gen,
+    .ims_status = f_ims_status,
+    .ims_ipsec = f_ims_ipsec,
 };
 
 #define SET(dst, s) snprintf((dst), sizeof(dst), "%s", (s))
@@ -484,6 +511,36 @@ static void known_modem(void)
     SET(m.calls[0].number, "+33611223344");
     m.calls_gen = 7;
     m.state_gen = 40;
+
+    /* Registered over one IPsec set. */
+    m.ims_gen = 3;
+    m.ims.registered = true;
+    m.ims.pcscf_in_use = true;
+    memcpy(m.ims.pcscf, (uint8_t[]){10, 45, 0, 1}, 4);
+    SET(m.ims.impu, "sip:001010000000001@ims.mnc001.mcc001.3gppnetwork.org");
+    m.ims.has_expiry = true;
+    m.ims.expires_in_s = 3599;
+    SET(m.ims.level, "none");
+    SET(m.ims.aka_policy, "standard");
+    SET(m.ims.aka_alg, "AKAv1-MD5");
+    m.ims.akav1_answers = 1;
+    m.ims.ipsec_required = true;
+    SET(m.ims.ipsec_policy, "standard");
+    SET(m.ims.ipsec_state, "established");
+    SET(m.ims.ipsec_reason, "none");
+    SET(m.ims.ipsec_suite, "alg=null;ealg=aes-gcm-us");
+    m.ims.ipsec_sets = 1;
+    m.ips.required = true;
+    SET(m.ips.state, "established");
+    SET(m.ips.reason, "none");
+    m.ips.n_sets = 1;
+    m.ips.sets[0] = (struct at_ims_ipsec_set){
+        .id = 4, .temporary = false, .spi_uc = 1001, .spi_us = 1002, .spi_pc = 3000001,
+        .spi_ps = 3000002, .port_uc = 6100, .port_us = 6101, .port_pc = 6200,
+        .port_ps = 6201, .age_s = 12, .expires_in_s = 3618, .lifetime_s = 3630,
+        .pending_txn = 1, .c = { .packets = 9, .bytes = 4096 } };
+    SET(m.ips.sets[0].role, "cur");
+    SET(m.ips.sets[0].suite, "alg=null;ealg=aes-gcm-us");
 }
 
 static void reset(void)
@@ -2199,10 +2256,403 @@ static void test_sms_send_slots_full(void)
     assert(m.cancel_calls == 1);
 }
 
+/* ---- vlte ims (S3-30) --------------------------------------------------- */
+
+#define IMS_STATUS_BODY                                                       \
+    "\"enabled\":true,\"pdu_active\":true,\"registered\":true,"              \
+    "\"pcscf\":\"10.45.0.1\","                                                \
+    "\"impu\":\"sip:001010000000001@ims.mnc001.mcc001.3gppnetwork.org\","     \
+    "\"registration_expires_in_s\":3599,\"recovery_level\":\"none\","        \
+    "\"aka\":{\"policy\":\"standard\",\"algorithm\":\"AKAv1-MD5\","          \
+    "\"v1_answers\":1,\"learn_failures\":0,\"learn_io_failures\":0,"         \
+    "\"challenge_retransmits\":0},\"aka_learned\":\"none\","                  \
+    "\"ipsec\":{\"mode\":\"required\",\"policy\":\"standard\","              \
+    "\"state\":\"established\",\"reason\":\"none\","                          \
+    "\"suite\":\"alg=null;ealg=aes-gcm-us\",\"n_sets\":1}"
+
+/* vlte ims status: the status's ims section, then the P-CSCF in use, the
+ * public identity, the binding's time left, the recovery level, the AKA
+ * policy, algorithm and counters, the AKAv2 learning and the IPsec
+ * summary. */
+static void test_ims_status_fields(void)
+{
+    reset();
+    EXPECT_EQ(exec(0, "1", "ims status"),
+              "{\"id\":\"1\",\"ok\":true,\"result\":{" IMS_STATUS_BODY "}}");
+    /* Not registered: no P-CSCF, no expiry; a next attempt planned. */
+    m.ims_registered = m.ims.registered = m.ims.pcscf_in_use = m.ims.has_expiry = false;
+    m.ims.has_next = true;
+    m.ims.next_in_ms = 1500;
+    SET(m.ims.level, "N2");
+    EXPECT_HAS(exec(0, "2", "ims status"),
+               "\"registered\":false,"
+               "\"impu\":\"sip:001010000000001@ims.mnc001.mcc001.3gppnetwork.org\","
+               "\"recovery_level\":\"N2\",\"next_attempt_in_ms\":1500,\"aka\":");
+    /* The status's ims section is unchanged (additive). */
+    EXPECT_HAS(exec(0, "3", "status"),
+               "\"ims\":{\"enabled\":true,\"pdu_active\":true,\"registered\":false},");
+}
+
+/* The AKAv2 learning: pending in the USIM state (its write failed) is
+ * never reported as durable; held by this instance alone; durable. */
+static void test_ims_status_aka_learned(void)
+{
+    reset();
+    usim_known();               /* learned 1, nothing pending */
+    EXPECT_HAS(exec(0, "1", "ims status"), "\"aka_learned\":\"durable\"");
+    m.usim.learn_pending = true;
+    m.ims.learn_failures = m.ims.learn_io_failures = 1;
+    EXPECT_HAS(exec(0, "2", "ims status"),
+               "\"learn_failures\":1,\"learn_io_failures\":1,\"challenge_retransmits\":0},"
+               "\"aka_learned\":\"pending (not durable)\"");
+    m.usim.learn_pending = false;
+    m.ims.akav2_held = true;
+    EXPECT_HAS(exec(0, "3", "ims status"), "\"aka_learned\":\"held (not durable)\"");
+    m.ims.akav2_held = false;
+    m.usim_open = false;
+    EXPECT_HAS(exec(0, "4", "ims status"), "\"aka_learned\":\"none\"");
+}
+
+/* vlte ims ipsec status during a re-key: two sets, each with its role,
+ * SPIs, ports, age, time left, lifetime and pending transactions. */
+static void test_ipsec_status_per_set_two_sets(void)
+{
+    reset();
+    m.ips.n_sets = 2;
+    m.ips.sets[1] = (struct at_ims_ipsec_set){
+        .id = 5, .temporary = true, .spi_uc = 1011, .spi_us = 1012, .spi_pc = 3000003,
+        .spi_ps = 3000004, .port_uc = 6102, .port_us = 6101, .port_pc = 6202,
+        .port_ps = 6203, .age_s = 0, .expires_in_s = 240, .lifetime_s = 240,
+        .pending_txn = 1 };
+    SET(m.ips.sets[1].role, "next");
+    SET(m.ips.sets[1].suite, "alg=null;ealg=aes-gcm-us");
+    EXPECT_EQ(exec(0, "1", "ims ipsec status"),
+              "{\"id\":\"1\",\"ok\":true,\"result\":{\"mode\":\"required\","
+              "\"state\":\"established\",\"reason\":\"none\",\"sets\":["
+              "{\"id\":4,\"role\":\"cur\",\"temporary\":false,"
+              "\"suite\":\"alg=null;ealg=aes-gcm-us\",\"spi_uc\":1001,\"spi_us\":1002,"
+              "\"spi_pc\":3000001,\"spi_ps\":3000002,\"port_uc\":6100,\"port_us\":6101,"
+              "\"port_pc\":6200,\"port_ps\":6201,\"age_s\":12,\"expires_in_s\":3618,"
+              "\"lifetime_s\":3630,\"pending_txn\":1},"
+              "{\"id\":5,\"role\":\"next\",\"temporary\":true,"
+              "\"suite\":\"alg=null;ealg=aes-gcm-us\",\"spi_uc\":1011,\"spi_us\":1012,"
+              "\"spi_pc\":3000003,\"spi_ps\":3000004,\"port_uc\":6102,\"port_us\":6101,"
+              "\"port_pc\":6202,\"port_ps\":6203,\"age_s\":0,\"expires_in_s\":240,"
+              "\"lifetime_s\":240,\"pending_txn\":1}]}}");
+}
+
+/* vlte ims ipsec stats: the per-set and total counters, the re-keys, the
+ * mismatches, the refusals both ways and the challenge retransmissions;
+ * flushed SIP and ESP apart. */
+static void test_ims_ipsec_stats_fields(void)
+{
+    reset();
+    m.ips.rekeys = 2;
+    m.ips.via_mismatch = 3;
+    m.ips.wrong_set_dropped = 4;
+    m.ips.no_sa = 5;
+    m.ips.unknown_spi = 6;
+    m.ips.txn_lost = 7;
+    m.ips.txn_stopped = 8;
+    m.ips.challenge_retransmit = 9;
+    m.ips.esp_opened = 10;
+    m.ips.esp_dropped = 11;
+    m.ips.esp_without_sa = 12;
+    m.ips.flushed_sip = 13;
+    m.ips.flushed_esp = 14;
+    m.ips.rx_refused_unprotected = 15;
+    m.ips.unprotected_ok = 16;
+    m.ips.tx_refused_no_sa = 17;
+    m.ips.tx_refused_crypto = 18;
+    m.ips.tx_refused_unprotected = 19;
+    m.ips.totals = (struct at_esp_counters){ 20, 21, 22, 23, 24, 25, 26, 27, 28, 29 };
+    m.ips.esp_errors.unknown_spi = 30;
+    m.ips.esp_errors.malformed = 31;
+    m.ips.esp_errors.too_big = 32;
+    m.ips.esp_errors.rng_fail = 33;
+    m.ips.esp_errors.not_active = 34;
+    m.ips.esp_errors.no_sa = 35;
+    m.ips.esp_errors.expired = 36;
+    m.ips.esp_errors.crypto_fail = 4294967296ULL + 37;
+    EXPECT_EQ(exec(0, "1", "ims ipsec stats"),
+              "{\"id\":\"1\",\"ok\":true,\"result\":{\"mode\":\"required\","
+              "\"state\":\"established\",\"reason\":\"none\",\"sets\":["
+              "{\"id\":4,\"role\":\"cur\",\"counters\":{\"packets\":9,\"bytes\":4096,"
+              "\"icv_fail\":0,\"replay\":0,\"malformed\":0,\"pad_err\":0,\"nh_err\":0,"
+              "\"port_mismatch\":0,\"seq_exhausted\":0,\"expired\":0}}],"
+              "\"rekeys\":2,\"via_mismatch\":3,\"wrong_set_dropped\":4,\"no_sa\":5,"
+              "\"unknown_spi\":6,\"txn_lost\":7,\"txn_stopped\":8,"
+              "\"challenge_retransmit\":9,"
+              "\"rx\":{\"esp_opened\":10,\"esp_dropped\":11,\"esp_without_sa\":12,"
+              "\"flushed_sip\":13,\"flushed_esp\":14,\"refused_unprotected\":15,"
+              "\"unprotected_ok\":16},"
+              "\"tx\":{\"refused_no_sa\":17,\"refused_crypto\":18,"
+              "\"refused_unprotected\":19},"
+              "\"totals\":{\"packets\":20,\"bytes\":21,\"icv_fail\":22,\"replay\":23,"
+              "\"malformed\":24,\"pad_err\":25,\"nh_err\":26,\"port_mismatch\":27,"
+              "\"seq_exhausted\":28,\"expired\":29},"
+              "\"esp_errors\":{\"unknown_spi\":30,\"malformed\":31,\"too_big\":32,"
+              "\"rng_fail\":33,\"not_active\":34,\"no_sa\":35,\"expired\":36,"
+              "\"crypto_fail\":4294967333}}}");
+}
+
+/* The verb's words, and IMS off or the ops missing. */
+static void test_ims_verb_errors(void)
+{
+    static const char *const bad[] = {
+        "ims", "ims foo", "ims ipsec", "ims ipsec foo", "ims status x",
+        "ims ipsec status x", "ims  status",
+    };
+    struct at_ops none = ops;
+
+    reset();
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        EXPECT_HAS(exec(0, "1", bad[i]), "\"code\":\"invalid\"");
+    m.ims_rc = -ENODEV;
+    EXPECT_HAS(exec(0, "2", "ims status"), "\"code\":\"not_supported\"");
+    EXPECT_HAS(exec(0, "3", "ims ipsec stats"), "\"code\":\"not_supported\"");
+    none.ims_status = NULL;
+    none.ims_ipsec = NULL;
+    none.ims_generation = NULL;
+    assert(ctl_cmd_init(&none, NULL, "ue1") == 0);
+    EXPECT_HAS(exec(0, "4", "ims status"), "\"code\":\"not_supported\"");
+    assert(ctl_cmd_init(&ops, NULL, "ue1") == 0);
+}
+
+/*
+ * The ims events, one family coalesced by the IMS generation: the
+ * registration (registered, recovery level, P-CSCF), the AKAv1 answers and
+ * the USIM state write failures with their counts, and the IPsec state:
+ * negotiating, established, rekeyed, failed, deleted. Nothing while the
+ * generation stands still.
+ */
+static void test_ims_event_on_state_change(void)
+{
+    reset();
+    exec(0, "s", "subscribe");
+    ctl_cmd_tick();
+    assert(count_events(0) == 0);
+    /* Values change without the generation: no look, no event. */
+    m.ims.registered = false;
+    ctl_cmd_tick();
+    assert(count_events(0) == 0);
+
+    /* The registration lost, the level N1. */
+    SET(m.ims.level, "N1");
+    m.ims.pcscf_in_use = false;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    ctl_cmd_tick();
+    assert(count_events(0) == 1);
+    EXPECT_EQ(nth_event(0, 0),
+              "{\"event\":\"ims\",\"seq\":1,\"data\":{\"type\":\"ims_registration\","
+              "\"registered\":false,\"recovery_level\":\"N1\"}}");
+
+    /* Registered again with an AKAv1 answer and a new temporary set. */
+    m.ims.registered = m.ims.pcscf_in_use = true;
+    SET(m.ims.level, "none");
+    m.ims.akav1_answers = 2;
+    m.ips.n_sets = 2;
+    m.ips.sets[1] = m.ips.sets[0];
+    m.ips.sets[1].temporary = true;
+    SET(m.ips.sets[1].role, "next");
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 4);
+    EXPECT_EQ(nth_event(0, 1),
+              "{\"event\":\"ims\",\"seq\":2,\"data\":{\"type\":\"ims_registration\","
+              "\"registered\":true,\"recovery_level\":\"none\",\"pcscf\":\"10.45.0.1\"}}");
+    EXPECT_EQ(nth_event(0, 2),
+              "{\"event\":\"ims\",\"seq\":3,\"data\":{\"type\":\"aka_v1_only\",\"count\":2}}");
+    EXPECT_EQ(nth_event(0, 3),
+              "{\"event\":\"ims\",\"seq\":4,\"data\":{\"type\":\"ipsec\","
+              "\"state\":\"negotiating\",\"reason\":\"none\",\"n_sets\":2,\"rekeys\":0}}");
+
+    /* The new set in use, the old one retiring: rekeyed. */
+    m.ips.sets[1].temporary = false;
+    SET(m.ips.sets[1].role, "old");
+    m.ips.rekeys = 1;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 5);
+    EXPECT_EQ(nth_event(0, 4),
+              "{\"event\":\"ims\",\"seq\":5,\"data\":{\"type\":\"ipsec\","
+              "\"state\":\"rekeyed\",\"reason\":\"none\",\"n_sets\":2,\"rekeys\":1}}");
+    /* The old set gone: established. */
+    m.ips.n_sets = 1;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 6);
+    EXPECT_HAS(nth_event(0, 5), "\"state\":\"established\",\"reason\":\"none\",\"n_sets\":1");
+
+    /* A learning not durable: usim_state_io with its count. */
+    m.ims.learn_failures = m.ims.learn_io_failures = 1;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 7);
+    EXPECT_EQ(nth_event(0, 6),
+              "{\"event\":\"ims\",\"seq\":7,\"data\":{\"type\":\"usim_state_io\",\"count\":1}}");
+
+    /* Failed, then the sets wiped. */
+    SET(m.ips.state, "failed");
+    SET(m.ips.reason, "spi-clash");
+    m.ips.n_sets = 0;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    EXPECT_HAS(nth_event(0, 7), "\"type\":\"ipsec\",\"state\":\"failed\","
+                                "\"reason\":\"spi-clash\",\"n_sets\":0");
+    SET(m.ips.state, "none");
+    SET(m.ips.reason, "none");
+    m.ims_gen++;
+    ctl_cmd_tick();
+    EXPECT_HAS(nth_event(0, 8), "\"type\":\"ipsec\",\"state\":\"deleted\"");
+    /* A look that finds nothing new: no event. */
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 9);
+    /* Registered on another P-CSCF (failover), all else alike. */
+    memcpy(m.ims.pcscf, (uint8_t[]){10, 45, 0, 9}, 4);
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 10);
+    EXPECT_HAS(nth_event(0, 9), "\"type\":\"ims_registration\",\"registered\":true,"
+                                "\"recovery_level\":\"none\",\"pcscf\":\"10.45.0.9\"");
+}
+
+/* Without IPsec (disabled): never an ipsec event. */
+static void test_ims_event_no_ipsec_when_disabled(void)
+{
+    reset();
+    m.ips.required = false;
+    SET(m.ips.state, "none");
+    m.ips.n_sets = 0;
+    assert(ctl_cmd_init(&ops, NULL, "ue1") == 0);
+    exec(0, "s", "subscribe");
+    m.ims.registered = false;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 1);
+    EXPECT_HAS(nth_event(0, 0), "\"type\":\"ims_registration\"");
+}
+
+/*
+ * With nobody subscribed nothing is published and the IMS status is not
+ * even read; the references still move at the next subscribe, so the
+ * first subscriber gets no stale burst of what came before it.
+ */
+static void test_no_event_without_subscriber(void)
+{
+    int calls;
+
+    reset();
+    calls = m.ims_calls;
+    m.ims.registered = false;
+    m.ims.akav1_answers = 5;
+    m.ims.learn_io_failures = 2;
+    m.ips.rekeys = 3;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(g_nlog == 0 && m.ims_calls == calls);
+    exec(0, "s", "subscribe");
+    ctl_cmd_tick();
+    ctl_cmd_tick();
+    assert(count_events(0) == 0);
+    /* The next change is told against what the subscriber saw. */
+    m.ims.akav1_answers = 6;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 1);
+    EXPECT_EQ(nth_event(0, 0),
+              "{\"event\":\"ims\",\"seq\":1,\"data\":{\"type\":\"aka_v1_only\",\"count\":6}}");
+}
+
+/* The JSON keys of a line, each checked against `allowed`. */
+static void keys_allowed(const char *line, const char *const *allowed, size_t n)
+{
+    for (const char *p = line; (p = strchr(p, '"'));) {
+        const char *q = strchr(p + 1, '"');
+        bool ok = false;
+
+        assert(q);
+        if (q[1] != ':') {          /* a string value, not a key */
+            p = q + 1;
+            continue;
+        }
+        for (size_t i = 0; i < n; i++)
+            ok |= strlen(allowed[i]) == (size_t)(q - p - 1) &&
+                  !strncmp(allowed[i], p + 1, (size_t)(q - p - 1));
+        if (!ok) {
+            fprintf(stderr, "unlisted key %.*s in %s\n", (int)(q - p - 1), p + 1, line);
+            abort();
+        }
+        p = q + 1;
+    }
+}
+
+/*
+ * No key in the ims replies and events: every member is a listed name (no
+ * place where a key, a salt, CK/IK, K or OPc could go), and the test
+ * vectors' K and OPc, as hex, are absent.
+ */
+static void test_status_and_event_key_free(void)
+{
+    static const char *const allowed[] = {
+        "id", "ok", "result", "event", "seq", "data", "type", "count",
+        "enabled", "pdu_active", "registered", "pcscf", "impu",
+        "registration_expires_in_s", "recovery_level", "next_attempt_in_ms", "aka",
+        "policy", "algorithm", "v1_answers", "learn_failures", "learn_io_failures",
+        "challenge_retransmits", "aka_learned", "ipsec", "mode", "state", "reason",
+        "suite", "n_sets", "sets", "role", "temporary", "spi_uc", "spi_us", "spi_pc",
+        "spi_ps", "port_uc", "port_us", "port_pc", "port_ps", "age_s", "expires_in_s",
+        "lifetime_s", "pending_txn", "counters", "packets", "bytes", "icv_fail",
+        "replay", "malformed", "pad_err", "nh_err", "port_mismatch", "seq_exhausted",
+        "expired", "rekeys", "via_mismatch", "wrong_set_dropped", "no_sa", "unknown_spi",
+        "txn_lost", "txn_stopped", "challenge_retransmit", "rx", "esp_opened",
+        "esp_dropped", "esp_without_sa", "flushed_sip", "flushed_esp",
+        "refused_unprotected", "unprotected_ok", "tx", "refused_no_sa", "refused_crypto",
+        "totals", "esp_errors", "too_big", "rng_fail", "not_active", "crypto_fail",
+    };
+    static const char *const vec[] = {
+        "465b5ce8b199b49faa5f0a2ee238a6bc", "cd63cb71954a9f4e48a5994e37a02baf",
+    };
+    const char *lines[3];
+
+    reset();
+    m.ims.has_next = true;
+    lines[0] = exec(0, "1", "ims status");
+    keys_allowed(lines[0], allowed, sizeof(allowed) / sizeof(allowed[0]));
+    lines[1] = exec(0, "2", "ims ipsec status");
+    keys_allowed(lines[1], allowed, sizeof(allowed) / sizeof(allowed[0]));
+    lines[2] = exec(0, "3", "ims ipsec stats");
+    keys_allowed(lines[2], allowed, sizeof(allowed) / sizeof(allowed[0]));
+    exec(0, "s", "subscribe");
+    m.ims.registered = false;
+    m.ims.akav1_answers++;
+    m.ims.learn_io_failures++;
+    m.ips.rekeys++;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 4);
+    for (int i = 0; i < 4; i++)
+        keys_allowed(nth_event(0, i), allowed, sizeof(allowed) / sizeof(allowed[0]));
+    for (int i = 0; i < g_nlog; i++)
+        for (size_t v = 0; v < sizeof(vec) / sizeof(vec[0]); v++)
+            assert(!strcasestr(g_log[i].line, vec[v]));
+}
+
 int main(void)
 {
     ctl_cmd_set_clock(fake_now);
     test_status_fields();
+    test_ims_status_fields();
+    test_ims_status_aka_learned();
+    test_ipsec_status_per_set_two_sets();
+    test_ims_ipsec_stats_fields();
+    test_ims_verb_errors();
+    test_ims_event_on_state_change();
+    test_ims_event_no_ipsec_when_disabled();
+    test_no_event_without_subscriber();
+    test_status_and_event_key_free();
     test_cli_call_end_reason();
     test_status_omits_empty();
     test_status_ims_recovery();

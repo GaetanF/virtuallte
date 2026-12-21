@@ -15,6 +15,7 @@
 #include <sys/random.h>
 #include <time.h>
 
+#include "../at/at_engine.h"
 #include "../modem_state/modem_state.h"
 #include "../ims_service/ims_registration.h"
 #include "../ims_service/ims_service.h"
@@ -2139,6 +2140,139 @@ int state_bridge_ims_recovery(const char **level, bool *has_next,
     *level = ims_level_name(i.levels.level);
     *has_next = i.next_attempt_ms != 0;
     *next_in_ms = i.next_attempt_ms > now ? i.next_attempt_ms - now : 0;
+    return 0;
+}
+
+uint32_t state_bridge_ims_generation(void)
+{
+    return g_default_bridge ? ims_service_generation(g_default_bridge->ims) : 0;
+}
+
+static uint64_t left_s(uint64_t at_ms, uint64_t now_ms)
+{
+    return at_ms > now_ms ? (at_ms - now_ms) / 1000u : 0;
+}
+
+static void esp_counters(struct at_esp_counters *o, const struct ims_esp_counters *c)
+{
+    o->packets = c->packets;
+    o->bytes = c->bytes;
+    o->icv_fail = c->icv_fail;
+    o->replay = c->replay;
+    o->malformed = c->malformed;
+    o->pad_err = c->pad_err;
+    o->nh_err = c->nh_err;
+    o->port_mismatch = c->port_mismatch;
+    o->seq_exhausted = c->seq_exhausted;
+    o->expired = c->expired;
+}
+
+void state_bridge_ims_view(const struct ims_service_reg_info *ri,
+                           const struct ims_service_ipsec_info *ii, uint64_t now_ms,
+                           struct at_ims_status *st, struct at_ims_ipsec *ips)
+{
+    const struct ims_ipsec_status *s = &ii->status;
+
+    if (st) {
+        memset(st, 0, sizeof(*st));
+        st->registered = ri->registered;
+        st->pcscf_in_use = ri->pcscf_in_use;
+        memcpy(st->pcscf, ri->pcscf_used, 4);
+        snprintf(st->impu, sizeof(st->impu), "%s", ri->impu);
+        st->has_expiry = ri->registered && ri->expires_at_ms != 0;
+        st->expires_in_s = st->has_expiry ? left_s(ri->expires_at_ms, now_ms) : 0;
+        snprintf(st->level, sizeof(st->level), "%s", ims_level_name(ri->levels.level));
+        st->has_next = ri->next_attempt_ms != 0;
+        st->next_in_ms = ri->next_attempt_ms > now_ms ? ri->next_attempt_ms - now_ms : 0;
+        snprintf(st->aka_policy, sizeof(st->aka_policy), "%s",
+                 ue_ims_aka_policy_name(ri->aka_policy));
+        snprintf(st->aka_alg, sizeof(st->aka_alg), "%s", ims_reg_aka_alg_name(ri->aka_alg));
+        st->akav1_answers = ri->akav1_answers;
+        st->learn_failures = ri->learn_failures;
+        st->learn_io_failures = ri->learn_io_failures;
+        st->challenge_retransmits = ri->challenge_retransmits;
+        st->akav2_held = ri->akav2_held;
+        st->ipsec_required = ii->required;
+        snprintf(st->ipsec_policy, sizeof(st->ipsec_policy), "%s",
+                 ue_ims_ipsec_policy_name(ii->policy));
+        snprintf(st->ipsec_state, sizeof(st->ipsec_state), "%s", ims_ipsec_state_name(s->state));
+        snprintf(st->ipsec_reason, sizeof(st->ipsec_reason), "%s",
+                 ims_ipsec_reason_name(s->reason));
+        for (unsigned i = 0; i < s->n_sets && i < 2; i++)
+            if (s->sets[i].role == IMS_IPSEC_ROLE_CUR)
+                snprintf(st->ipsec_suite, sizeof(st->ipsec_suite), "%s",
+                         ims_sec_suite_name(s->sets[i].suite));
+        st->ipsec_sets = s->n_sets;
+    }
+    if (ips) {
+        memset(ips, 0, sizeof(*ips));
+        ips->required = ii->required;
+        snprintf(ips->state, sizeof(ips->state), "%s", ims_ipsec_state_name(s->state));
+        snprintf(ips->reason, sizeof(ips->reason), "%s", ims_ipsec_reason_name(s->reason));
+        ips->n_sets = s->n_sets < 2 ? s->n_sets : 2;
+        for (unsigned i = 0; i < ips->n_sets; i++) {
+            const struct ims_ipsec_set_status *a = &s->sets[i];
+            struct at_ims_ipsec_set *o = &ips->sets[i];
+
+            o->id = a->id;
+            snprintf(o->role, sizeof(o->role), "%s", ims_ipsec_role_name(a->role));
+            o->temporary = a->temporary;
+            snprintf(o->suite, sizeof(o->suite), "%s", ims_sec_suite_name(a->suite));
+            o->spi_uc = a->spi_uc;
+            o->spi_us = a->spi_us;
+            o->spi_pc = a->spi_pc;
+            o->spi_ps = a->spi_ps;
+            o->port_uc = a->port_uc;
+            o->port_us = a->port_us;
+            o->port_pc = a->port_pc;
+            o->port_ps = a->port_ps;
+            o->age_s = now_ms > a->installed_at_ms ? (now_ms - a->installed_at_ms) / 1000u : 0;
+            o->expires_in_s = left_s(a->expires_at_ms, now_ms);
+            o->lifetime_s = a->expires_at_ms > a->installed_at_ms
+                                ? (a->expires_at_ms - a->installed_at_ms) / 1000u : 0;
+            o->pending_txn = a->pending_txn;
+            esp_counters(&o->c, &a->c);
+        }
+        ips->rekeys = s->rekeys;
+        ips->via_mismatch = s->via_mismatch;
+        ips->wrong_set_dropped = s->wrong_set_dropped;
+        ips->no_sa = s->no_sa;
+        ips->unknown_spi = s->unknown_spi;
+        ips->txn_lost = s->txn_lost;
+        ips->txn_stopped = ii->txn_stopped;
+        ips->challenge_retransmit = ri->challenge_retransmits;
+        ips->esp_opened = ii->rx_esp_opened;
+        ips->esp_dropped = ii->rx_esp_dropped;
+        ips->esp_without_sa = ii->esp_without_sa;
+        ips->flushed_sip = ii->rx_flushed_sip;
+        ips->flushed_esp = ii->rx_flushed_esp;
+        ips->rx_refused_unprotected = ii->rx_refused_unprotected;
+        ips->unprotected_ok = ii->unprotected_ok;
+        ips->tx_refused_no_sa = ii->tx_refused_no_sa;
+        ips->tx_refused_crypto = ii->tx_refused_crypto;
+        ips->tx_refused_unprotected = ii->tx_refused_unprotected;
+        esp_counters(&ips->totals, &s->totals);
+        ips->esp_errors.unknown_spi = s->esp_errors.unknown_spi;
+        ips->esp_errors.malformed = s->esp_errors.malformed;
+        ips->esp_errors.too_big = s->esp_errors.too_big;
+        ips->esp_errors.rng_fail = s->esp_errors.rng_fail;
+        ips->esp_errors.not_active = s->esp_errors.not_active;
+        ips->esp_errors.no_sa = s->esp_errors.no_sa;
+        ips->esp_errors.expired = s->esp_errors.expired;
+        ips->esp_errors.crypto_fail = s->esp_errors.crypto_fail;
+    }
+}
+
+int state_bridge_ims_status(struct at_ims_status *st, struct at_ims_ipsec *ips)
+{
+    struct ims_service_reg_info ri;
+    struct ims_service_ipsec_info ii;
+
+    if (!g_default_bridge || !ims_service_enabled(g_default_bridge->ims))
+        return -ENODEV;
+    ims_service_registration_info(g_default_bridge->ims, &ri);
+    ims_service_ipsec_info(g_default_bridge->ims, &ii);
+    state_bridge_ims_view(&ri, &ii, ims_service_now_ms(), st, ips);
     return 0;
 }
 
