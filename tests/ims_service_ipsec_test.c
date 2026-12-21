@@ -7087,7 +7087,7 @@ static void *export_loop(void *ud)
     while (!__atomic_load_n(&t->stop, __ATOMIC_SEQ_CST)) {
         const char *line[8];
         size_t ll[8], len = 0;
-        char f[10][96], key[2][96] = { "", "" }, spi[8][16];
+        char f[10][96], key[2][96] = { "", "" }, spi[8][96];
         int n, rc = ims_service_ipsec_export(t->svc, buf, sizeof(buf), &len);
 
         if (rc == -ENOENT)
