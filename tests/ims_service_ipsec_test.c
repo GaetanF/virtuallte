@@ -4458,7 +4458,7 @@ static void test_dereg_during_overlap_on_cur(void)
         { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
         { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1 },
         { .method = "REGISTER", .act = PEER_ACT_SILENT, .count = 1 },
-        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 200 },
     };
     struct reauth ra;
     struct peer_msg d;
@@ -4479,10 +4479,62 @@ static void test_dereg_during_overlap_on_cur(void)
     assert(d.esp_set == ra.sm7.esp_set && d.dst_port == P_PORT_PS);
     hdr_of(&d, "Security-Verify", v, sizeof(v));
     assert(!strcmp(v, SRV_OK));
+    /* The answer to the pending challenge is not in it (33203.txt:1561,
+     * :1569): no response, not that nonce. */
+    hdr_of(&d, "Authorization", v, sizeof(v));
+    assert(empty_response(&d) && !strstr(v, ra.v.nonce));
     fresh_offer(&ra.ref, &d);
     assert(ipinfo(ra.svc).status.n_sets == 0 && peer_esp_plain_requests(&peer) == 0);
     finish(ra.svc, &esp);
     printf("test_dereg_during_overlap_on_cur: ok\n");
+}
+
+/*
+ * The same with the initial registration replacing the binding (the
+ * refresh's 403, D-5(a): on cur, a new Call-ID): challenged, its answer
+ * pending on the temporary set, a stop. The de-REGISTER on cur carries
+ * no answer to that challenge.
+ */
+static void test_dereg_during_replacement_auth_on_cur(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 403, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 200 },
+    };
+    struct peer_msg sm1, sm7, ref, init, auth, d;
+    struct ims_service *svc = sec_registered_full(&peer, &esp, rules, 5, &sm1, &sm7);
+    struct vec vec;
+    char v[1024];
+
+    rearm(&peer, 0x11, SQN, false, SRV2, &vec);
+    assert(peer_wait(&peer, "REGISTER", 4000, &ref) == 0 && ref.esp_set == sm7.esp_set);
+    assert(peer_wait(&peer, "REGISTER", 2000, &init) == 0);
+    assert(init.esp_set == sm7.esp_set && !same_call_id(&ref, &init) && empty_response(&init));
+    assert(peer_wait(&peer, "REGISTER", 2000, &auth) == 0);
+    assert(auth.esp_set >= 0 && auth.esp_set != sm7.esp_set && auth.dst_port == 6203);
+    hdr_of(&auth, "Authorization", v, sizeof(v));
+    assert(strstr(v, vec.nonce) && !empty_response(&auth));
+    WAIT_INFO(svc, i.status.n_sets == 2);
+    ims_service_stop(svc);
+    for (;;) {
+        assert(peer_wait(&peer, "REGISTER", 0, &d) == 0);
+        hdr_of(&d, "Expires", v, sizeof(v));
+        if (!strcmp(v, "0"))
+            break;
+    }
+    assert(d.esp_set == sm7.esp_set && d.dst_port == P_PORT_PS);
+    hdr_of(&d, "Security-Verify", v, sizeof(v));
+    assert(!strcmp(v, SRV_OK));
+    hdr_of(&d, "Authorization", v, sizeof(v));
+    assert(empty_response(&d) && !strstr(v, vec.nonce));
+    assert(ipinfo(svc).status.n_sets == 0 && peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_dereg_during_replacement_auth_on_cur: ok\n");
 }
 
 /*
@@ -5153,6 +5205,7 @@ int main(void)
     RUN(test_reaka_ringing_invite_keeps_old_set);
     RUN(test_dereg_reauth_on_temporary_set);
     RUN(test_dereg_during_overlap_on_cur);
+    RUN(test_dereg_during_replacement_auth_on_cur);
     RUN(test_dereg_reauth_refused_ends);
     RUN(test_protected_call_through_pcscf_list_change);
     RUN(test_deregister_on_sa_then_deleted);

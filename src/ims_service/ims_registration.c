@@ -1248,6 +1248,17 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
     /* The attempt that answered a challenge ends without its REGISTER's
      * 2xx: the de-REGISTER's learns nothing from it. */
     reg->challenge_fresh = false;
+    /* With the security agreement, a challenge accepted in the attempt
+     * that ends here (auth_rounds: no 2xx yet) belongs to an incomplete
+     * authentication: its data goes (33203.txt:1561), and its answer,
+     * which leaves only on the temporary set (:1569), is never sent again
+     * in the de-REGISTER on the set in use. The de-REGISTER carries no
+     * response (the stored challenge was that authentication's). */
+    if (reg->sec && reg->auth_rounds > 0 && reg->have_challenge) {
+        reg->have_challenge = false;
+        reg->challenge_accepted = false;
+        reg->nc = 0;
+    }
     /* The binding kept for its replacement is still the one in use: it is
      * removed too. Expires 0 removes a contact's binding whatever the
      * Call-ID (RFC 3261 §10.3, rfc3261.txt:3647-3653): the current one is

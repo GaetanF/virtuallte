@@ -6661,6 +6661,80 @@ static void test_dereg_reauth_2xx_never_learns(void)
     printf("test_dereg_reauth_2xx_never_learns: ok\n");
 }
 
+/*
+ * A stop while a refresh's accepted challenge waits for its 2xx (its
+ * answer pending on the temporary set): that authentication is incomplete
+ * and its data goes (33203.txt:1561); its answer leaves only on the
+ * temporary set (:1569), never in the de-REGISTER on the set in use. The
+ * de-REGISTER carries no response.
+ */
+static void test_stop_drops_unfinished_reauth(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true);
+    struct ims_reg_request req;
+    uint64_t t;
+
+    sec_registered_refreshing(&reg, &f, &ops, &fs);
+    t = reg.refresh_at_ms;
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    make_nonce_vector(1, false, r.challenge.nonce);
+    r.on_sa = true;
+    assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_SEND);
+    reg.auth_register = true;
+    assert(ims_reg_build_request(&reg, &req) == 0 && req.req.auth_register);
+    assert(!strstr(req.authorization, "response=\"\""));
+    assert(ims_reg_stop(&reg, t) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_DEREGISTERING);
+    assert(ims_reg_build_request(&reg, &req) == 0 && !req.req.auth_register);
+    assert(strstr(req.authorization, "response=\"\"") &&
+           !strstr(req.authorization, r.challenge.nonce));
+    assert(!reg.have_challenge && !reg.challenge_accepted);
+    printf("test_stop_drops_unfinished_reauth: ok\n");
+}
+
+/*
+ * The same with the initial registration that replaces a binding (a
+ * refresh's 403, the binding kept): its challenge accepted, the answer
+ * pending on the temporary set, a stop. The de-REGISTER removes the
+ * binding in use and carries no response of the attempt given up.
+ */
+static void test_stop_drops_unfinished_replacement_auth(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r = challenge(true), forbidden = response(403, 0);
+    struct ims_reg_request req;
+    uint64_t t;
+
+    sec_registered_refreshing(&reg, &f, &ops, &fs);
+    t = reg.refresh_at_ms;
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    forbidden.on_sa = true;
+    assert(ims_reg_on_response(&reg, &forbidden, t) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_REGISTERING && reg.keep_binding);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(strstr(req.authorization, "response=\"\""));
+    make_nonce_vector(1, false, r.challenge.nonce);
+    r.on_sa = true;
+    assert(ims_reg_on_response(&reg, &r, t) == IMS_REG_EV_SEND);
+    reg.auth_register = true;
+    assert(ims_reg_build_request(&reg, &req) == 0 && req.req.auth_register);
+    assert(!strstr(req.authorization, "response=\"\""));
+    assert(ims_reg_stop(&reg, t) == IMS_REG_EV_SEND);
+    assert(reg.state == IMS_REG_DEREGISTERING);
+    assert(ims_reg_build_request(&reg, &req) == 0 && !req.req.auth_register);
+    assert(strstr(req.authorization, "response=\"\"") &&
+           !strstr(req.authorization, r.challenge.nonce));
+    assert(!reg.have_challenge && !reg.challenge_accepted);
+    printf("test_stop_drops_unfinished_replacement_auth: ok\n");
+}
+
 /* Without the agreement (ipsec = disabled): USIM_USE_IMS, never with_sa. */
 static void test_accept_without_sa_when_disabled(void)
 {
@@ -6793,6 +6867,8 @@ int main(void)
     test_refresh_sec_failed_keeps_binding();
     test_dereg_sec_failed_ends();
     test_dereg_reauth_2xx_never_learns();
+    test_stop_drops_unfinished_reauth();
+    test_stop_drops_unfinished_replacement_auth();
     test_accept_without_sa_when_disabled();
     test_dereg_2xx_never_learns_akav2();
     test_with_sa_only_for_401_on_a_set();
