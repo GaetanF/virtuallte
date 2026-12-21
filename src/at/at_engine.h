@@ -264,10 +264,13 @@ struct at_ops {
                       size_t cap);
     /* Reads counters only: never takes the engine lock nor wakes it. */
     int (*wake_stats)(void *user, struct at_wake_stats *out);
-    /* The IMS status (S3-30), the IMS service's own lock only: the
+    /* The IMS status (S3-30), each read under the IMS service's own lock
+     * only (the registration and IPsec snapshots are copied one after the
+     * other: a change between the two moves the generation again): the
      * generation of what the ims events carry (ims_service_generation),
      * and the status: 0 and *out, or < 0 without an IMS service. NULL:
-     * not supported. */
+     * not supported. The ctl `ims status` verb also reads usim_info
+     * (engine lock), never nested with these. */
     uint32_t (*ims_generation)(void *user);
     int (*ims_status)(void *user, struct at_ims_status *out);
     int (*ims_ipsec)(void *user, struct at_ims_ipsec *out);

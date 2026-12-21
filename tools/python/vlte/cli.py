@@ -144,7 +144,7 @@ IPSEC_REASONS = {
     "no-server": "the 401 carries no Security-Server",
     "bad-server": "the P-CSCF's Security-Server is malformed or unusable",
     "no-common": "no algorithm in common with the P-CSCF",
-    "auth": "the AKA challenge could not be answered",
+    "auth": "the AKA challenge could not be answered (reserved: not produced today)",
     "rejected-494": "the P-CSCF refused the security agreement (494)",
     "rejected-421": "the P-CSCF required an extension (421)",
     "unprotected-ok": "a REGISTER was accepted without protection: refused",
@@ -155,7 +155,7 @@ IPSEC_REASONS = {
     "retransmit": "a retransmitted 401 (same RAND), answered once",
     "state-io": "the USIM state could not record the challenge",
     "crypto": "the SA keys could not be derived or installed",
-    "sa-dead": "the set in use is gone",
+    "sa-dead": "the set in use is gone (reserved: not produced today)",
     "spi-clash": "the P-CSCF's SPIs clash with SPIs already in use",
     "no-room": "two sets already held: no room for another",
 }

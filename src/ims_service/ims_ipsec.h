@@ -122,6 +122,9 @@ typedef uint32_t ims_ipsec_set_id;     /* 0 = none; never reused within a proces
 enum ims_ipsec_state { IMS_IPSEC_NONE, IMS_IPSEC_OFFERED, IMS_IPSEC_TEMPORARY,
                        IMS_IPSEC_ESTABLISHED, IMS_IPSEC_FAILED,
                        IMS_IPSEC_STATE_COUNT /* not a state */ };
+/* Why the agreement failed or a challenge was refused. IMS_IPSEC_R_AUTH
+ * and IMS_IPSEC_R_SA_DEAD are reserved: named (the CLI and docs describe
+ * them), but no path produces them today. */
 enum ims_ipsec_reason { IMS_IPSEC_R_NONE, IMS_IPSEC_R_NO_SERVER,
     IMS_IPSEC_R_BAD_SERVER, IMS_IPSEC_R_NO_COMMON, IMS_IPSEC_R_AUTH,
     IMS_IPSEC_R_REJECTED_494, IMS_IPSEC_R_REJECTED_421,
