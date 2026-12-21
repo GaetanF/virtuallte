@@ -384,7 +384,8 @@ void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *o
  * of the Wireshark version checked (docs/cli.md).
  *
  * This holds the ESP keys and salts: never written to a log, never kept.
- * It holds no CK/IK, K or OPc. Returns the number of SAs written (0: no
+ * Never K or OPc; CK_ESP is CK_IM (TS 33.203 Annex I), and with
+ * HMAC-SHA-1-96 IK_ESP is IK_IM || 0^32. Returns the number of SAs written (0: no
  * set held, buf "" ), or -1 for a NULL argument or no room, buf then
  * wiped whole. *len: the bytes written, '\0' not counted.
  */

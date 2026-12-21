@@ -245,8 +245,9 @@ void ims_service_ipsec_info(struct ims_service *svc,
  * always ends). 0 and *len > 0; -ENOENT no set held; -ENODEV IPsec not
  * required (or IMS off); -ENOSPC buf too small (buf wiped); -ESRCH the
  * worker is not running; -ETIMEDOUT the worker did not take it in time;
- * -EINVAL a NULL argument. buf then holds the ESP keys and salts (never
- * CK/IK, K or OPc): the caller wipes it with vlte_crypto_cleanse once
+ * -EINVAL a NULL argument. buf then holds the ESP keys and salts (never K
+ * or OPc; CK_ESP is CK_IM (TS 33.203 Annex I), and with HMAC-SHA-1-96
+ * IK_ESP is IK_IM || 0^32): the caller wipes it with vlte_crypto_cleanse once
  * sent, and never logs it.
  */
 #define IMS_SERVICE_EXPORT_WAIT_MS 1000
