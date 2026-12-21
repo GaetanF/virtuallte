@@ -2463,6 +2463,7 @@ void ims_service_ipsec_info(struct ims_service *svc,
         return;
     pthread_mutex_lock(&svc->lock);
     *out = svc->ipsec_info;
+    out->rx_flushed = svc->ip_flushed;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -2531,8 +2532,11 @@ void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
         svc->pdu_gen++;
         if (!active) {
             svc->pdu_went_down = true;
-            /* Queued work belongs to the torn-down session. */
+            /* Queued work belongs to the torn-down session; the datagrams
+             * dropped unread are counted. */
             svc->sms_head = svc->sms_tail = 0;
+            svc->ip_flushed += (uint32_t)((svc->ip_tail - svc->ip_head + IMS_IP_QUEUE_SIZE) %
+                                          IMS_IP_QUEUE_SIZE);
             svc->ip_head = svc->ip_tail = 0;
             ims_voice_flush_locked(svc);
             if (svc->registered)

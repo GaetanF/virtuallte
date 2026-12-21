@@ -709,6 +709,7 @@ static void rx_esp(struct ims_service *svc, const struct ims_ip_item *it)
                 it->packet_len);
         return;
     }
+    svc->ips.c.rx_esp_opened++;
     if (temporary) {
         enum ims_sip_kind k = kind_of(svc, inner, n);
 

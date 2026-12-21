@@ -183,6 +183,11 @@ struct ims_service_ipsec_info {
     /* ESP packets of a set that ims_ipsec_unprotect refused (dropped; the
      * reason is in status: unknown SPI, ICV, replay...). */
     uint32_t rx_esp_dropped;
+    /* ESP packets a set opened (their SIP handed on). */
+    uint32_t rx_esp_opened;
+    /* Datagrams queued for the worker (ESP or SIP) and dropped unread when
+     * the IMS PDU session went down. */
+    uint32_t rx_flushed;
     /* SIP the UE did not send: its set gone or not held (no_sa), the
      * protection failed (crypto), or plaintext the policy refuses. Never
      * sent in plaintext instead. */
