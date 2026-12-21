@@ -5308,51 +5308,247 @@ static void test_call_ends_on_sa_gone(void)
 }
 
 /*
- * An active protected call when a MESSAGE gets no answer (its Timer F):
- * the flow fails, its sets go with it (24229a.txt:5025). The call's dialog
- * was on the set's protected ports: it ends at once, sa_gone, with nothing
- * sent; the bootstrap follows. (With ipsec = disabled the same loss keeps
- * the call: test_call_kept_through_request_loss.)
+ * The flow's failures that are not a REGISTER's own Timer F, with
+ * ipsec = required: the set in use is kept, and so is an active call on
+ * it, as without IPsec (test_call_kept_through_request_loss,
+ * test_pcscf_change_with_call_recovery_trigger_first; NR5: only a
+ * re-REGISTER's Timer F ends the calls). The next initial REGISTER goes
+ * on that set with a fresh offer (24229a.txt:5021).
  */
-static void test_call_ends_on_sa_gone_request_loss(void)
+
+struct pcall {
+    struct ims_service *svc;
+    struct peer_msg sm1, sm7;
+    ims_ipsec_set_id cur;
+    uint32_t id;
+};
+
+/* Registered over IPsec, an MO call ACTIVE on the set. */
+static void pcall_start(struct pcall *c, struct sip_peer *peer, struct esp_peer *esp,
+                        const struct peer_rule *rules, size_t n,
+                        const uint8_t (*list)[4], size_t n_list)
+{
+    struct peer_msg inv, ack;
+
+    memset(c, 0, sizeof(*c));
+    c->svc = voice_make(peer, esp, rules, n);
+    if (list)
+        peer_activate_list(peer, list, n_list, 1);
+    else
+        peer_activate(peer);
+    assert(peer_wait(peer, "REGISTER", 2000, &c->sm1) == 0);
+    assert(peer_wait(peer, "REGISTER", 2000, &c->sm7) == 0 && c->sm7.esp_set >= 0);
+    assert(wait_until(is_registered, c->svc, 2000) == 0);
+    c->cur = status_role(c->svc, IMS_IPSEC_ROLE_CUR, NULL);
+    assert(c->cur != 0);
+    assert(ims_service_call_dial(c->svc, "+33611223344", &c->id) == 0 && c->id != 0);
+    assert(peer_wait(peer, "INVITE ", 3000, &inv) == 0 && inv.esp_set == c->sm7.esp_set);
+    peer_respond(peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+                 "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
+    assert(peer_wait(peer, "ACK ", 3000, &ack) == 0 && ack.esp_set == c->sm7.esp_set);
+    assert(call_reaches(c->svc, c->id, IMS_CALL_ACTIVE, 1000));
+}
+
+/* The binding lost, the set in use and the call kept, for `ms`. */
+static void pcall_kept(struct pcall *c, struct sip_peer *peer, unsigned ms)
+{
+    WAIT_REG(c->svc, !ri.registered);
+    for (uint64_t end = test_now_ms() + ms; test_now_ms() < end;) {
+        assert(call_state(c->svc, c->id) == IMS_CALL_ACTIVE);
+        assert(set_held(c->svc, c->cur) &&
+               status_role(c->svc, IMS_IPSEC_ROLE_CUR, NULL) == c->cur);
+        ms_sleep(20);
+    }
+    assert(peer_count(peer, "BYE") == 0 && peer_count(peer, "CANCEL") == 0);
+    assert(peer_esp_plain_requests(peer) == 0);
+}
+
+/* The next initial REGISTER on the kept set, a new Call-ID and a fresh
+ * offer; challenged and registered on its temporary set; the call still
+ * ACTIVE. */
+static void pcall_registers_on_cur(struct pcall *c, struct sip_peer *peer, unsigned wait_ms)
+{
+    struct peer_msg b;
+    char v[512];
+
+    assert(peer_wait(peer, "REGISTER", (int)wait_ms, &b) == 0);
+    assert(b.esp_set == c->sm7.esp_set && !same_call_id(&c->sm7, &b));
+    hdr_of(&b, "Security-Client", v, sizeof(v));
+    fresh_offer(&c->sm7, &b);
+    assert(wait_until(is_registered, c->svc, 3000) == 0);
+    assert(call_state(c->svc, c->id) == IMS_CALL_ACTIVE);
+    ms_sleep(200);
+    assert(call_state(c->svc, c->id) == IMS_CALL_ACTIVE);
+    assert(peer_count(peer, "BYE") == 0 && peer_esp_plain_requests(peer) == 0);
+}
+
+/* A MESSAGE's Timer F (24229a.txt:5951-5958): the contact not bound, the
+ * set and the call kept. */
+static void test_call_kept_on_message_timer_f_protected(void)
 {
     static struct sip_peer peer;
     static struct esp_peer esp;
     const struct peer_rule rules[] = {
         { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 600 },
         { .method = "MESSAGE", .act = PEER_ACT_SILENT },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct pcall c;
+    struct peer_msg msg;
+    struct vec v;
+    uint32_t ref = 0;
+
+    pcall_start(&c, &peer, &esp, rules, 4, NULL, 0);
+    rearm(&peer, 0x31, SQN, false, SRV2, &v);
+    assert(ims_service_submit_sms(c.svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 2000, &msg) == 0 && msg.esp_set == c.sm7.esp_set);
+    assert(sms_result(c.svc, ref, 6000) == IMS_SMS_RESULT_SEND_FAILED);
+    pcall_kept(&c, &peer, 300);
+    /* One P-CSCF: the retry delay (1 s), then the initial REGISTER. */
+    pcall_registers_on_cur(&c, &peer, 4000);
+    finish(c.svc, &esp);
+    printf("test_call_kept_on_message_timer_f_protected: ok\n");
+}
+
+/* A protected 503 without Retry-After to a MESSAGE (24229a.txt:
+ * 5969-5975): the same. */
+static void test_call_kept_on_message_503_protected(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 600 },
+        { .method = "MESSAGE", .act = PEER_ACT_RESPOND, .code = 503 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct pcall c;
+    struct peer_msg msg;
+    struct vec v;
+    uint32_t ref = 0;
+
+    pcall_start(&c, &peer, &esp, rules, 4, NULL, 0);
+    rearm(&peer, 0x32, SQN, false, SRV2, &v);
+    assert(ims_service_submit_sms(c.svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 2000, &msg) == 0 && msg.esp_set == c.sm7.esp_set);
+    assert(sms_result(c.svc, ref, 2000) == IMS_SMS_RESULT_SEND_FAILED);
+    pcall_kept(&c, &peer, 300);
+    pcall_registers_on_cur(&c, &peer, 4000);
+    finish(c.svc, &esp);
+    printf("test_call_kept_on_message_503_protected: ok\n");
+}
+
+/* The refresh answered 503 with a Retry-After above Timer F (24229a.txt:
+ * 5372-5381: whether the dialogs stop is the UE's choice; kept, as without
+ * IPsec). One P-CSCF: nothing before the Retry-After. */
+static void test_call_kept_on_refresh_503_long_retry_after_protected(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 503,
+          .has_retry_after = true, .retry_after_s = 60 },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct pcall c;
+    struct peer_msg ref;
+    int n;
+
+    pcall_start(&c, &peer, &esp, rules, 3, NULL, 0);
+    assert(peer_wait(&peer, "REGISTER", 4000, &ref) == 0 && ref.esp_set == c.sm7.esp_set);
+    pcall_kept(&c, &peer, 1500);
+    n = peer_count(&peer, "REGISTER");
+    assert(n == 3);
+    finish(c.svc, &esp);
+    printf("test_call_kept_on_refresh_503_long_retry_after_protected: ok\n");
+}
+
+/* The refresh answered 305 (24229a.txt:5351-5358) with no other P-CSCF
+ * known: the set and the call kept; the initial REGISTER after the retry
+ * delay goes on the set. */
+static void test_call_kept_on_refresh_305_protected(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 305, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct pcall c;
+    struct peer_msg ref;
+    struct vec v;
+
+    pcall_start(&c, &peer, &esp, rules, 4, NULL, 0);
+    rearm(&peer, 0x33, SQN, false, SRV2, &v);
+    assert(peer_wait(&peer, "REGISTER", 4000, &ref) == 0 && ref.esp_set == c.sm7.esp_set);
+    pcall_kept(&c, &peer, 200);
+    pcall_registers_on_cur(&c, &peer, 4000);
+    finish(c.svc, &esp);
+    printf("test_call_kept_on_refresh_305_protected: ok\n");
+}
+
+/* The reg-event SUBSCRIBE's Timer F (24229a.txt:5951-5958): the same as
+ * the MESSAGE's. */
+static void test_call_kept_on_subscribe_timer_f_protected(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 600 },
+        { .method = "SUBSCRIBE", .act = PEER_ACT_SILENT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct pcall c;
+    struct vec v;
+
+    pcall_start(&c, &peer, &esp, rules, 4, NULL, 0);
+    rearm(&peer, 0x34, SQN, false, SRV2, &v);
+    /* The SUBSCRIBE left at the registration; its Timer F 3.2 s later. */
+    WAIT_REG_MS(c.svc, !ri.registered, 6000);
+    pcall_kept(&c, &peer, 300);
+    pcall_registers_on_cur(&c, &peer, 4000);
+    finish(c.svc, &esp);
+    printf("test_call_kept_on_subscribe_timer_f_protected: ok\n");
+}
+
+/* Two P-CSCFs: after a MESSAGE's Timer F the initial registration goes to
+ * the other one at once (24229a.txt:5958-5960); the transport's rebind to
+ * it removes the sets of the first, and the call on them ends then
+ * (sa_gone, nothing sent): its protected ports are gone. */
+static void test_call_ends_at_pcscf_switch_after_message_timer_f_protected(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static const uint8_t pb[4] = { 10, 60, 0, 7 };
+    static const uint8_t ab[2][4] = { { 10, 60, 0, 1 }, { 10, 60, 0, 7 } };
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 600 },
+        { .method = "MESSAGE", .act = PEER_ACT_SILENT },
         { .method = "REGISTER", .act = PEER_ACT_SILENT },
         { .method = "BYE", .act = PEER_ACT_ACCEPT },
     };
-    struct ims_service *svc = voice_make(&peer, &esp, rules, 4);
-    struct peer_msg sm1, sm7, inv, ack, msg, b;
-    uint32_t id = 0, ref = 0;
+    struct pcall c;
+    struct peer_msg msg, b;
+    uint32_t ref = 0;
     char v[512];
 
-    peer_activate(&peer);
-    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
-    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
-    assert(wait_until(is_registered, svc, 2000) == 0);
-    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0 && id != 0);
-    assert(peer_wait(&peer, "INVITE ", 3000, &inv) == 0 && inv.esp_set == sm7.esp_set);
-    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
-                 "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
-    assert(peer_wait(&peer, "ACK ", 3000, &ack) == 0 && ack.esp_set == sm7.esp_set);
-    assert(call_reaches(svc, id, IMS_CALL_ACTIVE, 1000));
-    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
-    assert(peer_wait(&peer, "MESSAGE", 2000, &msg) == 0 && msg.esp_set == sm7.esp_set);
-    /* Its Timer F (3.2 s), the flow's sets removed, the bootstrap. */
+    pcall_start(&c, &peer, &esp, rules, 4, ab, 2);
+    assert(ims_service_submit_sms(c.svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 2000, &msg) == 0 && msg.esp_set == c.sm7.esp_set);
     assert(peer_wait(&peer, "REGISTER", 8000, &b) == 0);
-    assert(b.esp_set == -1 && !same_call_id(&sm7, &b) && empty_response(&b));
+    assert(!memcmp(b.dst_ip, pb, 4) && b.esp_set == -1 && !same_call_id(&c.sm7, &b));
     hdr_of(&b, "Security-Client", v, sizeof(v));
-    WAIT_INFO(svc, i.status.n_sets == 0);
-    assert(call_ended_as(svc, id, IMS_CALL_END_SA_GONE, 38, 1000));
-    ms_sleep(300);
-    assert(peer_count(&peer, "BYE") == 0);
-    assert(peer_esp_plain_requests(&peer) == 0);
-    assert(ipinfo(svc).tx_refused_unprotected == 0);
-    finish(svc, &esp);
-    printf("test_call_ends_on_sa_gone_request_loss: ok\n");
+    assert(call_ended_as(c.svc, c.id, IMS_CALL_END_SA_GONE, 38, 1000));
+    assert(!set_held(c.svc, c.cur));
+    ms_sleep(200);
+    assert(peer_count(&peer, "BYE") == 0 && peer_esp_plain_requests(&peer) == 0);
+    finish(c.svc, &esp);
+    printf("test_call_ends_at_pcscf_switch_after_message_timer_f_protected: ok\n");
 }
 
 /*
@@ -5411,7 +5607,9 @@ static size_t stray_esp(const struct sip_peer *peer, uint8_t *pkt, size_t cap)
 }
 
 /* The ESP packets the service took: each one opened, dropped without SA,
- * dropped by its set, or dropped with the session's queue. */
+ * dropped by its set, or dropped with the session's queue. rx_flushed
+ * counts every datagram flushed, SIP too: the tests that use this sum
+ * queue ESP only while the session can go down. */
 static uint64_t esp_counted(const struct ims_service_ipsec_info *i)
 {
     return (uint64_t)i->rx_esp_opened + i->esp_without_sa + i->rx_esp_dropped + i->rx_flushed;
@@ -5989,7 +6187,12 @@ int main(int argc, char **argv)
     RUN(test_binding_expired_in_loss_initial_register_with_security_client);
     RUN(test_sa_expiry_in_loss_bootstraps);
     RUN(test_call_ends_on_sa_gone);
-    RUN(test_call_ends_on_sa_gone_request_loss);
+    RUN(test_call_kept_on_message_timer_f_protected);
+    RUN(test_call_kept_on_message_503_protected);
+    RUN(test_call_kept_on_refresh_503_long_retry_after_protected);
+    RUN(test_call_kept_on_refresh_305_protected);
+    RUN(test_call_kept_on_subscribe_timer_f_protected);
+    RUN(test_call_ends_at_pcscf_switch_after_message_timer_f_protected);
     RUN(test_call_ends_flow_failed_on_rereg_timer_f_protected);
     RUN(test_dl_esp_flushed_at_pdu_loss_counted);
     RUN(test_dl_esp_queued_then_sadb_destroyed_counted);
