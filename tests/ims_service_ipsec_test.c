@@ -6920,7 +6920,7 @@ static void test_export_errors(void)
 struct exp_thread {
     struct ims_service *svc;
     unsigned ok, bad;
-    volatile bool stop;
+    bool stop;                     /* __atomic: set by the main thread */
 };
 
 static void *export_loop(void *ud)
@@ -6928,7 +6928,7 @@ static void *export_loop(void *ud)
     struct exp_thread *t = ud;
     char buf[4096];
 
-    while (!t->stop) {
+    while (!__atomic_load_n(&t->stop, __ATOMIC_SEQ_CST)) {
         const char *line[8];
         size_t ll[8], len = 0;
         char f[10][96], key[2][96] = { "", "" }, spi[8][16];
@@ -6985,7 +6985,7 @@ static void test_concurrent_export_requests_consistent(void)
         ms_sleep(5);
     }
     for (int k = 0; k < 2; k++) {
-        t[k].stop = true;
+        __atomic_store_n(&t[k].stop, true, __ATOMIC_SEQ_CST);
         assert(pthread_join(th[k], NULL) == 0);
     }
     assert(t[0].bad == 0 && t[1].bad == 0);
