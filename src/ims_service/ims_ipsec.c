@@ -208,6 +208,8 @@ struct ims_ipsec {
     struct ims_esp_counters retired;   /* the deleted sets' counters */
     struct ims_ipsec_esp_errors retired_g;   /* and their ims_esp errors */
     uint8_t scratch[PKT_MAX];     /* the packet whose ports protect rewrites */
+    ims_ipsec_inner_fn inner_fn;  /* each protected datagram, in clear */
+    void *inner_ud;
 };
 
 #ifdef IMS_IPSEC_TESTING
@@ -412,6 +414,14 @@ void ims_ipsec_destroy(struct ims_ipsec *ip)
     drop_all(ip);
     vlte_crypto_cleanse(ip, sizeof(*ip));
     free(ip);
+}
+
+void ims_ipsec_set_inner_observer(struct ims_ipsec *ip, ims_ipsec_inner_fn fn, void *ud)
+{
+    if (!ip)
+        return;
+    ip->inner_fn = fn;
+    ip->inner_ud = ud;
 }
 
 void ims_ipsec_reset_local_ports(struct ims_ipsec *ip)
@@ -849,6 +859,8 @@ int ims_ipsec_protect(struct ims_ipsec *ip, const struct ims_ipsec_tx *tx,
         }
     }
     rc = ims_esp_encap(&s->esp, ip->scratch, len, out, cap, out_len, now_ms);
+    if (rc == IMS_ESP_OK && ip->inner_fn)
+        ip->inner_fn(ip->inner_ud, ip->scratch, len);
     vlte_crypto_cleanse(ip->scratch, len);
     if (rc == IMS_ESP_OK)
         *used = s->id;

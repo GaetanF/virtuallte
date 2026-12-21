@@ -69,9 +69,13 @@ struct ims_svc_ipsec {
     bool required;
     enum ue_ims_ipsec_policy policy;
     uint16_t port_lo, port_hi;
+    char inner_path[256];          /* [pcap] inner_path, "" none */
 
     /* --- worker-thread only --- */
     struct ims_ipsec *ip;          /* NULL unless required */
+    /* The inner capture (A23): the SIP in clear as it enters ESP and as
+     * it leaves it, opened and written by the worker. NULL: none. */
+    struct pcap_writer *inner_pcap;
     uint16_t port_us;              /* what the engine was last given */
     bool sweep_due;                /* a set may have gone: stop its transactions */
     uint32_t seen_flows_failed;    /* ims_registration.register_flows_failed seen */

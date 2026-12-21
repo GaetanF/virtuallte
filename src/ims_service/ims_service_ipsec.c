@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "../common/log.h"
+#include "../common/pcap_writer.h"
 #include "../common/secure_zero.h"
 #include "ims_ip.h"
 #include "ims_ipsec.h"
@@ -166,6 +167,36 @@ void ims_svc_ipsec_init(struct ims_service *svc, const struct ue_instance_config
     svc->ips.policy = cfg->ims.ipsec_policy;
     svc->ips.port_lo = cfg->ims.ipsec_port_lo;
     svc->ips.port_hi = cfg->ims.ipsec_port_hi;
+    if (cfg->ims.enabled && cfg->pcap.inner_path[0] != '\0') {
+        if (svc->ips.required)
+            memcpy(svc->ips.inner_path, cfg->pcap.inner_path,
+                   sizeof(svc->ips.inner_path));
+        else
+            LOG_WRN(IMS, "pcap: inner_path %s not opened: ipsec = disabled, no SIP "
+                    "goes through ESP", cfg->pcap.inner_path);
+    }
+}
+
+/* ims_ipsec_protect: the datagram it has just protected. */
+static void inner_tx(void *ud, const uint8_t *ip_udp, size_t len)
+{
+    struct ims_service *svc = ud;
+
+    (void)pcap_writer_write(svc->ips.inner_pcap, ip_udp, len);
+}
+
+static void inner_open(struct ims_service *svc)
+{
+    if (svc->ips.inner_path[0] == '\0')
+        return;
+    if (pcap_writer_open(&svc->ips.inner_pcap, svc->ips.inner_path) < 0) {
+        LOG_WRN(IMS, "pcap: cannot open inner capture %s; inner capture disabled",
+                svc->ips.inner_path);
+        return;
+    }
+    ims_ipsec_set_inner_observer(svc->ips.ip, inner_tx, svc);
+    LOG_INF(IMS, "pcap: capturing IMS SIP in clear, before ESP and after it, to %s",
+            svc->ips.inner_path);
 }
 
 /* The registration's verdict: the 401's RAND is the temporary set's. */
@@ -219,6 +250,7 @@ int ims_svc_ipsec_worker_start(struct ims_service *svc)
     svc->ips.sec_ops = (struct ims_reg_sec_ops){ .retransmit = sec_retransmit,
                                                  .judge = sec_judge, .u = svc };
     ims_reg_set_sec(&svc->reg, &svc->ips.sec_ops);
+    inner_open(svc);
     engine_security(svc, true);
     ims_svc_ipsec_publish(svc);
     return 0;
@@ -241,6 +273,8 @@ void ims_svc_ipsec_worker_free(struct ims_service *svc)
     ims_reg_set_sec(&svc->reg, NULL);
     ims_ipsec_destroy(svc->ips.ip);
     svc->ips.ip = NULL;
+    pcap_writer_close(svc->ips.inner_pcap);
+    svc->ips.inner_pcap = NULL;
     ims_svc_ipsec_publish(svc);
 }
 
@@ -733,6 +767,8 @@ static void rx_esp(struct ims_service *svc, const struct ims_ip_item *it)
         return;
     }
     svc->ips.c.rx_esp_opened++;
+    /* As ESP released it, before anything judges it. */
+    (void)pcap_writer_write(svc->ips.inner_pcap, inner, n);
     if (temporary) {
         enum ims_sip_kind k = kind_of(svc, inner, n);
 

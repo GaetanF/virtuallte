@@ -192,6 +192,8 @@ TESTS := $(filter-out $(CRYPTO_TESTS) $(CRYPTO_ENGINE_TESTS) $(PJSIP_TESTS),$(TE
 endif
 # The IMS sources ($(wildcard src/ims_service/*.c)) call the crypto facade.
 IMS_SRC += src/common/vlte_crypto.c
+# The inner capture ([pcap] inner_path), written by the IMS worker.
+IMS_SRC += src/common/pcap_writer.c
 
 # libmbim's own parser on the SMS_SEND replies, where its development package
 # is installed (not a build dependency).

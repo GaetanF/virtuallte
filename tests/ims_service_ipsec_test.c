@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <unistd.h>
@@ -268,6 +269,9 @@ static struct seam install(struct ims_service *svc, struct sip_peer *peer, unsig
 /* setup                                                                     */
 /* ------------------------------------------------------------------------ */
 
+/* [pcap] inner_path of the next make(), "" none. */
+static char g_inner_path[256];
+
 static struct ims_service *make(struct sip_peer *peer, struct esp_peer *esp,
                                 enum ue_ims_ipsec_mode ipsec, const struct peer_rule *rules,
                                 size_t n)
@@ -279,6 +283,7 @@ static struct ims_service *make(struct sip_peer *peer, struct esp_peer *esp,
     ims_reg_test_set_backoff(1000, 60000);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.ipsec = ipsec;
+    snprintf(cfg.pcap.inner_path, sizeof(cfg.pcap.inner_path), "%s", g_inner_path);
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
     assert(ims_service_init(&svc, &cfg) == 0);
@@ -6403,6 +6408,245 @@ static void test_status_and_event_key_free(void)
 }
 
 
+/* ------------------------------------------------------------------------ */
+/* the inner capture (A23)                                                   */
+/* ------------------------------------------------------------------------ */
+
+struct pcap_rec { size_t len; uint8_t b[2048]; };
+
+/* The records of a DLT_RAW libpcap file (at most max); -1 when the file
+ * cannot be read or its header is not ours. */
+static int pcap_read(const char *path, struct pcap_rec *r, int max)
+{
+    uint8_t h[24], rh[16];
+    FILE *f = fopen(path, "rb");
+    int n = 0;
+
+    if (!f)
+        return -1;
+    if (fread(h, 1, 24, f) != 24 || h[0] != 0xd4 || h[1] != 0xc3 || h[20] != 101) {
+        fclose(f);
+        return -1;
+    }
+    while (n < max && fread(rh, 1, 16, f) == 16) {
+        size_t len = (size_t)rh[8] | (size_t)rh[9] << 8 | (size_t)rh[10] << 16 |
+                     (size_t)rh[11] << 24;
+
+        assert(len <= sizeof(r[n].b));
+        assert(fread(r[n].b, 1, len, f) == len);
+        r[n++].len = len;
+    }
+    fclose(f);
+    return n;
+}
+
+static const char *pcap_find(const struct pcap_rec *r, int n, const char *start,
+                             uint16_t *sp, uint16_t *dp)
+{
+    for (int i = 0; i < n; i++) {
+        size_t hl = (size_t)(r[i].b[0] & 0x0f) * 4;
+        const char *pl = (const char *)r[i].b + hl + 8;
+
+        if (r[i].len > hl + 8 + strlen(start) && !strncmp(pl, start, strlen(start))) {
+            *sp = (uint16_t)(r[i].b[hl] << 8 | r[i].b[hl + 1]);
+            *dp = (uint16_t)(r[i].b[hl + 2] << 8 | r[i].b[hl + 3]);
+            return pl;
+        }
+    }
+    return NULL;
+}
+
+static char g_pcap_dir[64];
+
+static void pcap_dir(void)
+{
+    snprintf(g_pcap_dir, sizeof(g_pcap_dir), "/tmp/vlte-inner-XXXXXX");
+    assert(mkdtemp(g_pcap_dir));
+}
+
+static void pcap_dir_rm(void)
+{
+    char p[128];
+
+    snprintf(p, sizeof(p), "%s/inner.pcap", g_pcap_dir);
+    unlink(p);
+    assert(rmdir(g_pcap_dir) == 0);
+    g_inner_path[0] = '\0';
+}
+
+static unsigned dir_entries(const char *dir)
+{
+    char cmd[128];
+    FILE *f;
+    unsigned n = 0;
+    char line[256];
+
+    snprintf(cmd, sizeof(cmd), "ls -A %s", dir);
+    f = popen(cmd, "r");
+    assert(f);
+    while (fgets(line, sizeof(line), f))
+        n++;
+    pclose(f);
+    return n;
+}
+
+/* A protected MESSAGE out and its answer in, on the set of start_on_set. */
+static void message_on_set(struct ims_service *svc, struct sip_peer *peer)
+{
+    struct peer_msg m;
+    uint32_t ref = 0;
+
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(peer, "MESSAGE", 1000, &m) == 0 && m.esp_set == 0);
+    /* Its answer opened too: the REGISTER's 200 and the MESSAGE's. */
+    WAIT_INFO(svc, i.rx_esp_opened >= 2);
+}
+
+/* Off by default: no [pcap] inner_path, no file; and with IPsec disabled
+ * nothing ever goes through ESP, so no inner capture is opened. */
+static void test_inner_pcap_off_by_default(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    char p[128];
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.pcap.inner_path[0] == '\0');
+    pcap_dir();
+    g_inner_path[0] = '\0';
+    svc = start_on_set(&peer, &esp, k_accept, 2);
+    message_on_set(svc, &peer);
+    finish(svc, &esp);
+    assert(dir_entries(g_pcap_dir) == 0);
+
+    snprintf(g_inner_path, sizeof(g_inner_path), "%s/inner.pcap", g_pcap_dir);
+    svc = make(&peer, NULL, UE_IMS_IPSEC_DISABLED, k_accept, 2);
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    finish(svc, NULL);
+    snprintf(p, sizeof(p), "%s/inner.pcap", g_pcap_dir);
+    assert(access(p, F_OK) != 0 && errno == ENOENT);
+    pcap_dir_rm();
+    printf("test_inner_pcap_off_by_default: ok\n");
+}
+
+/* Every record UDP (protocol 17), never ESP. */
+static void assert_all_plain_udp(const struct pcap_rec *r, int n)
+{
+    for (int i = 0; i < n; i++)
+        assert(r[i].len > 28 && (r[i].b[0] >> 4) == 4 && r[i].b[9] == 17);
+}
+
+/*
+ * The SIP in clear on both sides of ESP: the MESSAGE as it enters ESP,
+ * with the ports the set sends it from and to (port_uc -> port_ps,
+ * 33203.txt:1357), and its answer as ESP releases it, with the ports of
+ * the SA it came on; every record plain UDP.
+ */
+static void test_inner_pcap_plain_sip_both_directions(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static struct pcap_rec r[32];
+    struct ims_service *svc;
+    struct seam st;
+    uint16_t sp = 0, dp = 0;
+    int n;
+
+    pcap_dir();
+    snprintf(g_inner_path, sizeof(g_inner_path), "%s/inner.pcap", g_pcap_dir);
+    svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    install(svc, &peer, 0, true);
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    message_on_set(svc, &peer);
+    st = seam_run(svc, (struct seam){ .op = SEAM_STATUS });
+    assert(st.st.n_sets == 1);
+    finish(svc, &esp);
+
+    n = pcap_read(g_inner_path, r, 32);
+    assert(n >= 4);
+    assert_all_plain_udp(r, n);
+    assert(pcap_find(r, n, "MESSAGE sip:", &sp, &dp));
+    assert(sp == st.st.sets[0].port_uc && dp == st.st.sets[0].port_ps);
+    assert(pcap_find(r, n, "REGISTER sip:", &sp, &dp));
+    assert(sp == st.st.sets[0].port_uc && dp == st.st.sets[0].port_ps);
+    /* The answers as the peer sends them, on IN_PC_US (port_pc ->
+     * port_us), the ports of the SA they arrived on. */
+    assert(pcap_find(r, n, "SIP/2.0 2", &sp, &dp));
+    assert(sp == st.st.sets[0].port_pc && dp == st.st.sets[0].port_us);
+    pcap_dir_rm();
+    printf("test_inner_pcap_plain_sip_both_directions: ok\n");
+}
+
+/* 0640 whatever the umask (PCAP_FILE_MODE). */
+static void test_inner_pcap_mode_0640(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc;
+    struct stat sb;
+    mode_t old;
+
+    pcap_dir();
+    snprintf(g_inner_path, sizeof(g_inner_path), "%s/inner.pcap", g_pcap_dir);
+    old = umask(0);
+    svc = start_on_set(&peer, &esp, k_accept, 2);
+    umask(old);
+    message_on_set(svc, &peer);
+    finish(svc, &esp);
+    assert(stat(g_inner_path, &sb) == 0);
+    assert((sb.st_mode & 07777) == 0640);
+    pcap_dir_rm();
+    printf("test_inner_pcap_mode_0640: ok\n");
+}
+
+/* What the service hands to the IMS PDU (what the bridge's main capture
+ * writes, state_bridge.c bridge_ims_ip_uplink_cb) stays ESP with the inner
+ * capture on: the inner one is a second view, never a change of the wire. */
+static struct { unsigned esp, udp_sip; } g_wire;
+
+static int wire_tap(const uint8_t *packet, size_t len, void *ud)
+{
+    if (len > 20 && (packet[0] >> 4) == 4) {
+        if (packet[9] == 50)
+            g_wire.esp++;
+        else if (packet[9] == 17)
+            g_wire.udp_sip++;
+    }
+    return peer_tx(packet, len, ud);
+}
+
+static void test_main_pcap_still_esp(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static struct pcap_rec r[32];
+    struct ims_service *svc;
+    int n;
+
+    pcap_dir();
+    snprintf(g_inner_path, sizeof(g_inner_path), "%s/inner.pcap", g_pcap_dir);
+    memset(&g_wire, 0, sizeof(g_wire));
+    svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    ims_service_set_tx_callback(svc, wire_tap, &peer);
+    install(svc, &peer, 0, true);
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    message_on_set(svc, &peer);
+    finish(svc, &esp);
+    n = pcap_read(g_inner_path, r, 32);
+    assert(n >= 4);
+    /* REGISTER and MESSAGE at least went out, all ESP, none in clear. */
+    assert(g_wire.esp >= 2 && g_wire.udp_sip == 0);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    pcap_dir_rm();
+    printf("test_main_pcap_still_esp: ok\n");
+}
+
+
 static bool selected(const char *name)
 {
     const char *only = getenv("TEST_ONLY");
@@ -6470,6 +6714,10 @@ int main(int argc, char **argv)
     RUN(test_generation_bumped_by_notify_locked_only);
     RUN(test_learn_write_failure_status_not_validated);
     RUN(test_status_and_event_key_free);
+    RUN(test_inner_pcap_off_by_default);
+    RUN(test_inner_pcap_plain_sip_both_directions);
+    RUN(test_inner_pcap_mode_0640);
+    RUN(test_main_pcap_still_esp);
     RUN(test_cur_expiry_starts_initial_registration);
     RUN(test_sweep_abandoned_register_not_n2);
     RUN(test_plain_2xx_to_bootstrap_abandons_without_n2);

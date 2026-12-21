@@ -272,6 +272,35 @@ static void test_bool_keys(void)
     }
 }
 
+/* [pcap] inner_path (A23): the IMS SIP in clear before ESP and after it,
+ * a capture of its own, off by default; never the main capture's file,
+ * never a truncated path. */
+static void test_pcap_inner_path(void)
+{
+    struct ue_instance_config cfg;
+    char buf[512];
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    assert(cfg.pcap.inner_path[0] == '\0');
+    assert(load_snippet(&cfg, "[pcap]\ninner_path = /tmp/ims-inner.pcap\n") == 0);
+    assert(!strcmp(cfg.pcap.inner_path, "/tmp/ims-inner.pcap"));
+    /* Independent of the main capture's switch. */
+    assert(!cfg.pcap.enabled && cfg.pcap.path[0] == '\0');
+    /* The main capture's file: refused, the two would truncate each other. */
+    assert(load_snippet(&cfg, "[pcap]\nenabled = yes\npath = /tmp/a.pcap\n"
+                              "inner_path = /tmp/a.pcap\n") != 0);
+    assert(strstr(g_err, "[pcap] inner_path"));
+    /* The same path with the main capture off is no clash. */
+    assert(load_snippet(&cfg, "[pcap]\npath = /tmp/a.pcap\ninner_path = /tmp/a.pcap\n") == 0);
+    /* Too long for the field: refused, never cut to another path. */
+    memset(buf, 0, sizeof(buf));
+    snprintf(buf, sizeof(buf), "[pcap]\ninner_path = /tmp/");
+    memset(buf + strlen(buf), 'x', 300);
+    strcat(buf, "\n");
+    assert(load_snippet(&cfg, buf) != 0);
+    assert(strstr(g_err, "[pcap] inner_path"));
+}
+
 static void test_ims_ipsec_keys(void)
 {
     struct ue_instance_config cfg;
@@ -1142,6 +1171,7 @@ int main(void)
     test_load_file();
     test_pdu_type_line();
     test_voice();
+    test_pcap_inner_path();
     test_ims_ipsec_keys();
     test_ims_aka_policy_keys();
     test_lab_legacy_with_required_is_config_error();

@@ -159,6 +159,14 @@ struct ims_ipsec;                       /* opaque; worker-only */
 int  ims_ipsec_create(struct ims_ipsec **out, const struct ims_ipsec_cfg *cfg);
 /* Wipes every set, key and offer, then frees. NULL is a no-op. */
 void ims_ipsec_destroy(struct ims_ipsec *ip);
+/*
+ * Called by ims_ipsec_protect with each datagram it has just protected, in
+ * clear, as it entered ESP: its ports already those of the set (port_uc ->
+ * port_ps). The buffer is wiped once fn returns; fn must not keep it. NULL
+ * fn: none (the default). Used for the inner capture ([pcap] inner_path).
+ */
+typedef void (*ims_ipsec_inner_fn)(void *ud, const uint8_t *ip_udp, size_t len);
+void ims_ipsec_set_inner_observer(struct ims_ipsec *ip, ims_ipsec_inner_fn fn, void *ud);
 /* A new IP address or P-CSCF: port_us is chosen again at the next offer
  * (ims_ipsec_reset_ports on the object's allocator). */
 void ims_ipsec_reset_local_ports(struct ims_ipsec *ip);

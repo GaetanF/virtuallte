@@ -852,6 +852,13 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
                 cfg->pcap.enabled = b;
             } else if (!strcasecmp(key, "path")) {
                 snprintf(cfg->pcap.path, sizeof(cfg->pcap.path), "%s", value);
+            } else if (!strcasecmp(key, "inner_path")) {
+                if (strlen(value) >= sizeof(cfg->pcap.inner_path)) {
+                    set_err(err, err_cap, "[pcap] inner_path: too long (%zu bytes at most)",
+                            sizeof(cfg->pcap.inner_path) - 1);
+                    goto fail;
+                }
+                memcpy(cfg->pcap.inner_path, value, strlen(value) + 1);
             }
         } else if (!strcasecmp(section, "usb")) {
             if (parse_usb_key(&cfg->usb, key, value) < 0) {
@@ -949,6 +956,13 @@ close:
                 "the historical Digest is never answered with IPsec required");
         return -1;
     }
+    /* Two writers truncating one file: neither capture would be readable. */
+    if (cfg->pcap.enabled && cfg->pcap.path[0] != '\0' &&
+        !strcmp(cfg->pcap.path, cfg->pcap.inner_path)) {
+        set_err(err, err_cap, "[pcap] inner_path=%s: the main capture's file "
+                "(path), give each capture its own", cfg->pcap.inner_path);
+        return -1;
+    }
     if (resolve_sim_opc(&cfg->sim, sc->sim.op ? sc->sim.op_hex : NULL,
                         sc->sim.opc, sc->sim.key, err, err_cap) < 0)
         return -1;
@@ -1037,6 +1051,7 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     /* Capture is opt-in: opening a file on every start would surprise users. */
     cfg->pcap.enabled = false;
     cfg->pcap.path[0] = '\0';
+    cfg->pcap.inner_path[0] = '\0';
     cfg->debug.backstop_ms = 1000;
 
 
