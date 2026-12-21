@@ -5239,6 +5239,25 @@ static void test_sa_expiry_in_loss_bootstraps(void)
     printf("test_sa_expiry_in_loss_bootstraps: ok\n");
 }
 
+/* The call released within `ms`, its end in the call list: `why`, `cause`. */
+static bool call_ended_as(struct ims_service *svc, uint32_t id, enum ims_call_end_reason why,
+                          uint32_t cause, unsigned ms)
+{
+    struct ims_call_info c[8];
+    uint64_t end = test_now_ms() + ms;
+
+    for (;;) {
+        size_t n = ims_service_call_list(svc, c, 8, NULL);
+
+        for (size_t k = 0; k < n; k++)
+            if (c[k].id == id && c[k].state == IMS_CALL_RELEASED)
+                return c[k].end_reason == why && c[k].end_cause == cause;
+        if (test_now_ms() >= end)
+            return false;
+        ms_sleep(5);
+    }
+}
+
 /*
  * An active call whose SA set goes (its lifetime ends, the expiry the
  * worker's tick applies): the dialog was bound to the protected ports,
@@ -5258,9 +5277,7 @@ static void test_call_ends_on_sa_gone(void)
     };
     struct ims_service *svc = voice_make(&peer, &esp, rules, 3);
     struct peer_msg sm1, sm7, inv, ack, b;
-    struct ims_call_info c[4];
     uint32_t id = 0;
-    size_t n;
     char v[512];
 
     peer_activate(&peer);
@@ -5277,22 +5294,7 @@ static void test_call_ends_on_sa_gone(void)
     seam_run(svc, (struct seam){ .op = SEAM_AGE, .now_off = 300 });
     WAIT_INFO(svc, i.status.n_sets == 0);
     /* Released, its end in the list: sa_gone, 38, nothing sent. */
-    {
-        bool seen = false;
-        uint64_t end = test_now_ms() + 1000;
-
-        while (!seen && test_now_ms() < end) {
-            n = ims_service_call_list(svc, c, 4, NULL);
-            for (size_t k = 0; k < n; k++)
-                if (c[k].id == id && c[k].state == IMS_CALL_RELEASED) {
-                    assert(c[k].end_reason == IMS_CALL_END_SA_GONE && c[k].end_cause == 38);
-                    seen = true;
-                }
-            if (!seen)
-                ms_sleep(5);
-        }
-        assert(seen);
-    }
+    assert(call_ended_as(svc, id, IMS_CALL_END_SA_GONE, 38, 1000));
     /* The bootstrap; never a BYE, protected or not. */
     assert(peer_wait(&peer, "REGISTER", 3000, &b) == 0);
     assert(b.esp_set == -1 && !same_call_id(&sm7, &b) && empty_response(&b));
@@ -5303,6 +5305,54 @@ static void test_call_ends_on_sa_gone(void)
     assert(ipinfo(svc).tx_refused_unprotected == 0);
     finish(svc, &esp);
     printf("test_call_ends_on_sa_gone: ok\n");
+}
+
+/*
+ * An active protected call when a MESSAGE gets no answer (its Timer F):
+ * the flow fails, its sets go with it (24229a.txt:5025). The call's dialog
+ * was on the set's protected ports: it ends at once, sa_gone, with nothing
+ * sent; the bootstrap follows. (With ipsec = disabled the same loss keeps
+ * the call: test_call_kept_through_request_loss.)
+ */
+static void test_call_ends_on_sa_gone_request_loss(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 600 },
+        { .method = "MESSAGE", .act = PEER_ACT_SILENT },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = voice_make(&peer, &esp, rules, 4);
+    struct peer_msg sm1, sm7, inv, ack, msg, b;
+    uint32_t id = 0, ref = 0;
+    char v[512];
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0 && id != 0);
+    assert(peer_wait(&peer, "INVITE ", 3000, &inv) == 0 && inv.esp_set == sm7.esp_set);
+    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+                 "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
+    assert(peer_wait(&peer, "ACK ", 3000, &ack) == 0 && ack.esp_set == sm7.esp_set);
+    assert(call_reaches(svc, id, IMS_CALL_ACTIVE, 1000));
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 2000, &msg) == 0 && msg.esp_set == sm7.esp_set);
+    /* Its Timer F (3.2 s), the flow's sets removed, the bootstrap. */
+    assert(peer_wait(&peer, "REGISTER", 8000, &b) == 0);
+    assert(b.esp_set == -1 && !same_call_id(&sm7, &b) && empty_response(&b));
+    hdr_of(&b, "Security-Client", v, sizeof(v));
+    WAIT_INFO(svc, i.status.n_sets == 0);
+    assert(call_ended_as(svc, id, IMS_CALL_END_SA_GONE, 38, 1000));
+    ms_sleep(300);
+    assert(peer_count(&peer, "BYE") == 0);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    assert(ipinfo(svc).tx_refused_unprotected == 0);
+    finish(svc, &esp);
+    printf("test_call_ends_on_sa_gone_request_loss: ok\n");
 }
 
 /* ------------------------------------------------------------------------ */
@@ -5812,6 +5862,7 @@ int main(int argc, char **argv)
     RUN(test_binding_expired_in_loss_initial_register_with_security_client);
     RUN(test_sa_expiry_in_loss_bootstraps);
     RUN(test_call_ends_on_sa_gone);
+    RUN(test_call_ends_on_sa_gone_request_loss);
     RUN(test_dl_esp_flushed_at_pdu_loss_counted);
     RUN(test_dl_esp_queued_while_sadb_destroyed);
     RUN(test_two_instances_isolated);

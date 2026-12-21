@@ -896,19 +896,16 @@ static void ims_svc_ipsec_tick(struct ims_service *svc, uint64_t now)
         if (waited)
             ims_svc_register_sec_failed(svc, 0, IMS_IPSEC_R_TEMP_EXPIRED);
     }
-    /* The set in use expired and none replaced it: the calls' dialogs were
-     * on its protected ports, nothing more can be sent for them; they end
-     * with nothing sent. With the registration standing on it, no request
-     * can be protected any more: an initial registration. */
-    if (cur && !ims_ipsec_set_alive(x->ip, cur) && !set_in_role(x->ip, IMS_IPSEC_ROLE_CUR)) {
-        ims_voice_end(svc, IMS_CALL_END_SA_GONE);
-        if (svc->reg.state == IMS_REG_REGISTERED || svc->reg.state == IMS_REG_REFRESHING)
-            ims_svc_register_again(svc, "security associations expired");
-    }
+    /* The set in use expired while the registration stands on it: no
+     * request can be protected any more; an initial registration. */
+    if (cur && !ims_ipsec_set_alive(x->ip, cur) && !set_in_role(x->ip, IMS_IPSEC_ROLE_CUR) &&
+        (svc->reg.state == IMS_REG_REGISTERED || svc->reg.state == IMS_REG_REFRESHING))
+        ims_svc_register_again(svc, "security associations expired");
 }
 
 void ims_svc_ipsec_cycle(struct ims_service *svc)
 {
+    ims_ipsec_set_id cur;
     uint64_t now;
 
 #ifdef IMS_IPSEC_TESTING
@@ -921,6 +918,16 @@ void ims_svc_ipsec_cycle(struct ims_service *svc)
     if (ims_ipsec_next_deadline(svc->ips.ip) <= now) {
         ims_svc_ipsec_tick(svc, now);
     }
+    /* The set in use gone (expired, or removed with the flow) and none
+     * replacing it: the calls' dialogs were on its protected ports, nothing
+     * more can be sent for them, protected or not; they end with nothing
+     * sent. A re-REGISTER's Timer F ends them itself (flow_failed, in this
+     * pass), and the PDU's end or a new IP ended them before the sets
+     * went. */
+    cur = set_in_role(svc->ips.ip, IMS_IPSEC_ROLE_CUR);
+    if (svc->ips.cur_seen && !cur && !svc->flow_failed)
+        ims_voice_end(svc, IMS_CALL_END_SA_GONE);
+    svc->ips.cur_seen = cur;
     if (svc->ips.sweep_due) {
         unsigned n;
 

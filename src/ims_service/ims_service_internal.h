@@ -98,6 +98,8 @@ struct ims_svc_ipsec {
  * answering the challenge went unanswered. */
     ims_ipsec_set_id auth_set;
     ims_ipsec_set_id rsp_set;
+    /* The set in use at the worker's last IPsec pass (0: none). */
+    ims_ipsec_set_id cur_seen;
     bool await_expiry;
     bool icv_on_register;
     /* The REGISTER last built answers the challenge, for its temporary
