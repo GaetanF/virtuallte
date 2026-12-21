@@ -268,9 +268,11 @@ def _write_secret(fd, data):
         view.release()
 
 
-def _remove_created(path, st):
-    """Unlink path only if it is still the file this process created."""
+def _remove_created(path, fd):
+    """Unlink path only if it is still the file this process created, fd
+    still open on it (its inode cannot be reused meanwhile)."""
     try:
+        st = os.fstat(fd)
         now = os.lstat(path)
     except OSError:
         return
@@ -295,7 +297,6 @@ def cmd_ims_ipsec_export(client, args):
     except OSError as e:
         raise ExportError("file", "%s: %s" % (path, os.strerror(e.errno)
                                               if e.errno else e))
-    st = os.fstat(fd)
     data = bytearray()
     done = False
     try:
@@ -315,9 +316,11 @@ def cmd_ims_ipsec_export(client, args):
         done = True
     finally:
         _zero(data)
-        os.close(fd)
-        if not done:
-            _remove_created(path, st)
+        try:
+            if not done:
+                _remove_created(path, fd)
+        finally:
+            os.close(fd)
     print(EXPORT_WARNING % path, file=sys.stderr)
     out = {"file": path, "format": "wireshark-esp_sa", "sa_count": sas}
     return out, ["%s: %d security associations (Wireshark esp_sa)" % (path, sas)]

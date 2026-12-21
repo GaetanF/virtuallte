@@ -920,6 +920,39 @@ class Export(CliTest):
         self.assertFalse(flags & os.O_TRUNC)
         self.assertIn(fd, syncs)
 
+    def test_cli_export_fd_held_until_removed(self):
+        """On failure the file is compared and unlinked while vlte still
+        holds it open: its inode cannot be reused by another file in
+        between."""
+        from vlte import cli
+        self.server("ue1", {EXPORT_CMD: Err("not_found", "no set")})
+        real_open, real_close, real_unlink = os.open, os.close, os.unlink
+        events, fds = [], []
+
+        def spy_open(path, flags, mode=0o777, *a, **kw):
+            fd = real_open(path, flags, mode, *a, **kw)
+            if path == self.out:
+                fds.append(fd)
+            return fd
+
+        def spy_close(fd):
+            if fd in fds:
+                events.append("close")
+            return real_close(fd)
+
+        def spy_unlink(path, *a, **kw):
+            if path == self.out:
+                events.append("unlink")
+            return real_unlink(path, *a, **kw)
+
+        with mock.patch.object(os, "open", spy_open), \
+                mock.patch.object(os, "close", spy_close), \
+                mock.patch.object(os, "unlink", spy_unlink):
+            out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", self.out)
+        self.assertEqual(rc, 1)
+        self.assertFalse(os.path.lexists(self.out))
+        self.assertEqual(events, ["unlink", "close"])
+
     def test_cli_export_failure_never_removes_a_replacement(self):
         """On failure, only the file vlte created is removed: one put at
         FILE in between by someone else stays."""
