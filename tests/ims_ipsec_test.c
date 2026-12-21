@@ -2296,8 +2296,39 @@ static void test_check_challenge_refusals(void)
     printf("test_check_challenge_refusals: ok\n");
 }
 
+/* Every reason, state and role has its own name (the status and the
+ * control socket print them; the CLI explains each reason): none is "?",
+ * no two are the same, and the value past the last is "?". */
+static void test_names_complete(void)
+{
+    for (int r = 0; r < IMS_IPSEC_R_COUNT; r++) {
+        const char *n = ims_ipsec_reason_name((enum ims_ipsec_reason)r);
+
+        assert(n && *n && strcmp(n, "?"));
+        for (int q = 0; q < r; q++)
+            assert(strcmp(n, ims_ipsec_reason_name((enum ims_ipsec_reason)q)));
+    }
+    assert(!strcmp(ims_ipsec_reason_name(IMS_IPSEC_R_COUNT), "?"));
+    assert(!strcmp(ims_ipsec_reason_name((enum ims_ipsec_reason)-1), "?"));
+    for (int st = 0; st < IMS_IPSEC_STATE_COUNT; st++) {
+        const char *n = ims_ipsec_state_name((enum ims_ipsec_state)st);
+
+        assert(n && *n && strcmp(n, "?"));
+        for (int q = 0; q < st; q++)
+            assert(strcmp(n, ims_ipsec_state_name((enum ims_ipsec_state)q)));
+    }
+    assert(!strcmp(ims_ipsec_state_name(IMS_IPSEC_STATE_COUNT), "?"));
+    assert(!strcmp(ims_ipsec_role_name(IMS_IPSEC_ROLE_CUR), "cur"));
+    assert(!strcmp(ims_ipsec_role_name(IMS_IPSEC_ROLE_NEXT), "next"));
+    assert(!strcmp(ims_ipsec_role_name(IMS_IPSEC_ROLE_OLD), "old"));
+    assert(!strcmp(ims_ipsec_role_name(0), "?") &&
+           !strcmp(ims_ipsec_role_name(IMS_IPSEC_ROLE_OLD + 1), "?"));
+    printf("test_names_complete: ok\n");
+}
+
 int main(void)
 {
+    test_names_complete();
     test_suite_mapping_identity();
     test_check_challenge_changes_nothing();
     test_check_challenge_refusals();

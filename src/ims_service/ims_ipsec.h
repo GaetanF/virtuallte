@@ -120,17 +120,24 @@ void ims_ipsec_reset_ports(struct ims_ipsec_alloc *a);
 typedef uint32_t ims_ipsec_set_id;     /* 0 = none; never reused within a process */
 
 enum ims_ipsec_state { IMS_IPSEC_NONE, IMS_IPSEC_OFFERED, IMS_IPSEC_TEMPORARY,
-                       IMS_IPSEC_ESTABLISHED, IMS_IPSEC_FAILED };
+                       IMS_IPSEC_ESTABLISHED, IMS_IPSEC_FAILED,
+                       IMS_IPSEC_STATE_COUNT /* not a state */ };
 enum ims_ipsec_reason { IMS_IPSEC_R_NONE, IMS_IPSEC_R_NO_SERVER,
     IMS_IPSEC_R_BAD_SERVER, IMS_IPSEC_R_NO_COMMON, IMS_IPSEC_R_AUTH,
     IMS_IPSEC_R_REJECTED_494, IMS_IPSEC_R_REJECTED_421,
     IMS_IPSEC_R_UNPROTECTED_OK, IMS_IPSEC_R_ICV_ON_REGISTER,
     IMS_IPSEC_R_TEMP_EXPIRED, IMS_IPSEC_R_NO_PORT, IMS_IPSEC_R_RAND_REUSED,
     IMS_IPSEC_R_RETRANSMIT, IMS_IPSEC_R_STATE_IO, IMS_IPSEC_R_CRYPTO, IMS_IPSEC_R_SA_DEAD,
-    IMS_IPSEC_R_SPI_CLASH, IMS_IPSEC_R_NO_ROOM };
+    IMS_IPSEC_R_SPI_CLASH, IMS_IPSEC_R_NO_ROOM,
+    IMS_IPSEC_R_COUNT /* not a reason */ };
 
-/* A static name for a reason ("none", "no-server", ...). */
+/* A static name for a reason ("none", "no-server", ...), each its own;
+ * "?" for a value that is no reason. Printed by the status and the control
+ * socket, explained by the CLI (one entry per name). */
 const char *ims_ipsec_reason_name(enum ims_ipsec_reason r);
+/* A static name for a state ("none", "offered", "temporary",
+ * "established", "failed"); "?" for a value that is no state. */
+const char *ims_ipsec_state_name(enum ims_ipsec_state s);
 
 struct ims_ipsec_cfg {
     enum ue_ims_ipsec_policy policy;
@@ -319,6 +326,8 @@ uint64_t ims_ipsec_next_deadline(const struct ims_ipsec *ip); /* UINT64_MAX: non
 void ims_ipsec_tick(struct ims_ipsec *ip, uint64_t now_ms);
 
 enum { IMS_IPSEC_ROLE_CUR = 1, IMS_IPSEC_ROLE_NEXT, IMS_IPSEC_ROLE_OLD };
+/* "cur", "next", "old"; "?" for any other value. */
+const char *ims_ipsec_role_name(unsigned role);
 struct ims_ipsec_set_status {
     ims_ipsec_set_id id; uint8_t role;          /* cur, next, old */
     bool temporary; enum ims_sec_suite suite;

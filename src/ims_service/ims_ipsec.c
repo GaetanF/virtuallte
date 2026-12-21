@@ -236,8 +236,33 @@ const char *ims_ipsec_reason_name(enum ims_ipsec_reason r)
         [IMS_IPSEC_R_SA_DEAD] = "sa-dead", [IMS_IPSEC_R_SPI_CLASH] = "spi-clash",
         [IMS_IPSEC_R_NO_ROOM] = "no-room",
     };
+    _Static_assert(sizeof(N) / sizeof(N[0]) == IMS_IPSEC_R_COUNT,
+                   "a reason without a name");
 
     return (unsigned)r < sizeof(N) / sizeof(N[0]) && N[r] ? N[r] : "?";
+}
+
+const char *ims_ipsec_state_name(enum ims_ipsec_state st)
+{
+    static const char *const N[] = {
+        [IMS_IPSEC_NONE] = "none", [IMS_IPSEC_OFFERED] = "offered",
+        [IMS_IPSEC_TEMPORARY] = "temporary", [IMS_IPSEC_ESTABLISHED] = "established",
+        [IMS_IPSEC_FAILED] = "failed",
+    };
+    _Static_assert(sizeof(N) / sizeof(N[0]) == IMS_IPSEC_STATE_COUNT,
+                   "a state without a name");
+
+    return (unsigned)st < sizeof(N) / sizeof(N[0]) && N[st] ? N[st] : "?";
+}
+
+const char *ims_ipsec_role_name(unsigned role)
+{
+    switch (role) {
+    case IMS_IPSEC_ROLE_CUR:  return "cur";
+    case IMS_IPSEC_ROLE_NEXT: return "next";
+    case IMS_IPSEC_ROLE_OLD:  return "old";
+    }
+    return "?";
 }
 
 static void counters_add(struct ims_esp_counters *t, const struct ims_esp_counters *c)
