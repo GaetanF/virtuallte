@@ -1083,6 +1083,7 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->akav2_held = keep.akav2_held;
     reg->akav1_selected = keep.akav1_selected;
     reg->learn_failures = keep.learn_failures;
+    reg->learn_io_failures = keep.learn_io_failures;
     /* The access is the radio's, not the session's. */
     reg->access = keep.access;
     /* The copy held the identity and the AKA keys: none of it outlives
@@ -1967,6 +1968,7 @@ static void learn_from_success(struct ims_registration *reg,
     }
     reg->learn_failures++;
     if (rc == USIM_ST_IO) {
+        reg->learn_io_failures++;
         LOG_ERR(IMS, "IMS AKA: usim_state_io: AKAv2 learned for %s but not "
                 "durable (pending, enforced in memory)", realm);
         return;

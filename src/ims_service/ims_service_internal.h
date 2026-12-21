@@ -79,6 +79,8 @@ struct ims_svc_ipsec {
     enum ims_ipsec_state published_state;
     uint8_t published_n_sets;
     int published_reason;
+    uint32_t published_rekeys;
+    ims_ipsec_set_id published_ids[3];  /* by role: cur, next, old (0: none) */
 
     /* The 401 being judged (ims_svc_ipsec_on_401): its Security-Server
      * values (n_srv -1: unreadable), the verdicts and the reason of the
@@ -218,6 +220,17 @@ struct ims_service {
     bool mo_identity;       /* registered with an identity for MO requests */
     unsigned aka_keys_anomalies;  /* 401s that carried CK/IK */
     struct ims_service_reg_info info;   /* counters, published each cycle */
+    /* The IMS status generation (ims_service_generation), moved only by
+     * ims_svc_changed_locked; what the registration's events carried at
+     * its last move. */
+    uint32_t ims_gen;
+    struct {
+        bool registered, pcscf_in_use, akav2_held;
+        uint8_t pcscf[4];
+        enum ims_level level;
+        unsigned akav1, learn_failures, learn_io;
+        char impu[IMS_SIP_URI_MAX];
+    } ev_reg;
     int init_rc;
     bool init_done;
     /* The IMS PDU session as pushed, normalised (no address and no P-CSCF
@@ -358,6 +371,9 @@ bool ims_service_request_ended(struct ims_service *svc, uint32_t binding,
 
 /* svc->lock held: tell the frontends something they poll changed. */
 void ims_service_notify_locked(struct ims_service *svc);
+/* svc->lock held: what the ims events carry changed: the generation moves
+ * and the frontends are told (the one place it moves). */
+void ims_svc_changed_locked(struct ims_service *svc);
 
 /* ---- IMS IPsec (ims_service_ipsec.c) ----
  * Every function but init and has_work_locked runs on the worker. Without

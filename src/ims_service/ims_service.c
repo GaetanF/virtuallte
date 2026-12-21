@@ -1451,6 +1451,38 @@ void ims_service_notify_locked(struct ims_service *svc)
         svc->notify_cb(svc->notify_cb_data);
 }
 
+void ims_svc_changed_locked(struct ims_service *svc)
+{
+    svc->ims_gen++;
+    ims_service_notify_locked(svc);
+}
+
+/* svc->lock held, after the registration's snapshot: the generation moves
+ * when what the registration's events carry changed. */
+static void reg_events_locked(struct ims_service *svc)
+{
+    const struct ims_service_reg_info *i = &svc->info;
+    bool pcscf_same = svc->ev_reg.pcscf_in_use == i->pcscf_in_use &&
+                      (!i->pcscf_in_use || !memcmp(svc->ev_reg.pcscf, i->pcscf_used, 4));
+
+    if (svc->ev_reg.registered == svc->registered && pcscf_same &&
+        svc->ev_reg.level == i->levels.level && svc->ev_reg.akav1 == i->akav1_answers &&
+        svc->ev_reg.learn_failures == i->learn_failures &&
+        svc->ev_reg.learn_io == i->learn_io_failures &&
+        svc->ev_reg.akav2_held == i->akav2_held && !strcmp(svc->ev_reg.impu, i->impu))
+        return;
+    svc->ev_reg.registered = svc->registered;
+    svc->ev_reg.pcscf_in_use = i->pcscf_in_use;
+    memcpy(svc->ev_reg.pcscf, i->pcscf_used, 4);
+    svc->ev_reg.level = i->levels.level;
+    svc->ev_reg.akav1 = i->akav1_answers;
+    svc->ev_reg.learn_failures = i->learn_failures;
+    svc->ev_reg.learn_io = i->learn_io_failures;
+    svc->ev_reg.akav2_held = i->akav2_held;
+    snprintf(svc->ev_reg.impu, sizeof(svc->ev_reg.impu), "%s", i->impu);
+    ims_svc_changed_locked(svc);
+}
+
 static void publish_registered(struct ims_service *svc)
 {
     bool reg = ims_reg_is_registered(&svc->reg);
@@ -1496,6 +1528,16 @@ static void publish_registered(struct ims_service *svc)
     svc->info.regevent_ignored = svc->regevent_ignored;
     svc->info.regevent_actions = svc->regevent_actions;
     svc->info.regevent_last = (int)svc->regevent_last;
+    snprintf(svc->info.impu, sizeof(svc->info.impu), "%s", svc->reg.id.impu);
+    svc->info.expires_at_ms = reg ? svc->reg.expires_at_ms : 0;
+    svc->info.aka_policy = svc->reg.id.aka_policy;
+    svc->info.aka_alg = svc->reg.challenge_alg;
+    svc->info.akav1_answers = svc->reg.akav1_selected;
+    svc->info.learn_failures = svc->reg.learn_failures;
+    svc->info.learn_io_failures = svc->reg.learn_io_failures;
+    svc->info.akav2_held = svc->reg.akav2_held;
+    svc->info.challenge_retransmits = svc->reg.sec_retransmits;
+    reg_events_locked(svc);
     pthread_mutex_unlock(&svc->lock);
     ims_svc_ipsec_publish(svc);
 }
@@ -2423,6 +2465,18 @@ uint32_t ims_service_registration_generation(struct ims_service *svc)
         return 0;
     pthread_mutex_lock(&svc->lock);
     g = svc->registered_gen;
+    pthread_mutex_unlock(&svc->lock);
+    return g;
+}
+
+uint32_t ims_service_generation(struct ims_service *svc)
+{
+    uint32_t g;
+
+    if (!svc)
+        return 0;
+    pthread_mutex_lock(&svc->lock);
+    g = svc->ims_gen;
     pthread_mutex_unlock(&svc->lock);
     return g;
 }

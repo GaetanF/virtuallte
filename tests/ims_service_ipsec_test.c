@@ -236,6 +236,9 @@ static void seam_fn(struct ims_ipsec *ip, void *ud)
         if (s->registered)
             ims_ipsec_on_registered(ip, s->now_off ? 0 : 600,
                                     ims_service_now_ms() + (uint64_t)s->now_off);
+        /* No peer: the UE's side alone (status tests). */
+        if (!s->peer)
+            break;
         pthread_mutex_lock(&s->peer->lock);
         s->peer_set = esp_peer_install(s->peer->esp, IMS_SEC_SUITE_AES_GCM_US, CK, IK,
                                        &ue, spi_pc, spi_ps, port_pc, port_ps);
@@ -2590,6 +2593,7 @@ static void test_ipsec_change_notifies(void)
     finish(svc, NULL);
     printf("test_ipsec_change_notifies: ok\n");
 }
+
 
 /* ------------------------------------------------------------------------ */
 /* the seam                                                                  */
@@ -6099,6 +6103,306 @@ static void test_two_instances_isolated(void)
     printf("test_two_instances_isolated: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* status and events (vlte ims ...)                                          */
+/* ------------------------------------------------------------------------ */
+
+/* The notify callback of the generation test: under the service lock, the
+ * generation is read where it is moved (white-box). */
+static uint32_t g_gen_seen, g_gen_bumps;
+static unsigned g_gen_notifies;
+
+static void gen_notify(void *ud)
+{
+    struct ims_service *svc = ud;
+
+    g_gen_notifies++;
+    if (svc->ims_gen != g_gen_seen) {
+        g_gen_bumps += svc->ims_gen - g_gen_seen;
+        g_gen_seen = svc->ims_gen;
+    }
+}
+
+/* What vlte ims status reads: the P-CSCF in use, the public identity, the
+ * binding's expiry, the AKA policy and algorithm, the IPsec policy. */
+static void test_ims_status_fields(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm7;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept, 2, &sm7);
+    struct ims_service_reg_info r;
+    uint64_t now = ims_service_now_ms();
+
+    WAIT_REG(svc, ri.registered && ri.expires_at_ms > 0);
+    r = reginfo(svc);
+    assert(r.pcscf_in_use && !memcmp(r.pcscf_used, peer.pcscf_ip, 4));
+    assert(!strncmp(r.impu, "sip:", 4) && strchr(r.impu, '@') && !strchr(r.impu, '<'));
+    /* The peer grants what was asked (IMS_REG_DEFAULT_EXPIRES). */
+    assert(r.expires_at_ms > now &&
+           r.expires_at_ms <= now + (uint64_t)IMS_REG_DEFAULT_EXPIRES * 1000u);
+    assert(r.aka_policy == UE_IMS_AKA_POLICY_STANDARD && r.aka_alg == IMS_REG_ALG_AKAV1);
+    assert(r.akav1_answers == 1 && r.learn_failures == 0 && r.learn_io_failures == 0 &&
+           !r.akav2_held);
+    assert(ipinfo(svc).required && ipinfo(svc).policy == UE_IMS_IPSEC_POLICY_STANDARD);
+    finish(svc, &esp);
+    printf("test_ims_status_fields: ok\n");
+}
+
+/*
+ * During a re-key, two sets: the new temporary one next to cur, then, once
+ * registered on it, cur and old; each with its install time, expiry and
+ * pending transactions; the re-key counted and the generation moved.
+ */
+static void test_ipsec_status_per_set_two_sets(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
+    struct ims_service_ipsec_info i;
+    uint32_t gen = ims_service_generation(svc);
+    uint64_t now;
+    bool cur = false, next = false, old = false;
+
+    install(svc, &peer, 1, false);
+    WAIT_INFO(svc, i.status.n_sets == 2);
+    i = ipinfo(svc);
+    now = ims_service_now_ms();
+    for (unsigned k = 0; k < 2; k++) {
+        const struct ims_ipsec_set_status *st = &i.status.sets[k];
+
+        assert(st->installed_at_ms > 0 && st->installed_at_ms <= now);
+        assert(st->expires_at_ms > now && st->suite == IMS_SEC_SUITE_AES_GCM_US);
+        assert(st->spi_uc && st->spi_us && st->spi_pc && st->spi_ps && st->port_ps);
+        cur |= st->role == IMS_IPSEC_ROLE_CUR && !st->temporary;
+        next |= st->role == IMS_IPSEC_ROLE_NEXT && st->temporary;
+    }
+    /* cur still in use: established, a temporary set next to it. */
+    assert(cur && next && i.status.state == IMS_IPSEC_ESTABLISHED);
+    assert(ims_service_generation(svc) != gen);
+    finish(svc, &esp);
+
+    /* The re-key registered: the new set cur, the previous one old. */
+    svc = start_on_set(&peer, &esp, k_accept, 2);
+    gen = ims_service_generation(svc);
+    install(svc, &peer, 1, true);
+    WAIT_INFO(svc, i.status.rekeys >= 1 && i.status.state == IMS_IPSEC_ESTABLISHED);
+    i = ipinfo(svc);
+    cur = false;
+    for (unsigned k = 0; k < i.status.n_sets; k++) {
+        cur |= i.status.sets[k].role == IMS_IPSEC_ROLE_CUR;
+        old |= i.status.sets[k].role == IMS_IPSEC_ROLE_OLD;
+    }
+    assert(i.status.n_sets == 2 && cur && old);
+    assert(ims_service_generation(svc) != gen);
+    /* A new challenge while old retires: old goes, a temporary set comes;
+     * still two sets, still established, the generation moves. */
+    gen = ims_service_generation(svc);
+    seam_run(svc, (struct seam){ .op = SEAM_INSTALL, .k = 2 });
+    WAIT_INFO(svc, i.status.n_sets == 2 && (i.status.sets[0].temporary ||
+                                            i.status.sets[1].temporary));
+    assert(ipinfo(svc).status.state == IMS_IPSEC_ESTABLISHED);
+    for (uint64_t end = test_now_ms() + 1000;
+         ims_service_generation(svc) == gen && test_now_ms() < end;)
+        ms_sleep(5);
+    assert(ims_service_generation(svc) != gen);
+    finish(svc, &esp);
+    printf("test_ipsec_status_per_set_two_sets: ok\n");
+}
+
+/*
+ * Without IPsec, a refresh challenged and answered in AKAv1: the
+ * registration and its sets unchanged, the AKAv1 answer alone moves the
+ * generation (the aka_v1_only event).
+ */
+static void test_aka_v1_answer_on_refresh_moves_generation(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 600 },
+    };
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_DISABLED, rules, 2);
+    char nonce[128], www[256];
+    uint8_t rand2[16];
+    uint32_t gen;
+
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    WAIT_REG(svc, ri.akav1_answers == 1 && ri.registered);
+    ms_sleep(100);
+    gen = ims_service_generation(svc);
+    memcpy(rand2, RAND, 16);
+    rand2[0] ^= 0x22;
+    make_nonce_rand_sqn(rand2, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    WAIT_REG_MS(svc, ri.akav1_answers == 2, 6000);
+    assert(ims_service_registered(svc));
+    WAIT_REG(svc, ims_service_generation(svc) != gen && ri.registered);
+    finish(svc, NULL);
+    printf("test_aka_v1_answer_on_refresh_moves_generation: ok\n");
+}
+
+/*
+ * The generation moves only where the frontends are told (one path, the
+ * notify callback): every move is seen by a notify call made after it. It
+ * moves with the registration and the sets, never with the packet
+ * counters.
+ */
+static void test_generation_bumped_by_notify_locked_only(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = sec_make(&peer, &esp, k_srv_ok, false);
+    struct peer_msg m;
+    uint32_t gen0, gen1, ref = 0;
+    struct ims_service_ipsec_info a;
+
+    pthread_mutex_lock(&svc->lock);
+    g_gen_seen = svc->ims_gen;
+    g_gen_bumps = 0;
+    g_gen_notifies = 0;
+    gen0 = svc->ims_gen;
+    pthread_mutex_unlock(&svc->lock);
+    ims_service_set_notify_callback(svc, gen_notify, svc);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_ESTABLISHED);
+    WAIT_REG(svc, ri.generation != 0);
+    ms_sleep(100);
+    gen1 = ims_service_generation(svc);
+    /* Registered and established, with what led there. */
+    assert(gen1 - gen0 >= 2);
+    /* Packets on the set: counters move, the generation does not. */
+    a = ipinfo(svc);
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 2000, &m) == 0 && m.esp_set >= 0);
+    WAIT_INFO(svc, i.status.totals.packets > a.status.totals.packets &&
+                   i.rx_esp_opened > a.rx_esp_opened);
+    ms_sleep(100);
+    assert(ims_service_generation(svc) == gen1);
+    ims_service_set_notify_callback(svc, NULL, NULL);
+    pthread_mutex_lock(&svc->lock);
+    assert(g_gen_bumps == svc->ims_gen - gen0 && g_gen_seen == svc->ims_gen);
+    pthread_mutex_unlock(&svc->lock);
+    finish(svc, &esp);
+    printf("test_generation_bumped_by_notify_locked_only: ok\n");
+}
+
+/* An AKAv1 answer and a learning whose USIM state write failed are counted
+ * in the published registration, with the generation (the aka_v1_only and
+ * usim_state_io events). */
+static void test_learn_write_failure_status_not_validated(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    char nonce[128], www[256];
+    struct peer_msg sm1, sm7;
+    struct ims_service_reg_info r;
+    uint32_t gen;
+
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", "
+             "algorithm=AKAv2-SHA-256, qop=\"auth\"", nonce);
+    peer_set_challenge(&peer, www, nonce);
+    peer_set_sec_agree(&peer, k_srv_ok, true, IMS_SEC_SUITE_AES_GCM_US, CK, IK, P_SPI_PC,
+                       P_SPI_PS, P_PORT_PC, P_PORT_PS);
+    last_usim()->learn_fails = USIM_ST_IO;
+    gen = ims_service_generation(svc);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    WAIT_REG(svc, ri.learn_io_failures == 1);
+    r = reginfo(svc);
+    /* Pending in the USIM state's memory, not held by this instance. */
+    assert(r.learn_failures == 1 && !r.akav2_held && r.aka_alg == IMS_REG_ALG_AKAV2);
+    assert(r.akav1_answers == 0 && last_usim()->learn_pending);
+    assert(ims_service_generation(svc) != gen);
+    finish(svc, &esp);
+    printf("test_learn_write_failure_status_not_validated: ok\n");
+}
+
+static void assert_absent(const void *hay, size_t n, const void *needle, size_t len)
+{
+    const uint8_t *at = memmem(hay, n, needle, len);
+
+    if (at)
+        fprintf(stderr, "key of %zu bytes at offset %zu of %zu\n", len,
+                (size_t)(at - (const uint8_t *)hay), n);
+    assert(!at);
+}
+
+/* The bytes of k as lower- and upper-case hex, each absent. */
+static void assert_hex_absent(const char *s, const uint8_t *k, size_t len)
+{
+    char lo[2 * 32 + 1], up[2 * 32 + 1];
+
+    for (size_t j = 0; j < len; j++) {
+        snprintf(lo + 2 * j, 3, "%02x", k[j]);
+        snprintf(up + 2 * j, 3, "%02X", k[j]);
+    }
+    assert(!strstr(s, lo) && !strstr(s, up));
+}
+
+/*
+ * Nothing the status and the events are made of holds a key: the
+ * published registration and IPsec snapshots, as bytes and their strings
+ * as hex, have none of K, OPc, CK, IK, the ESP keys derived from them or
+ * their salt.
+ */
+static void test_status_and_event_key_free(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm7;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept, 2, &sm7);
+    struct ims_service_reg_info r = reginfo(svc);
+    struct ims_service_ipsec_info i = ipinfo(svc);
+    const uint8_t *keys[8];
+    size_t lens[8], n = 0;
+    uint8_t k[16], opc[16];
+    const struct ims_esp_keys *ek = NULL;
+
+    hex_to(K_HEX, k, 16);
+    hex_to(OPC_HEX, opc, 16);
+    for (unsigned s = 0; s < ESP_PEER_SETS; s++)
+        if (esp.set[s].used)
+            ek = &esp.set[s].keys;
+    assert(ek);
+    keys[n] = k; lens[n++] = 16;
+    keys[n] = opc; lens[n++] = 16;
+    keys[n] = CK; lens[n++] = 16;
+    keys[n] = IK; lens[n++] = 16;
+    keys[n] = ek->ck_esp; lens[n++] = 16;
+    keys[n] = ek->ik_esp; lens[n++] = 16;
+    keys[n] = ek->ik_esp + 16; lens[n++] = 16;
+    assert(ek->suite == IMS_ESP_SUITE_AES_GCM_US || ek->ik_len > 0);
+    keys[n] = ek->salt_base; lens[n++] = 4;
+    for (size_t j = 0; j < n; j++) {
+        static const uint8_t zero[16];
+
+        /* No key there (aes-gcm-us has no integrity key): zeros would
+         * match any zero field. */
+        if (!memcmp(keys[j], zero, lens[j]))
+            continue;
+        assert_absent(&r, sizeof(r), keys[j], lens[j]);
+        assert_absent(&i, sizeof(i), keys[j], lens[j]);
+        assert_hex_absent(r.impu, keys[j], lens[j]);
+    }
+    finish(svc, &esp);
+    printf("test_status_and_event_key_free: ok\n");
+}
+
+
 static bool selected(const char *name)
 {
     const char *only = getenv("TEST_ONLY");
@@ -6160,6 +6464,12 @@ int main(int argc, char **argv)
     RUN(test_plain_failure_to_sm7_deletes_new_set);
     RUN(test_not_learned_from_unrelated_sa_set);
     RUN(test_learned_only_on_200_over_sa);
+    RUN(test_ims_status_fields);
+    RUN(test_ipsec_status_per_set_two_sets);
+    RUN(test_aka_v1_answer_on_refresh_moves_generation);
+    RUN(test_generation_bumped_by_notify_locked_only);
+    RUN(test_learn_write_failure_status_not_validated);
+    RUN(test_status_and_event_key_free);
     RUN(test_cur_expiry_starts_initial_registration);
     RUN(test_sweep_abandoned_register_not_n2);
     RUN(test_plain_2xx_to_bootstrap_abandons_without_n2);

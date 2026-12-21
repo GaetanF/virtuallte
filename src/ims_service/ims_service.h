@@ -165,9 +165,38 @@ struct ims_service_reg_info {
      * last (enum ims_regevent_action, ims_regsub.h; 0: none). */
     unsigned regevent_actions;
     int regevent_last;
+    /* The public identity the registration uses (its REGISTER's From and
+     * To), "" for none. */
+    char impu[IMS_SIP_URI_MAX];
+    /* When the binding of the last 2xx ends, on ims_service_now_ms()'s
+     * clock (0: no binding). */
+    uint64_t expires_at_ms;
+    /* AKA (TS 33.203 §6.1): [ims] aka_policy; the algorithm of the last
+     * challenge stored (IMS_REG_ALG_NONE: none yet); the AKAv1-MD5 answers
+     * (each a WARN); the AKAv2 learnings not durable (learn_failures) and,
+     * of those, the ones whose USIM state write failed (learn_io_failures:
+     * pending in the state's memory); AKAv2 held by this instance alone
+     * (kept by no USIM state); the 401s ignored as retransmissions. */
+    enum ue_ims_aka_policy aka_policy;
+    enum ims_reg_aka_alg aka_alg;
+    unsigned akav1_answers;
+    unsigned learn_failures;
+    unsigned learn_io_failures;
+    bool akav2_held;
+    unsigned challenge_retransmits;
 };
 void ims_service_registration_info(struct ims_service *svc,
                                    struct ims_service_reg_info *out);
+/*
+ * The IMS status generation: moved, and the frontends told (the notify
+ * callback), at each change of what the control socket's ims events carry:
+ * the registration (registered, recovery level, P-CSCF in use, public
+ * identity), the AKA counters (AKAv1 answers, learnings not durable) and
+ * AKAv2 held, and the IPsec state, reason, number of sets, set in use and
+ * re-keys. It moves nowhere else: packet counters and times never move it,
+ * and two changes between two looks still move it.
+ */
+uint32_t ims_service_generation(struct ims_service *svc);
 /* Challenges received with CK/IK left in by the P-CSCF (a network
  * non-conformance, TS 33.203 §7.1; the keys are never used). */
 unsigned ims_service_aka_keys_anomalies(struct ims_service *svc);
@@ -177,6 +206,7 @@ unsigned ims_service_aka_keys_anomalies(struct ims_service *svc);
 struct ims_service_ipsec_info {
     /* ipsec = required: the sets below exist and the policy applies. */
     bool required;
+    enum ue_ims_ipsec_policy policy;  /* [ims] ipsec_policy */
     struct ims_ipsec_status status;   /* zero without IPsec */
     /* ESP packets received with no SA set to open them (dropped). */
     uint32_t esp_without_sa;

@@ -351,6 +351,9 @@ struct ims_registration {
     bool akav2_held;
     unsigned akav1_selected;            /* AKAv1-MD5 answers, each a WARN */
     unsigned learn_failures;            /* learned, not durable (ERROR) */
+    /* Of those, the USIM state's write failed: kept pending in its memory
+     * (usim_state_io). */
+    unsigned learn_io_failures;
     enum ims_reg_auth_fail auth_fail;   /* the last challenge's verdict */
     /* The stored challenge was recorded durably in the USIM state: only
      * then is a response computed from it (refreshes included). */

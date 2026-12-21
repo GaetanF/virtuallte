@@ -123,20 +123,35 @@ void ims_svc_ipsec_publish(struct ims_service *svc)
     struct ims_service_ipsec_info out = svc->ips.c;
     bool changed;
 
+    ims_ipsec_set_id ids[3] = { 0, 0, 0 };
+
     out.required = svc->ips.required;
+    out.policy = svc->ips.policy;
     memset(&out.status, 0, sizeof(out.status));
     if (svc->ips.ip)
         ims_ipsec_get_status(svc->ips.ip, &out.status);
+    for (unsigned i = 0; i < out.status.n_sets; i++) {
+        unsigned role = out.status.sets[i].role;
+
+        if (role >= IMS_IPSEC_ROLE_CUR && role <= IMS_IPSEC_ROLE_OLD)
+            ids[role - IMS_IPSEC_ROLE_CUR] = out.status.sets[i].id;
+    }
+    /* What the ipsec events carry (the sets by role, not their packets):
+     * never a packet counter or a time. */
     changed = out.status.state != svc->ips.published_state ||
               out.status.n_sets != svc->ips.published_n_sets ||
-              (int)out.status.reason != svc->ips.published_reason;
+              (int)out.status.reason != svc->ips.published_reason ||
+              out.status.rekeys != svc->ips.published_rekeys ||
+              memcmp(ids, svc->ips.published_ids, sizeof(ids)) != 0;
     svc->ips.published_state = out.status.state;
     svc->ips.published_n_sets = out.status.n_sets;
     svc->ips.published_reason = (int)out.status.reason;
+    svc->ips.published_rekeys = out.status.rekeys;
+    memcpy(svc->ips.published_ids, ids, sizeof(ids));
     pthread_mutex_lock(&svc->lock);
     svc->ipsec_info = out;
     if (changed)
-        ims_service_notify_locked(svc);
+        ims_svc_changed_locked(svc);
     pthread_mutex_unlock(&svc->lock);
 }
 
