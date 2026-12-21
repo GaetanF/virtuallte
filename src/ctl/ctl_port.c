@@ -81,6 +81,7 @@
 
 #include "../common/log.h"
 #include "../common/thread_name.h"
+#include "../common/vlte_crypto.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -611,9 +612,19 @@ static void close_client(struct ctl_client *c, const char *why)
     }
 }
 
+#ifdef VLTE_TEST_HOOKS
+const char *ctl_port_test_stage(void)
+{
+    return g_stage;
+}
+#endif
+
+/* A reply may hold secrets (ims ipsec export): what the client had not
+ * read is wiped with the ring. */
 static void free_client(struct ctl_client *c)
 {
     pthread_mutex_destroy(&c->out_lock);
+    vlte_crypto_cleanse(c->out, CTL_OUT_MAX);
     free(c->out);
     free(c);
 }
@@ -815,12 +826,26 @@ static bool flush_client(struct ctl_client *c)
             return true;
 
         ssize_t w = send(c->fd, g_stage, n, CTL_SEND_FLAGS);
+        int err = errno;
+
+        /* The stage is copied again from the ring at the next round:
+         * no reply stays in it (a reply may hold secrets). */
+        vlte_crypto_cleanse(g_stage, n);
         if (w < 0) {
-            if (errno == EINTR)
+            if (err == EINTR)
                 continue;
-            return errno == EAGAIN || errno == EWOULDBLOCK;
+            return err == EAGAIN || err == EWOULDBLOCK;
         }
         pthread_mutex_lock(&c->out_lock);
+        /* The span sent is wiped from the ring as it is consumed. */
+        {
+            size_t sent = (size_t)w, part = CTL_OUT_MAX - c->out_head;
+
+            if (part > sent)
+                part = sent;
+            vlte_crypto_cleanse(c->out + c->out_head, part);
+            vlte_crypto_cleanse(c->out, sent - part);
+        }
         c->out_head = (c->out_head + (size_t)w) % CTL_OUT_MAX;
         c->out_len -= (size_t)w;
         pthread_mutex_unlock(&c->out_lock);

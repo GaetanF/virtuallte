@@ -271,6 +271,37 @@ static void test_exec(struct ctl_client *c, const char *id, const char *line,
     echo_reply(c, id, line);
 }
 
+/* vlte_crypto_cleanse, as ctl_port calls it: zeroes, and counts the
+ * wipes of a reply holding k_secret by the copy wiped (the send stage,
+ * the ring span sent, the whole ring at free). */
+static const char k_secret[] = "SECRET-7f3a9c";
+static atomic_int g_wipe_stage, g_wipe_span, g_wipe_whole;
+
+static bool holds_secret(const void *p, size_t n)
+{
+    size_t k = sizeof(k_secret) - 1;
+
+    for (size_t i = 0; n >= k && i <= n - k; i++)
+        if (!memcmp((const char *)p + i, k_secret, k))
+            return true;
+    return false;
+}
+
+void vlte_crypto_cleanse(void *p, size_t n)
+{
+    if (!p || !n)
+        return;
+    if (p == ctl_port_test_stage()) {
+        if (holds_secret(p, n))
+            atomic_fetch_add(&g_wipe_stage, 1);
+    } else if (n == CTL_OUT_MAX) {
+        atomic_fetch_add(&g_wipe_whole, 1);
+    } else if (holds_secret(p, n)) {
+        atomic_fetch_add(&g_wipe_span, 1);
+    }
+    memset(p, 0, n);
+}
+
 /* ------------------------------------------------------------------ */
 /* Port lifecycle and client helpers                                   */
 
@@ -525,6 +556,27 @@ static void test_peer_credentials(void)
     expect_echo(k, "p1", want);
     conn_close(k);
     port_down();
+}
+
+/* A reply's copies in the port are wiped: the send stage once sent, the
+ * ring span once sent, the whole ring when the client is freed. */
+static void test_reply_copies_wiped(void)
+{
+    port_up();
+    atomic_store(&g_wipe_stage, 0);
+    atomic_store(&g_wipe_span, 0);
+    atomic_store(&g_wipe_whole, 0);
+    struct conn *k = conn_open();
+    conn_send(k, "w1 SECRET-7f3a9c\n");
+    expect_echo(k, "w1", k_secret);
+    for (int i = 0; i < 200 && (atomic_load(&g_wipe_stage) < 1 ||
+                                atomic_load(&g_wipe_span) < 1); i++)
+        sleep_ms(10);
+    assert(atomic_load(&g_wipe_stage) >= 1);
+    assert(atomic_load(&g_wipe_span) >= 1);
+    conn_close(k);
+    port_down();
+    assert(atomic_load(&g_wipe_whole) >= 1);
 }
 
 static void test_bad_id(void)
@@ -1280,6 +1332,7 @@ int main(void)
     RUN(test_hello_first);
     RUN(test_echo_id_and_order);
     RUN(test_peer_credentials);
+    RUN(test_reply_copies_wiped);
     RUN(test_bad_id);
     RUN(test_too_long);
     RUN(test_client_queue_overloaded);

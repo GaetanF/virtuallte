@@ -115,4 +115,10 @@ unsigned ctl_port_subscribers(void);
  * the process started. Lets tests check that an idle port does not spin. */
 unsigned long ctl_port_debug_io_loops(void);
 
+#ifdef VLTE_TEST_HOOKS
+/* Test-only: the I/O thread's send stage (its address, to tell its wipe
+ * from the ring's). */
+const char *ctl_port_test_stage(void);
+#endif
+
 #endif

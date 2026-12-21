@@ -451,7 +451,7 @@ tests/mono_wait_test: tests/mono_wait_test.c src/common/mono_wait.h
 tests/instance_test: tests/instance_test.c src/runtime/instance.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/ctl_port_test: tests/ctl_port_test.c src/ctl/ctl_port.c src/ctl/ctl_port.h src/common/log.c
+tests/ctl_port_test: tests/ctl_port_test.c src/ctl/ctl_port.c src/ctl/ctl_port.h src/common/log.c src/common/vlte_crypto.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) -pthread $(LDLIBS)
 
 # ctl_cmd_test defines the ctl_port functions itself (fake transport) and
