@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 #include "../src/common/mono_wait.h"
@@ -6882,6 +6883,61 @@ static void test_export_waits_for_worker_in_progress(void)
     printf("test_export_waits_for_worker_in_progress: ok\n");
 }
 
+static atomic_int g_pretake_armed, g_pretake_done;
+
+/* Once a request is pending: hold the worker past the caller's wait. */
+static void export_pretake(struct ims_service *svc, void *ud)
+{
+    bool pending;
+
+    (void)ud;
+    pthread_mutex_lock(&svc->lock);
+    pending = svc->ips.exp.pending;
+    pthread_mutex_unlock(&svc->lock);
+    if (!pending || !atomic_exchange(&g_pretake_armed, 0))
+        return;
+    usleep((IMS_SERVICE_EXPORT_WAIT_MS + 500) * 1000);
+    atomic_store(&g_pretake_done, 1);
+}
+
+/* A request the worker has not taken within IMS_SERVICE_EXPORT_WAIT_MS:
+ * -ETIMEDOUT, and the request is withdrawn: the late worker never writes
+ * into the caller's buffer (on the caller's stack in the daemon). The
+ * next request is served. */
+static void test_export_timeout_withdraws_request(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static char canary[4096];
+    struct peer_msg sm7;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept, 2, &sm7);
+    char buf[4096];
+    size_t len = 7;
+
+    memset(canary, 0xa5, sizeof(canary));
+    atomic_store(&g_pretake_done, 0);
+    atomic_store(&g_pretake_armed, 1);
+    pthread_mutex_lock(&svc->lock);
+    svc->ips.test_export_pretake = export_pretake;
+    pthread_mutex_unlock(&svc->lock);
+    assert(ims_service_ipsec_export(svc, canary, sizeof(canary), &len) == -ETIMEDOUT);
+    assert(len == 0);
+    for (int i = 0; i < 400 && !atomic_load(&g_pretake_done); i++)
+        ms_sleep(10);
+    assert(atomic_load(&g_pretake_done));
+    ms_sleep(200);  /* the worker's next looks */
+    for (size_t i = 0; i < sizeof(canary); i++)
+        assert((unsigned char)canary[i] == 0xa5);
+    pthread_mutex_lock(&svc->lock);
+    svc->ips.test_export_pretake = NULL;
+    pthread_mutex_unlock(&svc->lock);
+    len = 0;
+    assert(ims_service_ipsec_export(svc, buf, sizeof(buf), &len) == 0 && len > 0);
+    vlte_crypto_cleanse(buf, sizeof(buf));
+    finish(svc, &esp);
+    printf("test_export_timeout_withdraws_request: ok\n");
+}
+
 /* No set: -ENOENT; IPsec disabled: -ENODEV; the worker stopped: -ESRCH;
  * a buffer too small: -ENOSPC and wiped. */
 static void test_export_errors(void)
@@ -7072,6 +7128,7 @@ int main(int argc, char **argv)
     RUN(test_export_reply_not_logged);
     RUN(test_export_errors);
     RUN(test_export_waits_for_worker_in_progress);
+    RUN(test_export_timeout_withdraws_request);
     RUN(test_concurrent_export_requests_consistent);
     RUN(test_cur_expiry_starts_initial_registration);
     RUN(test_sweep_abandoned_register_not_n2);

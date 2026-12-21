@@ -139,6 +139,10 @@ struct ims_svc_ipsec {
      * (not under the lock): holds the export in progress. */
     void (*test_export_hold)(void *ud);
     void *test_export_ud;
+    /* Called on the worker at each look for an export, before it takes
+     * one (not under the lock): delays the take. */
+    void (*test_export_pretake)(struct ims_service *svc, void *ud);
+    void *test_export_pretake_ud;
 #endif
 };
 

@@ -895,6 +895,10 @@ static void run_export(struct ims_service *svc)
     size_t cap, len = 0;
     int rc;
 
+#ifdef IMS_IPSEC_TESTING
+    if (x->test_export_pretake)
+        x->test_export_pretake(svc, x->test_export_pretake_ud);
+#endif
     pthread_mutex_lock(&svc->lock);
     if (!x->exp.pending || x->exp.running) {
         pthread_mutex_unlock(&svc->lock);
