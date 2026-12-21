@@ -13,6 +13,9 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <unistd.h>
 #include <stdbool.h>
@@ -5236,6 +5239,371 @@ static void test_sa_expiry_in_loss_bootstraps(void)
     printf("test_sa_expiry_in_loss_bootstraps: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* downlink ESP while the SADB goes; two instances                           */
+/* ------------------------------------------------------------------------ */
+
+/* An ESP packet from the P-CSCF that no set of the UE has (SPI
+ * 0xdead0001): dropped, as without SA or as an unknown SPI. */
+static size_t stray_esp(const struct sip_peer *peer, uint8_t *pkt, size_t cap)
+{
+    uint8_t body[40] = { 0xde, 0xad, 0x00, 0x01, 0, 0, 0, 1 };
+    size_t n = 0;
+
+    assert(ims_ip_build_ipv4(IMS_IP_PROTO_ESP, peer->pcscf_ip, peer->ue_ip, body,
+                             sizeof(body), pkt, cap, &n) == 0);
+    return n;
+}
+
+/* The ESP packets the service took: each one opened, dropped without SA,
+ * dropped by its set, or dropped with the session's queue. */
+static uint64_t esp_counted(const struct ims_service_ipsec_info *i)
+{
+    return (uint64_t)i->rx_esp_opened + i->esp_without_sa + i->rx_esp_dropped + i->rx_flushed;
+}
+
+/*
+ * The worker held (in the USIM, by a 401) while 20 ESP packets are queued;
+ * the IMS PDU session then goes down, which empties the queue: each packet
+ * is counted, dropped with the queue or (none here) after it.
+ */
+static void test_dl_esp_flushed_at_pdu_loss_counted(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_once, 2);
+    struct ims_usim_fake *f = &g_usims[g_n_usims++ % 16];
+    struct ims_usim_ops ops;
+    char nonce[128], www[256];
+    uint8_t pkt[128];
+    size_t n = stray_esp(&peer, pkt, sizeof(pkt));
+    uint64_t end;
+
+    fake_init_permissive(f);
+    g_gate_inner = fake_ops(f);
+    ops = g_gate_inner;
+    ops.check = gate_check;
+    ims_service_set_usim(svc, &ops);
+    make_nonce_rand_sqn(RAND, SQN, false, nonce);
+    snprintf(www, sizeof(www), "Digest realm=\"ims.test\", nonce=\"%s\", algorithm=AKAv1-MD5",
+             nonce);
+    peer_set_challenge(&peer, www, nonce);
+    g_gate_in = g_gate_open = false;
+    peer_activate(&peer);
+    pthread_mutex_lock(&g_gate_lock);
+    end = test_now_ms() + 2000;
+    while (!g_gate_in && test_now_ms() < end) {
+        pthread_mutex_unlock(&g_gate_lock);
+        ms_sleep(5);
+        pthread_mutex_lock(&g_gate_lock);
+    }
+    assert(g_gate_in);
+    pthread_mutex_unlock(&g_gate_lock);
+    for (int k = 0; k < 20; k++)
+        assert(ims_service_receive_ip(svc, 2, pkt, n) == 0);
+    ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+    pthread_mutex_lock(&g_gate_lock);
+    g_gate_open = true;
+    pthread_cond_broadcast(&g_gate_cond);
+    pthread_mutex_unlock(&g_gate_lock);
+    WAIT_INFO(svc, esp_counted(&i) == 20);
+    assert(ipinfo(svc).rx_flushed == 20 && ipinfo(svc).rx_esp_opened == 0);
+    finish(svc, NULL);
+    printf("test_dl_esp_flushed_at_pdu_loss_counted: ok\n");
+}
+
+struct dl_inject {
+    struct ims_service *svc;
+    struct sip_peer *peer;
+    bool stop;                  /* atomic */
+    uint64_t taken, refused, sealed;
+};
+
+/* The rx thread: ESP from the P-CSCF in a loop, sealed on the peer's set
+ * when it has one, a stray SPI otherwise; only ims_service_receive_ip
+ * touches the service. */
+static void *dl_inject_thread(void *ud)
+{
+    struct dl_inject *d = ud;
+    static const char sip[] = "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.45.0.2:5062;"
+                              "branch=z9hG4bKdl\r\nFrom: <sip:u@ims.test>;tag=1\r\n"
+                              "To: <sip:x@ims.test>;tag=2\r\nCall-ID: dl\r\n"
+                              "CSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
+    uint8_t udp[1024], esp[1200];
+    unsigned k = 0;
+
+    while (!__atomic_load_n(&d->stop, __ATOMIC_SEQ_CST)) {
+        size_t m = 0;
+        int n, rc = -1;
+
+        pthread_mutex_lock(&d->peer->lock);
+        if (d->peer->esp->tx >= 0) {
+            const struct esp_peer_sa *sa = &d->peer->esp->set[d->peer->esp->tx]
+                                                .out[ESP_PEER_PC_US];
+
+            n = ims_ip_build_udp_ipv4(udp, sizeof(udp), d->peer->pcscf_ip, d->peer->ue_ip,
+                                      sa->src_port, sa->dst_port, (const uint8_t *)sip,
+                                      sizeof(sip) - 1);
+            assert(n > 0);
+            rc = esp_peer_seal(d->peer->esp, udp, (size_t)n, esp, sizeof(esp), &m);
+        }
+        pthread_mutex_unlock(&d->peer->lock);
+        if (rc == IMS_ESP_OK)
+            d->sealed++;
+        else
+            m = stray_esp(d->peer, esp, sizeof(esp));
+        if (ims_service_receive_ip(d->svc, 2, esp, m) == 0)
+            d->taken++;
+        else
+            d->refused++;          /* session down (not ours) or queue full */
+        if (++k % 16 == 0)
+            ms_sleep(1);
+    }
+    return NULL;
+}
+
+/*
+ * The rx thread injects ESP in a loop while the worker takes the IMS PDU
+ * session down and up 200 times, a set installed in each session (the
+ * session's loss wipes it): no race (TSan), no crash, and every packet the
+ * service took is accounted for, opened or counted dropped. Outcomes only:
+ * no timing is asserted.
+ */
+static void test_dl_esp_queued_while_sadb_destroyed(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule silent[] = { { .method = "REGISTER", .act = PEER_ACT_SILENT } };
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, silent, 1);
+    struct dl_inject d = { .svc = svc, .peer = &peer };
+    struct ims_service_ipsec_info i;
+    pthread_t t;
+
+    assert(pthread_create(&t, NULL, dl_inject_thread, &d) == 0);
+    for (unsigned c = 0; c < 200; c++) {
+        install(svc, &peer, c % 7, true);
+        ims_service_set_pdu_active(svc, true, peer.ue_ip, true, peer.pcscf_ip);
+        ms_sleep(2);
+        ims_service_set_pdu_active(svc, false, NULL, false, NULL);
+        pthread_mutex_lock(&peer.lock);
+        esp_peer_wipe(&esp);
+        pthread_mutex_unlock(&peer.lock);
+    }
+    __atomic_store_n(&d.stop, true, __ATOMIC_SEQ_CST);
+    assert(pthread_join(t, NULL) == 0);
+    /* The queue drained (the session down: nothing more is taken). */
+    WAIT_INFO(svc, esp_counted(&i) == d.taken);
+    i = ipinfo(svc);
+    printf("test_dl_esp_queued_while_sadb_destroyed: taken %llu (sealed %llu) refused %llu: "
+           "opened %u, without SA %u, dropped %u, flushed %u\n",
+           (unsigned long long)d.taken, (unsigned long long)d.sealed,
+           (unsigned long long)d.refused, i.rx_esp_opened, i.esp_without_sa,
+           i.rx_esp_dropped, i.rx_flushed);
+    assert(d.taken > 0 && d.taken + d.refused > 200);
+    /* Outside the sanitizers, some packets met a set (a timing fact). */
+    if (!SLOW_SANITIZER)
+        assert(d.sealed > 0 && i.rx_esp_opened > 0);
+    assert(i.status.n_sets == 0);
+    finish(svc, &esp);
+    printf("test_dl_esp_queued_while_sadb_destroyed: ok\n");
+}
+
+/*
+ * Two instances: as the daemon runs them, each in a process of its own
+ * (one SIP engine per process, ims_sip_engine_create), here this binary
+ * run again with IPSEC_ISO_CHILD set. Each child is the same subscriber
+ * (same IMSI, K and OPc; a fake USIM state: the real state's
+ * one-instance-per-USIM lock is the USIM state's test) registered over
+ * IPsec with a P-CSCF and a challenge of its own; the parent drives both
+ * over a socket pair (fd 3 in the child).
+ */
+static char *g_argv0;
+
+enum iso_cmd { ISO_REG = 1, ISO_INJECT, ISO_SMS, ISO_END };
+
+struct iso_msg {
+    int cmd;
+    int ok;
+    uint32_t spi_uc, spi_us, spi_pc, spi_ps;
+    ims_ipsec_set_id cur;
+    uint64_t packets;           /* the set's ESP packets, both ways */
+    uint32_t rx_esp_dropped, unknown_spi;
+    uint32_t len;
+    uint8_t pkt[2048];          /* REG: the P-CSCF's last ESP packet; INJECT: one to take */
+};
+
+static void iso_io(int fd, void *buf, size_t n, bool wr)
+{
+    size_t done = 0;
+
+    while (done < n) {
+        ssize_t r = wr ? write(fd, (char *)buf + done, n - done)
+                       : read(fd, (char *)buf + done, n - done);
+
+        if (r < 0 && errno == EINTR)
+            continue;
+        assert(r > 0);
+        done += (size_t)r;
+    }
+}
+
+static void iso_fill(struct ims_service *svc, struct iso_msg *m)
+{
+    struct ims_ipsec_set_status c;
+    struct ims_service_ipsec_info i = ipinfo(svc);
+
+    m->cur = status_role(svc, IMS_IPSEC_ROLE_CUR, &c);
+    m->spi_uc = c.spi_uc;
+    m->spi_us = c.spi_us;
+    m->spi_pc = c.spi_pc;
+    m->spi_ps = c.spi_ps;
+    m->packets = i.status.totals.packets;
+    m->rx_esp_dropped = i.rx_esp_dropped;
+    m->unknown_spi = i.status.unknown_spi;
+}
+
+/* The child: registered over IPsec on challenge x, then the parent's
+ * commands until ISO_END. */
+static int iso_child(uint8_t x)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static struct iso_msg m;
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct peer_msg sm1, sm7, msg;
+    struct vec v;
+    uint32_t ref = 0;
+    int fd = 3;
+
+    rearm(&peer, x, SQN, false, x == 0x21 ? SRV_OK : SRV2, &v);
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 3000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 3000, &sm7) == 0 && sm7.esp_set >= 0);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    WAIT_INFO(svc, i.status.n_sets == 1);
+    /* An SMS on the set: the P-CSCF's 200 to it is its last ESP packet. */
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 2000, &msg) == 0 && msg.esp_set == sm7.esp_set);
+    assert(sms_result(svc, ref, 600) != IMS_SMS_RESULT_SEND_FAILED);
+    ms_sleep(100);
+    memset(&m, 0, sizeof(m));
+    m.cmd = ISO_REG;
+    iso_fill(svc, &m);
+    pthread_mutex_lock(&peer.lock);
+    assert(esp.last_len > 0 && esp.last_len <= sizeof(m.pkt));
+    m.len = (uint32_t)esp.last_len;
+    memcpy(m.pkt, esp.last, esp.last_len);
+    pthread_mutex_unlock(&peer.lock);
+    m.ok = 1;
+    iso_io(fd, &m, sizeof(m), true);
+    for (;;) {
+        iso_io(fd, &m, sizeof(m), false);
+        if (m.cmd == ISO_END)
+            break;
+        if (m.cmd == ISO_INJECT) {
+            struct iso_msg before;
+
+            iso_fill(svc, &before);
+            assert(ims_service_receive_ip(svc, 2, m.pkt, m.len) == 0);
+            WAIT_INFO(svc, i.rx_esp_dropped == before.rx_esp_dropped + 1);
+        } else if (m.cmd == ISO_SMS) {
+            assert(ims_service_registered(svc));
+            assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+            assert(peer_wait(&peer, "MESSAGE", 2000, &msg) == 0 &&
+                   msg.esp_set == sm7.esp_set);
+            assert(sms_result(svc, ref, 600) != IMS_SMS_RESULT_SEND_FAILED);
+            ms_sleep(100);
+        }
+        iso_fill(svc, &m);
+        m.ok = ims_service_registered(svc) && peer_esp_plain_requests(&peer) == 0;
+        iso_io(fd, &m, sizeof(m), true);
+    }
+    finish(svc, &esp);
+    return 0;
+}
+
+static pid_t iso_spawn(uint8_t x, int *fd)
+{
+    int sv[2];
+    pid_t pid;
+    char arg[8];
+
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    snprintf(arg, sizeof(arg), "%u", x);
+    pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        char *const av[] = { g_argv0, NULL };
+
+        close(sv[0]);
+        if (dup2(sv[1], 3) != 3)
+            _exit(126);
+        setenv("IPSEC_ISO_CHILD", arg, 1);
+        execv(g_argv0, av);
+        perror("test_two_instances_isolated: execv");
+        _exit(127);
+    }
+    close(sv[1]);
+    *fd = sv[0];
+    return pid;
+}
+
+static struct iso_msg iso_ask(int fd, int cmd, const struct iso_msg *with)
+{
+    static struct iso_msg m;
+
+    if (with)
+        m = *with;
+    else
+        memset(&m, 0, sizeof(m));
+    m.cmd = cmd;
+    iso_io(fd, &m, sizeof(m), true);
+    iso_io(fd, &m, sizeof(m), false);
+    return m;
+}
+
+/*
+ * SPIs, keys and counters are each instance's own: A's P-CSCF's ESP
+ * packet given to B is dropped by B (unknown SPI), B's sets and counters
+ * otherwise unchanged, and the reverse; A killed, B still registered, its
+ * SMS on its own set, the same set in use.
+ */
+static void test_two_instances_isolated(void)
+{
+    static struct iso_msg ra, rb, x, y;
+    int fa, fb, st;
+    pid_t a = iso_spawn(0x21, &fa), b = iso_spawn(0x42, &fb);
+
+    iso_io(fa, &ra, sizeof(ra), false);
+    iso_io(fb, &rb, sizeof(rb), false);
+    assert(ra.cmd == ISO_REG && ra.ok && rb.cmd == ISO_REG && rb.ok);
+    assert(ra.spi_us != rb.spi_us && ra.spi_uc != rb.spi_uc && ra.spi_pc != rb.spi_pc);
+    /* A's packet to B, B's to A. */
+    x = rb;
+    x.len = ra.len;
+    memcpy(x.pkt, ra.pkt, ra.len);
+    y = iso_ask(fb, ISO_INJECT, &x);
+    assert(y.ok && y.unknown_spi == rb.unknown_spi + 1 && y.packets == rb.packets &&
+           y.cur == rb.cur);
+    x = ra;
+    x.len = rb.len;
+    memcpy(x.pkt, rb.pkt, rb.len);
+    y = iso_ask(fa, ISO_INJECT, &x);
+    assert(y.ok && y.unknown_spi == ra.unknown_spi + 1 && y.packets == ra.packets &&
+           y.cur == ra.cur);
+    /* A killed: B goes on, on the same set. */
+    assert(kill(a, SIGKILL) == 0);
+    assert(waitpid(a, &st, 0) == a && WIFSIGNALED(st));
+    close(fa);
+    y = iso_ask(fb, ISO_SMS, NULL);
+    assert(y.ok && y.cur == rb.cur && y.spi_us == rb.spi_us && y.packets > rb.packets);
+    memset(&x, 0, sizeof(x));
+    x.cmd = ISO_END;
+    iso_io(fb, &x, sizeof(x), true);
+    assert(waitpid(b, &st, 0) == b && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    close(fb);
+    printf("test_two_instances_isolated: ok\n");
+}
+
 static bool selected(const char *name)
 {
     const char *only = getenv("TEST_ONLY");
@@ -5251,8 +5619,12 @@ static bool selected(const char *name)
 
 #define RUN(t) do { if (selected(#t)) t(); } while (0)
 
-int main(void)
+int main(int argc, char **argv)
 {
+    (void)argc;
+    g_argv0 = argv[0];
+    if (getenv("IPSEC_ISO_CHILD"))
+        return iso_child((uint8_t)strtoul(getenv("IPSEC_ISO_CHILD"), NULL, 10));
     if (getenv("TEST_LOG")) {
         log_set_level(LOG_LVL_DEBUG);
         for (int d = 0; d < LOG_DOM_COUNT; d++)
@@ -5373,6 +5745,9 @@ int main(void)
     RUN(test_restart_keeps_no_sa);
     RUN(test_binding_expired_in_loss_initial_register_with_security_client);
     RUN(test_sa_expiry_in_loss_bootstraps);
+    RUN(test_dl_esp_flushed_at_pdu_loss_counted);
+    RUN(test_dl_esp_queued_while_sadb_destroyed);
+    RUN(test_two_instances_isolated);
     printf("ims_service_ipsec_test: OK\n");
     return 0;
 }
