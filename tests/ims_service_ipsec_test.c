@@ -5427,6 +5427,94 @@ static void test_dl_esp_flushed_at_pdu_loss_counted(void)
     printf("test_dl_esp_flushed_at_pdu_loss_counted: ok\n");
 }
 
+/* In the worker (the IPsec test seam): n ESP packets sealed on the peer's
+ * set are queued, then the sets go (wipe), and with `reinstall` another
+ * set (other SPIs) takes their place, all before the worker reads the
+ * queue again. */
+struct queued_gone {
+    struct ims_service *svc;
+    struct sip_peer *peer;
+    unsigned n;
+    bool reinstall;
+    unsigned queued;
+};
+
+static void queued_gone_fn(struct ims_ipsec *ip, void *ud)
+{
+    struct queued_gone *q = ud;
+    static const char sip[] = "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.45.0.2:5062;"
+                              "branch=z9hG4bKq\r\nFrom: <sip:u@ims.test>;tag=1\r\n"
+                              "To: <sip:x@ims.test>;tag=2\r\nCall-ID: q\r\n"
+                              "CSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
+    uint8_t udp[1024], esp[1200];
+
+    for (unsigned k = 0; k < q->n; k++) {
+        size_t m = 0;
+        int n;
+
+        pthread_mutex_lock(&q->peer->lock);
+        const struct esp_peer_sa *sa = &q->peer->esp->set[q->peer->esp->tx]
+                                            .out[ESP_PEER_PC_US];
+
+        n = ims_ip_build_udp_ipv4(udp, sizeof(udp), q->peer->pcscf_ip, q->peer->ue_ip,
+                                  sa->src_port, sa->dst_port, (const uint8_t *)sip,
+                                  sizeof(sip) - 1);
+        assert(n > 0);
+        assert(esp_peer_seal(q->peer->esp, udp, (size_t)n, esp, sizeof(esp), &m) ==
+               IMS_ESP_OK);
+        pthread_mutex_unlock(&q->peer->lock);
+        assert(ims_service_receive_ip(q->svc, 2, esp, m) == 0);
+        q->queued++;
+    }
+    ims_ipsec_wipe_all(ip);
+    pthread_mutex_lock(&q->peer->lock);
+    esp_peer_wipe(q->peer->esp);
+    pthread_mutex_unlock(&q->peer->lock);
+    if (q->reinstall) {
+        struct seam s = { .op = SEAM_INSTALL, .peer = q->peer, .k = 5, .registered = true };
+
+        seam_fn(ip, &s);
+    }
+}
+
+/*
+ * ESP queued for the worker, then the sets destroyed before the worker
+ * reads it (no PDU loss, the queue kept): each packet is counted dropped,
+ * without SA when no set remains, by its unknown SPI when another set took
+ * the place; none opened.
+ */
+static void test_dl_esp_queued_then_sadb_destroyed_counted(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule silent[] = { { .method = "REGISTER", .act = PEER_ACT_SILENT } };
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, silent, 1);
+    struct queued_gone q = { .svc = svc, .peer = &peer, .n = 8 };
+    struct ims_service_ipsec_info a, b;
+
+    install(svc, &peer, 0, true);
+    peer_activate(&peer);
+    a = ipinfo(svc);
+    assert(ims_service_test_ipsec(svc, queued_gone_fn, &q) == 0 && q.queued == 8);
+    WAIT_INFO(svc, esp_counted(&i) == esp_counted(&a) + 8);
+    b = ipinfo(svc);
+    assert(b.esp_without_sa == a.esp_without_sa + 8 && b.rx_esp_opened == a.rx_esp_opened &&
+           b.rx_esp_dropped == a.rx_esp_dropped && b.rx_flushed == a.rx_flushed);
+
+    install(svc, &peer, 1, true);
+    q = (struct queued_gone){ .svc = svc, .peer = &peer, .n = 8, .reinstall = true };
+    a = ipinfo(svc);
+    assert(ims_service_test_ipsec(svc, queued_gone_fn, &q) == 0 && q.queued == 8);
+    WAIT_INFO(svc, esp_counted(&i) == esp_counted(&a) + 8);
+    b = ipinfo(svc);
+    assert(b.rx_esp_dropped == a.rx_esp_dropped + 8 &&
+           b.status.unknown_spi == a.status.unknown_spi + 8 &&
+           b.rx_esp_opened == a.rx_esp_opened && b.esp_without_sa == a.esp_without_sa &&
+           b.rx_flushed == a.rx_flushed);
+    finish(svc, &esp);
+    printf("test_dl_esp_queued_then_sadb_destroyed_counted: ok\n");
+}
+
 struct dl_inject {
     struct ims_service *svc;
     struct sip_peer *peer;
@@ -5864,6 +5952,7 @@ int main(int argc, char **argv)
     RUN(test_call_ends_on_sa_gone);
     RUN(test_call_ends_on_sa_gone_request_loss);
     RUN(test_dl_esp_flushed_at_pdu_loss_counted);
+    RUN(test_dl_esp_queued_then_sadb_destroyed_counted);
     RUN(test_dl_esp_queued_while_sadb_destroyed);
     RUN(test_two_instances_isolated);
     printf("ims_service_ipsec_test: OK\n");
