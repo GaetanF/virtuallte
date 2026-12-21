@@ -2519,6 +2519,31 @@ static void test_ims_event_on_state_change(void)
                                 "\"recovery_level\":\"none\",\"pcscf\":\"10.45.0.9\"");
 }
 
+/* One fact alone is a change: the recovery level escalating while
+ * unregistered, and a re-auth refused (a new reason) while the set in use
+ * stays established. */
+static void test_ims_event_level_and_reason_alone(void)
+{
+    reset();
+    m.ims.registered = m.ims.pcscf_in_use = false;
+    SET(m.ims.level, "N1");
+    assert(ctl_cmd_init(&ops, NULL, "ue1") == 0);
+    exec(0, "s", "subscribe");
+    SET(m.ims.level, "N2");
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 1);
+    EXPECT_EQ(nth_event(0, 0),
+              "{\"event\":\"ims\",\"seq\":1,\"data\":{\"type\":\"ims_registration\","
+              "\"registered\":false,\"recovery_level\":\"N2\"}}");
+    SET(m.ips.reason, "rand-reused");
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 2);
+    EXPECT_HAS(nth_event(0, 1), "\"type\":\"ipsec\",\"state\":\"established\","
+                                "\"reason\":\"rand-reused\",\"n_sets\":1");
+}
+
 /* Without IPsec (disabled): never an ipsec event. */
 static void test_ims_event_no_ipsec_when_disabled(void)
 {
@@ -2650,6 +2675,7 @@ int main(void)
     test_ims_ipsec_stats_fields();
     test_ims_verb_errors();
     test_ims_event_on_state_change();
+    test_ims_event_level_and_reason_alone();
     test_ims_event_no_ipsec_when_disabled();
     test_no_event_without_subscriber();
     test_status_and_event_key_free();
