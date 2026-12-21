@@ -241,7 +241,96 @@ def cmd_ims_status(client, args):
     return res, render_ims_status(res)
 
 
+EXPORT_WARNING = ("warning: %s lets anyone who reads it decrypt and "
+                  "authenticate the captured IMS traffic")
+EXPORT_FLAGS = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+                getattr(os, "O_CLOEXEC", 0))
+
+
+class ExportError(ctl.CtlError):
+    """The export file could not be made or written (exit 1)."""
+
+
+def _zero(buf):
+    """Every byte of a bytearray to 0, in place."""
+    buf[:] = bytes(len(buf))
+
+
+def _write_secret(fd, data):
+    """All of data to fd, then fsync: the file is complete on return."""
+    view = memoryview(data)
+    try:
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    finally:
+        view.release()
+
+
+def _remove_created(path, st):
+    """Unlink path only if it is still the file this process created."""
+    try:
+        now = os.lstat(path)
+    except OSError:
+        return
+    if (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def cmd_ims_ipsec_export(client, args):
+    """vlte ims ipsec export --wireshark FILE (S3-A3): the daemon returns
+    the ESP SAs, this process writes FILE as the requesting user. FILE is
+    created first (never an overwrite, never through a symlink, 0600 from
+    the open): an existing FILE fails before the daemon is asked. Removed
+    again on any failure after its creation."""
+    path = args.wireshark
+    try:
+        fd = os.open(path, EXPORT_FLAGS, 0o600)
+    except FileExistsError:
+        raise ExportError("exists", "%s: already exists (never overwritten)" % path)
+    except OSError as e:
+        raise ExportError("file", "%s: %s" % (path, os.strerror(e.errno)
+                                              if e.errno else e))
+    st = os.fstat(fd)
+    data = bytearray()
+    done = False
+    try:
+        os.fchmod(fd, 0o600)
+        res = client.request("ims", "ipsec", "export", "wireshark")
+        if res.get("format") != "wireshark-esp_sa" or \
+                not isinstance(res.get("esp_sa"), str):
+            raise ExportError("failure", "the daemon's answer holds no export")
+        data.extend(res["esp_sa"].encode("utf-8"))
+        res["esp_sa"] = None
+        sas = res.get("sa_count", 0)
+        try:
+            _write_secret(fd, data)
+        except OSError as e:
+            raise ExportError("file", "%s: %s" % (path, os.strerror(e.errno)
+                                                  if e.errno else e))
+        done = True
+    finally:
+        _zero(data)
+        os.close(fd)
+        if not done:
+            _remove_created(path, st)
+    print(EXPORT_WARNING % path, file=sys.stderr)
+    out = {"file": path, "format": "wireshark-esp_sa", "sa_count": sas}
+    return out, ["%s: %d security associations (Wireshark esp_sa)" % (path, sas)]
+
+
 def cmd_ims_ipsec(client, args):
+    wireshark = getattr(args, "wireshark", None)
+    if args.what == "export":
+        if not wireshark:
+            raise ctl.BadArgument("ims ipsec export needs --wireshark FILE")
+        return cmd_ims_ipsec_export(client, args)
+    if wireshark:
+        raise ctl.BadArgument("--wireshark goes with ims ipsec export only")
     res = client.request("ims", "ipsec", args.what)
     return res, render_ipsec(res, args.what == "stats")
 
@@ -804,8 +893,14 @@ def build_parser():
     isub = ims.add_subparsers(dest="sub", required=True, metavar="WHAT")
     add(isub, "status", help="registration, P-CSCF, identity, AKA, IPsec summary")
     opt = add(isub, "ipsec", help="IPsec security associations")
-    opt.add_argument("what", choices=["status", "stats"], metavar="status|stats",
-                     help="per-set parameters, or the counters")
+    opt.add_argument("what", choices=["status", "stats", "export"],
+                     metavar="status|stats|export",
+                     help="per-set parameters, the counters, or (export "
+                     "--wireshark FILE, crypto diagnostic on) the ESP keys of "
+                     "every SA for Wireshark: FILE decrypts the capture")
+    opt.add_argument("--wireshark", metavar="FILE",
+                     help="export: write Wireshark's esp_sa table to FILE "
+                     "(created 0600, never overwritten)")
     add(sub, "monitor", help="every event (state, calls, sms, ims)")
     opt = add(sub, "shell", help="commands from stdin, events as they come")
     opt.add_argument("--auto-answer", action="store_true")

@@ -834,6 +834,224 @@ class Streaming(CliTest):
         self.assertEqual((out, rc), ("no calls\nerror: timeout waiting for active\n", 1))
 
 
+EXPORT_KEY = "0x00112233445566778899aabbccddeeff01020304"
+EXPORT_TEXT = ('"IPv4","10.45.0.2","10.0.0.1","0x00001000","AES-GCM with 16 octet '
+               'ICV [RFC4106]","%s","NULL","","32-bit",""\n' % EXPORT_KEY) * 4
+EXPORT_REPLY = {"format": "wireshark-esp_sa", "sa_count": 4, "esp_sa": EXPORT_TEXT}
+EXPORT_CMD = "ims ipsec export wireshark"
+
+
+class Export(CliTest):
+    """vlte ims ipsec export --wireshark FILE (S3-32, S3-A3)."""
+
+    def setUp(self):
+        CliTest.setUp(self)
+        self.out = os.path.join(self.tmp, "sa.uat")
+
+    def test_cli_export_writes_the_lines_and_warns(self):
+        srv = self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", self.out)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "%s: 4 security associations (Wireshark esp_sa)\n"
+                         % self.out)
+        self.assertEqual(err, "warning: %s lets anyone who reads it decrypt and "
+                         "authenticate the captured IMS traffic\n" % self.out)
+        with open(self.out) as f:
+            self.assertEqual(f.read(), EXPORT_TEXT)
+        self.assertEqual(srv.requests, [EXPORT_CMD])
+
+    def test_cli_export_json_is_key_free(self):
+        self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        out, err, rc = self.vlte("--json", "ims", "ipsec", "export",
+                                 "--wireshark", self.out)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out), {"file": self.out, "sa_count": 4,
+                                           "format": "wireshark-esp_sa"})
+        self.assertNotIn(EXPORT_KEY[2:], out + err)
+
+    def test_cli_export_file_mode_0600_under_umask_000(self):
+        self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        old = os.umask(0)
+        try:
+            out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", self.out)
+        finally:
+            os.umask(old)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(os.stat(self.out).st_mode & 0o7777, 0o600)
+
+    def test_cli_export_file_mode_0600_under_umask_0222(self):
+        """0600 whatever the umask: fchmod after the open."""
+        self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        old = os.umask(0o222)
+        try:
+            out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", self.out)
+        finally:
+            os.umask(old)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(os.stat(self.out).st_mode & 0o7777, 0o600)
+
+    def test_cli_export_created_0600_and_fsynced(self):
+        """The file is 0600 from its open (no window at the umask's mode)
+        and fsync'ed before vlte reports it written."""
+        self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        real_open, real_fsync = os.open, os.fsync
+        opens, syncs = [], []
+
+        def spy_open(path, flags, mode=0o777, *a, **kw):
+            fd = real_open(path, flags, mode, *a, **kw)
+            if path == self.out:
+                opens.append((flags, mode, fd))
+            return fd
+
+        def spy_fsync(fd):
+            syncs.append(fd)
+            return real_fsync(fd)
+
+        with mock.patch.object(os, "open", spy_open), \
+                mock.patch.object(os, "fsync", spy_fsync):
+            out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", self.out)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(opens), 1)
+        flags, mode, fd = opens[0]
+        self.assertEqual(mode, 0o600)
+        for f in (os.O_WRONLY, os.O_CREAT, os.O_EXCL, os.O_NOFOLLOW,
+                  getattr(os, "O_CLOEXEC", 0)):
+            self.assertEqual(flags & f, f)
+        self.assertFalse(flags & os.O_TRUNC)
+        self.assertIn(fd, syncs)
+
+    def test_cli_export_failure_never_removes_a_replacement(self):
+        """On failure, only the file vlte created is removed: one put at
+        FILE in between by someone else stays."""
+        from vlte import cli
+        self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+
+        def replacing_write(fd, data):
+            os.unlink(self.out)
+            with open(self.out, "w") as f:
+                f.write("someone else\n")
+            raise OSError(5, "Input/output error")
+
+        with mock.patch.object(cli, "_write_secret", replacing_write):
+            out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", self.out)
+        self.assertEqual(rc, 1)
+        with open(self.out) as f:
+            self.assertEqual(f.read(), "someone else\n")
+
+    def test_cli_export_refuses_existing_file_untouched(self):
+        srv = self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        with open(self.out, "w") as f:
+            f.write("mine\n")
+        os.chmod(self.out, 0o644)
+        out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", self.out)
+        self.assertEqual((out, rc), ("", 1))
+        self.assertIn("already exists", err)
+        with open(self.out) as f:
+            self.assertEqual(f.read(), "mine\n")
+        self.assertEqual(os.stat(self.out).st_mode & 0o7777, 0o644)
+        # The open comes first: the daemon was never asked for the keys.
+        self.assertNotIn(EXPORT_CMD, srv.requests)
+
+    def test_cli_export_refuses_symlink(self):
+        srv = self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        target = os.path.join(self.tmp, "target")
+        with open(target, "w") as f:
+            f.write("target\n")
+        os.symlink(target, self.out)
+        out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", self.out)
+        self.assertEqual((out, rc), ("", 1))
+        with open(target) as f:
+            self.assertEqual(f.read(), "target\n")
+        self.assertTrue(os.path.islink(self.out))
+        # Dangling: never created through the link.
+        dangling = os.path.join(self.tmp, "dangling")
+        missing = os.path.join(self.tmp, "missing")
+        os.symlink(missing, dangling)
+        out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", dangling)
+        self.assertEqual((out, rc), ("", 1))
+        self.assertFalse(os.path.lexists(missing))
+        self.assertTrue(os.path.islink(dangling))
+        self.assertNotIn(EXPORT_CMD, srv.requests)
+
+    def test_cli_export_write_error_removes_file(self):
+        from vlte import cli
+        self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        seen = []
+
+        def failing_write(fd, data):
+            seen.append(data)
+            os.write(fd, bytes(data[:10]))
+            raise OSError(28, "No space left on device")
+
+        with mock.patch.object(cli, "_write_secret", failing_write):
+            out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", self.out)
+        self.assertEqual((out, rc), ("", 1))
+        self.assertIn("No space left on device", err)
+        self.assertFalse(os.path.lexists(self.out))
+        # The reply's bytearray was zeroed.
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(len(seen[0]) > 0 and not any(seen[0]))
+
+    def test_cli_export_bytearray_zeroed_after_write(self):
+        from vlte import cli
+        self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        seen = []
+        real = cli._write_secret
+
+        def spy(fd, data):
+            seen.append(data)
+            real(fd, data)
+
+        with mock.patch.object(cli, "_write_secret", spy):
+            out, err, rc = self.vlte("ims", "ipsec", "export", "--wireshark", self.out)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(seen), 1)
+        self.assertIsInstance(seen[0], bytearray)
+        self.assertEqual(len(seen[0]), len(EXPORT_TEXT))
+        self.assertFalse(any(seen[0]))
+
+    def test_cli_export_daemon_refusal_removes_empty_file(self):
+        for code in ("permission_denied", "not_supported", "not_found"):
+            self.server("ue1", {EXPORT_CMD: Err(code, code)})
+            out, err, rc = self.vlte("-i", "ue1", "ims", "ipsec", "export",
+                                     "--wireshark", self.out)
+            self.assertEqual((out, err, rc), ("", "error: %s: %s\n" % (code, code), 1))
+            self.assertFalse(os.path.lexists(self.out))
+        # No answer at all: removed too.
+        self.server("ue2", {EXPORT_CMD: DROP})
+        out, err, rc = self.vlte("-i", "ue2", "ims", "ipsec", "export",
+                                 "--wireshark", self.out)
+        self.assertEqual(rc, 4)
+        self.assertFalse(os.path.lexists(self.out))
+
+    def test_cli_export_usage(self):
+        self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        out, err, rc = self.vlte("ims", "ipsec", "export")
+        self.assertEqual(rc, 2)
+        out, err, rc = self.vlte("ims", "ipsec", "status", "--wireshark", self.out)
+        self.assertEqual(rc, 2)
+        self.assertFalse(os.path.lexists(self.out))
+
+    def test_cli_concurrent_exports_same_path(self):
+        """Two processes: exactly one writes the file, whole; the other
+        fails without asking the daemon and leaves the winner's file."""
+        srv = self.server("ue1", {EXPORT_CMD: EXPORT_REPLY})
+        procs = [subprocess.Popen([sys.executable, TOOL, "-i", "ue1", "ims", "ipsec",
+                                   "export", "--wireshark", self.out],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                 for _ in range(2)]
+        res = []
+        for p in procs:
+            o, e = p.communicate(timeout=20)
+            res.append((p.returncode, o, e))
+        self.assertEqual(sorted(r[0] for r in res), [0, 1], res)
+        loser = [r for r in res if r[0] == 1][0]
+        self.assertIn(b"already exists", loser[2])
+        with open(self.out) as f:
+            self.assertEqual(f.read(), EXPORT_TEXT)
+        self.assertEqual(srv.requests.count(EXPORT_CMD), 1)
+
+
 class DeviceMode(unittest.TestCase):
     def test_device_mode_is_legacy(self):
         calls = call_list([(2, 0, False, 0, NUM), (3, 4, True, 0, "")])
