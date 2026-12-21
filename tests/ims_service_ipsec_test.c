@@ -5355,6 +5355,45 @@ static void test_call_ends_on_sa_gone_request_loss(void)
     printf("test_call_ends_on_sa_gone_request_loss: ok\n");
 }
 
+/*
+ * An active protected call when the refresh REGISTER gets no answer (its
+ * Timer F): the flow's sets go with it, and the call ends as for that
+ * event, flow_failed (TS 24.229 §5.1.1.4.1), not as sa_gone; nothing sent.
+ */
+static void test_call_ends_flow_failed_on_rereg_timer_f_protected(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 4 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    struct ims_service *svc = voice_make(&peer, &esp, rules, 3);
+    struct peer_msg sm1, sm7, inv, ack, ref;
+    uint32_t id = 0;
+
+    peer_activate(&peer);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm1) == 0);
+    assert(peer_wait(&peer, "REGISTER", 2000, &sm7) == 0 && sm7.esp_set >= 0);
+    assert(wait_until(is_registered, svc, 2000) == 0);
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0 && id != 0);
+    assert(peer_wait(&peer, "INVITE ", 3000, &inv) == 0 && inv.esp_set == sm7.esp_set);
+    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+                 "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
+    assert(peer_wait(&peer, "ACK ", 3000, &ack) == 0 && ack.esp_set == sm7.esp_set);
+    assert(call_reaches(svc, id, IMS_CALL_ACTIVE, 1000));
+    /* The refresh at about 2 s, on the set; its Timer F 3.2 s later. */
+    assert(peer_wait(&peer, "REGISTER", 4000, &ref) == 0 && ref.esp_set == sm7.esp_set);
+    assert(call_ended_as(svc, id, IMS_CALL_END_FLOW_FAILED, 38, 5000));
+    WAIT_INFO(svc, i.status.n_sets == 0);
+    ms_sleep(300);
+    assert(peer_count(&peer, "BYE") == 0);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    finish(svc, &esp);
+    printf("test_call_ends_flow_failed_on_rereg_timer_f_protected: ok\n");
+}
+
 /* ------------------------------------------------------------------------ */
 /* downlink ESP while the SADB goes; two instances                           */
 /* ------------------------------------------------------------------------ */
@@ -5951,6 +5990,7 @@ int main(int argc, char **argv)
     RUN(test_sa_expiry_in_loss_bootstraps);
     RUN(test_call_ends_on_sa_gone);
     RUN(test_call_ends_on_sa_gone_request_loss);
+    RUN(test_call_ends_flow_failed_on_rereg_timer_f_protected);
     RUN(test_dl_esp_flushed_at_pdu_loss_counted);
     RUN(test_dl_esp_queued_then_sadb_destroyed_counted);
     RUN(test_dl_esp_queued_while_sadb_destroyed);
