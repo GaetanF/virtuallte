@@ -70,6 +70,7 @@ struct ims_svc_ipsec {
     enum ue_ims_ipsec_policy policy;
     uint16_t port_lo, port_hi;
     char inner_path[256];          /* [pcap] inner_path, "" none */
+    char main_path[256];           /* [pcap] path when enabled, "" none */
 
     /* --- worker-thread only --- */
     struct ims_ipsec *ip;          /* NULL unless required */

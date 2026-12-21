@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "../common/log.h"
 #include "../common/mono_wait.h"
@@ -168,6 +169,8 @@ void ims_svc_ipsec_init(struct ims_service *svc, const struct ue_instance_config
     svc->ips.policy = cfg->ims.ipsec_policy;
     svc->ips.port_lo = cfg->ims.ipsec_port_lo;
     svc->ips.port_hi = cfg->ims.ipsec_port_hi;
+    if (cfg->pcap.enabled)
+        memcpy(svc->ips.main_path, cfg->pcap.path, sizeof(svc->ips.main_path));
     if (cfg->ims.enabled && cfg->pcap.inner_path[0] != '\0') {
         if (svc->ips.required)
             memcpy(svc->ips.inner_path, cfg->pcap.inner_path,
@@ -186,13 +189,42 @@ static void inner_tx(void *ud, const uint8_t *ip_udp, size_t len)
     (void)pcap_writer_write(svc->ips.inner_pcap, ip_udp, len);
 }
 
+/* Both paths name one existing file (another spelling, a link). */
+static bool same_file(const char *a, const char *b)
+{
+    struct stat sa, sb;
+
+    return a[0] && b[0] && stat(a, &sa) == 0 && stat(b, &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+static void inner_alias_warn(const struct ims_service *svc)
+{
+    LOG_WRN(IMS, "pcap: inner_path %s is the main capture's file (%s): inner "
+            "capture not opened, give each capture its own file",
+            svc->ips.inner_path, svc->ips.main_path);
+}
+
 static void inner_open(struct ims_service *svc)
 {
     if (svc->ips.inner_path[0] == '\0')
         return;
+    /* The configuration refuses the same string; another path to the same
+     * file is caught here, before the open truncates it, and after (the
+     * main file created meanwhile). */
+    if (same_file(svc->ips.inner_path, svc->ips.main_path)) {
+        inner_alias_warn(svc);
+        return;
+    }
     if (pcap_writer_open(&svc->ips.inner_pcap, svc->ips.inner_path) < 0) {
         LOG_WRN(IMS, "pcap: cannot open inner capture %s; inner capture disabled",
                 svc->ips.inner_path);
+        return;
+    }
+    if (same_file(svc->ips.inner_path, svc->ips.main_path)) {
+        pcap_writer_close(svc->ips.inner_pcap);
+        svc->ips.inner_pcap = NULL;
+        inner_alias_warn(svc);
         return;
     }
     ims_ipsec_set_inner_observer(svc->ips.ip, inner_tx, svc);

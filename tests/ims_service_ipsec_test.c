@@ -274,6 +274,7 @@ static struct seam install(struct ims_service *svc, struct sip_peer *peer, unsig
 
 /* [pcap] inner_path of the next make(), "" none. */
 static char g_inner_path[256];
+static char g_main_path[256];      /* [pcap] path (enabled when set) */
 
 static struct ims_service *make(struct sip_peer *peer, struct esp_peer *esp,
                                 enum ue_ims_ipsec_mode ipsec, const struct peer_rule *rules,
@@ -287,6 +288,10 @@ static struct ims_service *make(struct sip_peer *peer, struct esp_peer *esp,
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.ipsec = ipsec;
     snprintf(cfg.pcap.inner_path, sizeof(cfg.pcap.inner_path), "%s", g_inner_path);
+    if (g_main_path[0]) {
+        cfg.pcap.enabled = true;
+        snprintf(cfg.pcap.path, sizeof(cfg.pcap.path), "%s", g_main_path);
+    }
     snprintf(cfg.sim.key, sizeof(cfg.sim.key), "%s", K_HEX);
     snprintf(cfg.sim.opc, sizeof(cfg.sim.opc), "%s", OPC_HEX);
     assert(ims_service_init(&svc, &cfg) == 0);
@@ -6642,6 +6647,65 @@ static void test_inner_pcap_records_message_dropped_on_temporary_set(void)
     printf("test_inner_pcap_records_message_dropped_on_temporary_set: ok\n");
 }
 
+/* inner_path naming the main capture's file by another path (`./`, a
+ * symbolic link): not opened, a WARN says so; the main file untouched.
+ * The main file absent at the open (the bridge not there yet): the open
+ * creates it, and the capture is closed again with the same WARN. */
+static void inner_alias_case(const char *alias, const char *main_path, bool exists)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static const char k_main[] = "the main capture's bytes";
+    struct ims_service *svc;
+    char got[64] = "", *log;
+    FILE *f;
+    int saved;
+
+    if (exists) {
+        f = fopen(main_path, "wb");
+        assert(f && fwrite(k_main, 1, sizeof(k_main) - 1, f) == sizeof(k_main) - 1);
+        fclose(f);
+    } else {
+        unlink(main_path);
+    }
+    snprintf(g_main_path, sizeof(g_main_path), "%s", main_path);
+    snprintf(g_inner_path, sizeof(g_inner_path), "%s", alias);
+    saved = capture_begin();
+    svc = start_on_set(&peer, &esp, k_accept, 2);
+    message_on_set(svc, &peer);
+    finish(svc, &esp);
+    log = capture_end(saved);
+    assert(strstr(log, "[WRN]") && strstr(log, "the main capture's file"));
+    free(log);
+    if (exists) {
+        f = fopen(main_path, "rb");
+        assert(f);
+        assert(fread(got, 1, sizeof(got) - 1, f) == sizeof(k_main) - 1);
+        fclose(f);
+        assert(!strcmp(got, k_main));
+    }
+    g_main_path[0] = '\0';
+    g_inner_path[0] = '\0';
+}
+
+static void test_inner_pcap_refuses_main_file_by_other_path(void)
+{
+    char main_path[160], alias[200], link[200];
+
+    pcap_dir();
+    snprintf(main_path, sizeof(main_path), "%s/main.pcap", g_pcap_dir);
+    snprintf(alias, sizeof(alias), "%s/./main.pcap", g_pcap_dir);
+    inner_alias_case(alias, main_path, true);
+    inner_alias_case(alias, main_path, false);
+    snprintf(link, sizeof(link), "%s/link.pcap", g_pcap_dir);
+    assert(symlink(main_path, link) == 0);
+    inner_alias_case(link, main_path, true);
+    unlink(link);
+    unlink(main_path);
+    pcap_dir_rm();
+    printf("test_inner_pcap_refuses_main_file_by_other_path: ok\n");
+}
+
 /* What the service hands to the IMS PDU (what the bridge's main capture
  * writes, state_bridge.c bridge_ims_ip_uplink_cb) stays ESP with the inner
  * capture on: the inner one is a second view, never a change of the wire. */
@@ -7159,6 +7223,7 @@ int main(int argc, char **argv)
     RUN(test_inner_pcap_plain_sip_both_directions);
     RUN(test_inner_pcap_mode_0640);
     RUN(test_inner_pcap_records_message_dropped_on_temporary_set);
+    RUN(test_inner_pcap_refuses_main_file_by_other_path);
     RUN(test_main_pcap_still_esp);
     RUN(test_export_lines_match_sa);
     RUN(test_export_never_has_usim_key);
