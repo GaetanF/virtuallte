@@ -70,6 +70,10 @@ enum ims_call_end_reason {
     /* The service stopped while the call was still up and nothing could be
      * sent for it any more. 38. */
     IMS_CALL_END_STOPPED,
+    /* With [ims] ipsec = required, the security associations in use went
+     * (their lifetime ended) and none replaced them: the dialog's protected
+     * ports are gone, nothing can be sent for it, protected or not. 38. */
+    IMS_CALL_END_SA_GONE,
 };
 
 /* Short name of a reason ("pdu_released", ...), "none" for NONE. */

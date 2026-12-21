@@ -135,6 +135,7 @@ static void test_end_reason_mapping(void)
         { IMS_CALL_END_DIALOG_481, "dialog_481", 481, false },
         { IMS_CALL_END_REG_REJECTED, "reg_rejected", 31, false },
         { IMS_CALL_END_STOPPED, "stopped", 38, true },
+        { IMS_CALL_END_SA_GONE, "sa_gone", 38, true },
     };
 
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {

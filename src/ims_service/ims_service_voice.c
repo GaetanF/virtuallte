@@ -496,7 +496,7 @@ int ims_service_end_calls(struct ims_service *svc,
 {
     if (!ims_service_voice_enabled(svc))
         return -ENOTSUP;
-    if (why == IMS_CALL_END_NONE || (unsigned)why > IMS_CALL_END_STOPPED)
+    if (why == IMS_CALL_END_NONE || (unsigned)why > IMS_CALL_END_SA_GONE)
         return -EINVAL;
     pthread_mutex_lock(&svc->lock);
     /* The first reason asked stands until the worker applies it. */

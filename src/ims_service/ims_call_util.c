@@ -143,6 +143,7 @@ static const struct {
     [IMS_CALL_END_REG_REJECTED] = { "reg_rejected",
                                     IMS_CALL_CAUSE_UNSPECIFIED, false },
     [IMS_CALL_END_STOPPED] = { "stopped", IMS_CALL_CAUSE_NETWORK_LOST, true },
+    [IMS_CALL_END_SA_GONE] = { "sa_gone", IMS_CALL_CAUSE_NETWORK_LOST, true },
 };
 
 static bool known(enum ims_call_end_reason r)
