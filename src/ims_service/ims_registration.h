@@ -496,6 +496,11 @@ struct ims_registration {
      * 503, a request that lost the binding), where its IPsec security
      * associations go too. Never reset: compared, like cycles_ended. */
     uint32_t flows_failed;
+    /* Of those, the flow failures of a REGISTER of its own (its Timer F or
+     * a transport error): the flow is dead, and its IPsec security
+     * associations go (the others keep them: the next initial REGISTER may
+     * use them, 24229a.txt:5021). Never reset, compared like flows_failed. */
+    uint32_t register_flows_failed;
     /* The Retry-After bars of the last session's P-CSCFs, kept by
      * ims_reg_reset(): an address of a later list found here keeps its bar
      * until it ends ("shall not automatically attempt an initial

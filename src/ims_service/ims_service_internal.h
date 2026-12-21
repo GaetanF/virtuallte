@@ -74,7 +74,7 @@ struct ims_svc_ipsec {
     struct ims_ipsec *ip;          /* NULL unless required */
     uint16_t port_us;              /* what the engine was last given */
     bool sweep_due;                /* a set may have gone: stop its transactions */
-    uint32_t seen_flows_failed;    /* ims_registration.flows_failed seen */
+    uint32_t seen_flows_failed;    /* ims_registration.register_flows_failed seen */
     struct ims_service_ipsec_info c;   /* counters; status filled at publish */
     enum ims_ipsec_state published_state;
     uint8_t published_n_sets;

@@ -557,15 +557,23 @@ bool ims_svc_ipsec_unusable_locked(const struct ims_service *svc)
 
 void ims_svc_ipsec_follow_registration(struct ims_service *svc)
 {
-    if (!svc->ips.ip || svc->reg.flows_failed == svc->ips.seen_flows_failed)
+    if (!svc->ips.ip ||
+        svc->reg.register_flows_failed == svc->ips.seen_flows_failed)
         return;
-    svc->ips.seen_flows_failed = svc->reg.flows_failed;
-    /* The flow's associations go with it; the next initial REGISTER is the
-     * bootstrap (no set). Without one, nothing to remove, and a failure
-     * already recorded stays readable. Every flow failure counts, the
-     * losses seen on a request other than the REGISTER too (a MESSAGE or
-     * SUBSCRIBE that timed out, ims_reg_invalidate): the associations are
-     * no longer active (24229a.txt:5025). */
+    svc->ips.seen_flows_failed = svc->reg.register_flows_failed;
+    /* A REGISTER of the flow got no answer (its Timer F, or a transport
+     * error): the flow is dead, its associations go with it, and the next
+     * initial REGISTER is the bootstrap (no set). Without one, nothing to
+     * remove, and a failure already recorded stays readable.
+     * The flow's other failures keep the set in use, and the calls on it:
+     * a request other than a REGISTER lost or answered 503 (the contact
+     * considered not bound, 24229a.txt:5958, :5972, which is not a
+     * de-registration of the IMPUs, 33203.txt:1583, nor associations seen
+     * "no longer active" after several protected messages, 24229a.txt:5025),
+     * a REGISTER answered 305 or 503 with a long Retry-After (whether the
+     * dialogs stop is the UE's choice, 24229a.txt:5381). The next initial
+     * REGISTER goes on that set (24229a.txt:5021); a change of P-CSCF
+     * removes it at the transport's rebind. */
     if (ims_ipsec_installed(svc->ips.ip) > 0 || svc->ips.icv_on_register) {
         /* The REGISTER answering the challenge went unanswered while
          * protected packets failed their integrity check on its set: the

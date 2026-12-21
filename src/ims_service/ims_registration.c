@@ -578,9 +578,12 @@ static void wait_bars(struct ims_registration *reg, uint64_t now_ms)
  * cycle starts, and a Retry-After barring every one is waited out; the text
  * lets the UE get a new set of P-CSCF addresses then (5132-5135, annex U
  * 23745-23753): that is the IMS session's, not this registration's.
- * The flow's IPsec security associations go with it: the service sees
- * flows_failed move and wipes them, so that the next initial REGISTER is
- * the unprotected bootstrap; without IPsec there are none.
+ * After a REGISTER's own Timer F or transport error (register_flows_failed)
+ * the flow is dead: the service wipes its IPsec security associations, and
+ * the next initial REGISTER is the unprotected bootstrap. After the other
+ * failures (305, a long 503, a request that lost the binding) the service
+ * keeps the set in use: the next initial REGISTER goes on it (24229a.txt:
+ * 5021) and the calls on it go on. Without IPsec there are none.
  */
 static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
                                bool mark_delay, uint64_t held_until)
@@ -1060,6 +1063,7 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->count_reset_at_ms = keep.count_reset_at_ms;
     reg->cycles_ended = keep.cycles_ended;
     reg->flows_failed = keep.flows_failed;
+    reg->register_flows_failed = keep.register_flows_failed;
     /* Bindings keep counting, and the last loss stays readable. The random
      * source goes on: a reset never replays the same delays. */
     reg->binding = keep.binding;
@@ -2366,6 +2370,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         /* No mark of its own (5362-5363: "may select a different P-CSCF
          * address"): tried, so that another known one goes first. */
         after_flow_failure(reg, now_ms, false, 0);
+        reg->register_flows_failed++;
         LOG_WRN(IMS, "IMS SIP re-REGISTER timed out: the flow failed, initial "
                 "registration in %llu ms",
                 (unsigned long long)(reg->retry_at_ms - now_ms));
@@ -2427,6 +2432,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     if (rsp->status == 0) {
         register_loss(reg, rsp);
         after_flow_failure(reg, now_ms, true, 0);
+        reg->register_flows_failed++;
         LOG_WRN(IMS, "IMS REGISTER unanswered (%s), initial registration in "
                 "%llu ms", ims_reg_class_name(reg->loss.cls),
                 (unsigned long long)(reg->retry_at_ms - now_ms));
