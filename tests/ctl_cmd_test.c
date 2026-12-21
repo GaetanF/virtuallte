@@ -110,11 +110,25 @@ void ctl_port_broadcast(const char *json_line)
 static char g_warn[WARN_MAX][256];
 static int g_nwarn;
 
+/* Every line, whatever its level, for the checks that nothing secret is
+ * logged (g_all, g_nall bytes). */
+static char g_all[1 << 16];
+static size_t g_nall;
+
 void log_write(enum log_domain dom, enum log_level lvl, const char *fmt, ...)
 {
     va_list ap;
 
     (void)dom;
+    va_start(ap, fmt);
+    if (g_nall < sizeof(g_all) - 1) {
+        int n = vsnprintf(g_all + g_nall, sizeof(g_all) - g_nall, fmt, ap);
+
+        if (n > 0)
+            g_nall += (size_t)n < sizeof(g_all) - g_nall ? (size_t)n
+                                                         : sizeof(g_all) - 1 - g_nall;
+    }
+    va_end(ap);
     if (lvl != LOG_LVL_WARN || g_nwarn >= WARN_MAX)
         return;
     va_start(ap, fmt);
@@ -131,10 +145,37 @@ void log_crypto_set_enabled(bool on)
     atomic_store(&log_crypto_enabled_flag, on);
 }
 bool log_crypto_enabled(void) { return atomic_load(&log_crypto_enabled_flag); }
+static int g_crypto_lines;
 void log_crypto_write(const char *step, const char *ref, const char *fmt, ...)
 {
     (void)step; (void)ref; (void)fmt;
+    g_crypto_lines++;
 }
+
+/* The crypto facade's wipe (src/common/vlte_crypto.c is not linked): the
+ * wipes of a buffer that held the export's key are counted. */
+static const char k_exp_key[] = "0x00112233445566778899aabbccddeeff01020304";
+static int g_key_wipes;
+void vlte_crypto_cleanse(void *p, size_t n)
+{
+    size_t k = strlen(k_exp_key);
+
+    for (size_t i = 0; n >= k && i <= n - k; i++)
+        if (!memcmp((char *)p + i, k_exp_key, k)) {
+            g_key_wipes++;
+            break;
+        }
+    memset(p, 0, n);
+}
+
+/* tests/open_spy.c */
+extern int open_spy_armed, open_spy_count;
+
+/* The fake export op: the text it hands back, its result, its calls. */
+static struct {
+    int calls, rc;
+    char text[AT_IMS_EXPORT_MAX];
+} g_exp;
 const char *log_hex(char *buf, size_t cap, const uint8_t *b, size_t n)
 {
     (void)b; (void)n;
@@ -294,6 +335,21 @@ static int f_ims_ipsec(void *u, struct at_ims_ipsec *out)
     if (m.ims_rc == 0)
         *out = m.ips;
     return m.ims_rc;
+}
+
+static int f_ims_export(void *u, char *buf, size_t cap, size_t *len)
+{
+    size_t n = strlen(g_exp.text);
+
+    (void)u;
+    g_exp.calls++;
+    *len = 0;
+    if (g_exp.rc != 0)
+        return g_exp.rc;
+    assert(n < cap);
+    memcpy(buf, g_exp.text, n + 1);
+    *len = n;
+    return 0;
 }
 
 static int f_set_radio(void *u, bool on) { (void)u; m.radio_calls++; m.radio_on_arg = on; return m.rc; }
@@ -460,6 +516,7 @@ static const struct at_ops ops = {
     .ims_generation = f_ims_gen,
     .ims_status = f_ims_status,
     .ims_ipsec = f_ims_ipsec,
+    .ims_ipsec_export = f_ims_export,
 };
 
 #define SET(dst, s) snprintf((dst), sizeof(dst), "%s", (s))
@@ -555,6 +612,14 @@ static void reset(void)
     ctl_cmd_set_group_lookup(NULL);
     g_nlog = 0;
     g_nwarn = 0;
+    g_nall = 0;
+    g_all[0] = '\0';
+    memset(&g_exp, 0, sizeof(g_exp));
+    snprintf(g_exp.text, sizeof(g_exp.text),
+             "\"IPv4\",\"10.45.0.2\",\"10.0.0.1\",\"0x00001000\","
+             "\"AES-GCM with 16 octet ICV [RFC4106]\",\"%s\",\"NULL\",\"\","
+             "\"32-bit\",\"\"\n", k_exp_key);
+    g_key_wipes = 0;
     assert(ctl_cmd_init(&ops, NULL, "ue1") == 0);
     ctl_cmd_set_default_dnn("internet");
     m.poll = AT_SMS_PENDING;
@@ -2714,6 +2779,178 @@ static void test_status_and_event_key_free(void)
             assert(!strcasestr(g_log[i].line, vec[v]));
 }
 
+
+/* ---- ims ipsec export wireshark (S3-32, S3-A3) ---------------------------- */
+
+static void exp_reset(void)
+{
+    reset();
+    atomic_store(&log_crypto_enabled_flag, true);
+}
+
+/* The crypto diagnostic off: not_supported, the op never asked. */
+static void test_export_refused_without_diag(void)
+{
+    exp_reset();
+    atomic_store(&log_crypto_enabled_flag, false);
+    EXPECT_HAS(exec(0, "1", "ims ipsec export wireshark"), "\"code\":\"not_supported\"");
+    assert(g_exp.calls == 0);
+    printf("test_export_refused_without_diag: ok\n");
+}
+
+/* Root, the daemon's uid or its group only, whatever the socket let
+ * through; the peer is checked first (diag off as well: still
+ * permission_denied), and the op is never asked. */
+static void test_export_refused_for_other_uid(void)
+{
+    exp_reset();
+    as_peer(0, geteuid() + 1, getegid() + 1);
+    EXPECT_HAS(exec(0, "1", "ims ipsec export wireshark"), "\"code\":\"permission_denied\"");
+    atomic_store(&log_crypto_enabled_flag, false);
+    EXPECT_HAS(exec(0, "2", "ims ipsec export wireshark"), "\"code\":\"permission_denied\"");
+    g_clients[0].peer_unknown = true;
+    atomic_store(&log_crypto_enabled_flag, true);
+    EXPECT_HAS(exec(0, "3", "ims ipsec export wireshark"), "\"code\":\"permission_denied\"");
+    g_clients[0].peer_unknown = false;
+    /* The peer refused before the set is looked for. */
+    g_exp.rc = -ENOENT;
+    EXPECT_HAS(exec(0, "4", "ims ipsec export wireshark"), "\"code\":\"permission_denied\"");
+    assert(g_exp.calls == 0);
+    /* Root and the daemon's uid. */
+    g_exp.rc = 0;
+    as_peer(0, 0, 0);
+    EXPECT_HAS(exec(0, "5", "ims ipsec export wireshark"), "\"ok\":true");
+    as_peer(0, geteuid(), 4242);
+    EXPECT_HAS(exec(0, "6", "ims ipsec export wireshark"), "\"ok\":true");
+    assert(g_exp.calls == 2);
+    printf("test_export_refused_for_other_uid: ok\n");
+}
+
+/* The daemon's group by the peer's primary gid, or as a supplementary
+ * group (getgrouplist of the peer's uid, not only its primary gid). */
+static void test_export_allowed_for_supplementary_group_member(void)
+{
+    exp_reset();
+    as_peer(0, 4243, getegid());
+    EXPECT_HAS(exec(0, "1", "ims ipsec export wireshark"), "\"ok\":true");
+    ctl_cmd_set_group_lookup(fake_in_group);
+    g_member_gid = getegid();
+    as_peer(0, 4242, 777);
+    EXPECT_HAS(exec(0, "2", "ims ipsec export wireshark"), "\"ok\":true");
+    /* Not a member (4243 is no supplementary member here). */
+    as_peer(0, 4243, 777);
+    EXPECT_HAS(exec(0, "3", "ims ipsec export wireshark"), "\"code\":\"permission_denied\"");
+    assert(g_exp.calls == 2);
+    printf("test_export_allowed_for_supplementary_group_member: ok\n");
+}
+
+/* No set held: not_found; IPsec not required: not_supported; the worker
+ * busy or gone: failure. Usage errors never reach the op. */
+static void test_export_no_set_error(void)
+{
+    static const char *const bad[] = {
+        "ims ipsec export", "ims ipsec export pcap", "ims ipsec export wireshark /tmp/x",
+        "ims ipsec export  wireshark",
+    };
+
+    exp_reset();
+    g_exp.rc = -ENOENT;
+    EXPECT_HAS(exec(0, "1", "ims ipsec export wireshark"), "\"code\":\"not_found\"");
+    g_exp.rc = -ENODEV;
+    EXPECT_HAS(exec(0, "2", "ims ipsec export wireshark"), "\"code\":\"not_supported\"");
+    g_exp.rc = -ETIMEDOUT;
+    EXPECT_HAS(exec(0, "3", "ims ipsec export wireshark"), "\"code\":\"failure\"");
+    g_exp.rc = -ESRCH;
+    EXPECT_HAS(exec(0, "4", "ims ipsec export wireshark"), "\"code\":\"failure\"");
+    assert(g_exp.calls == 4);
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        EXPECT_HAS(exec(0, "5", bad[i]), "\"code\":\"invalid\"");
+    assert(g_exp.calls == 4);
+    printf("test_export_no_set_error: ok\n");
+}
+
+/* The lines as the op gave them, in one string (esp_sa), with their
+ * count; the reply and the op's buffer wiped after the send. */
+static void test_export_lines_in_reply_and_wiped(void)
+{
+    const char *r;
+
+    exp_reset();
+    r = exec(0, "1", "ims ipsec export wireshark");
+    EXPECT_HAS(r, "\"ok\":true");
+    EXPECT_HAS(r, "\"format\":\"wireshark-esp_sa\"");
+    EXPECT_HAS(r, "\"sa_count\":1");
+    EXPECT_HAS(r, "\"esp_sa\":\"\\\"IPv4\\\",\\\"10.45.0.2\\\",\\\"10.0.0.1\\\","
+                  "\\\"0x00001000\\\",");
+    EXPECT_HAS(r, k_exp_key);
+    EXPECT_HAS(r, "\\\"32-bit\\\",\\\"\\\"\\u000a\"");
+    /* Both copies the daemon made: the op's buffer and the reply line. */
+    assert(g_key_wipes >= 2);
+    printf("test_export_lines_in_reply_and_wiped: ok\n");
+}
+
+/* The reply never enters a log line (any level, the crypto channel
+ * included) nor an event. */
+static void test_export_reply_not_logged(void)
+{
+    exp_reset();
+    exec(1, "s", "subscribe");
+    EXPECT_HAS(exec(0, "1", "ims ipsec export wireshark"), "\"ok\":true");
+    ctl_cmd_tick();
+    for (int i = 0; i < g_nlog; i++)
+        if (g_log[i].event || g_log[i].client != 0)
+            EXPECT_LACKS(g_log[i].line, k_exp_key);
+    g_all[g_nall] = '\0';
+    assert(!strstr(g_all, k_exp_key) && !strstr(g_all, "0x00112233"));
+    assert(g_crypto_lines == 0);
+    printf("test_export_reply_not_logged: ok\n");
+}
+
+/* S3-A3: the daemon never opens or writes a path for the export; the
+ * request carries none (a fourth word is a usage error), and the handler
+ * opens nothing (tests/open_spy.c counts every open of the binary). */
+static void test_export_never_written_by_daemon_at_user_path(void)
+{
+    exp_reset();
+    open_spy_count = 0;
+    open_spy_armed = 1;
+    EXPECT_HAS(exec(0, "1", "ims ipsec export wireshark"), "\"ok\":true");
+    EXPECT_HAS(exec(0, "2", "ims ipsec export wireshark /tmp/vlte-export"),
+               "\"code\":\"invalid\"");
+    open_spy_armed = 0;
+    assert(open_spy_count == 0);
+    assert(access("/tmp/vlte-export", F_OK) != 0);
+    /* The spy does see an open (so a count of 0 means something). */
+    open_spy_armed = 1;
+    {
+        FILE *f = fopen("/dev/null", "r");
+
+        assert(f);
+        fclose(f);
+    }
+    open_spy_armed = 0;
+    assert(open_spy_count == 1);
+    printf("test_export_never_written_by_daemon_at_user_path: ok\n");
+}
+
+/* Two sets during a re-key, eight SAs of the longest lines the export can
+ * write (AT_IMS_EXPORT_MAX), every byte escaped at its worst (a control
+ * character, six bytes): within CTL_CMD_JSON_MAX. */
+static void test_export_two_sets_fits_json_max(void)
+{
+    const char *r;
+    size_t n;
+
+    exp_reset();
+    memset(g_exp.text, '\n', sizeof(g_exp.text) - 1);
+    g_exp.text[sizeof(g_exp.text) - 1] = '\0';
+    r = exec(0, "1", "ims ipsec export wireshark");
+    EXPECT_HAS(r, "\"ok\":true");
+    n = strlen(r);
+    assert(n > 6 * (AT_IMS_EXPORT_MAX - 1) && n < CTL_CMD_JSON_MAX);
+    printf("test_export_two_sets_fits_json_max: ok (%zu bytes)\n", n);
+}
+
 int main(void)
 {
     ctl_cmd_set_clock(fake_now);
@@ -2723,6 +2960,14 @@ int main(void)
     test_ipsec_status_per_set_two_sets();
     test_ims_ipsec_stats_fields();
     test_ims_verb_errors();
+    test_export_refused_without_diag();
+    test_export_refused_for_other_uid();
+    test_export_allowed_for_supplementary_group_member();
+    test_export_no_set_error();
+    test_export_lines_in_reply_and_wiped();
+    test_export_reply_not_logged();
+    test_export_never_written_by_daemon_at_user_path();
+    test_export_two_sets_fits_json_max();
     test_ims_event_on_state_change();
     test_ims_event_level_and_reason_alone();
     test_ims_event_first_offer_failed();

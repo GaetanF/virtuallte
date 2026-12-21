@@ -370,6 +370,29 @@ struct ims_ipsec_status {
 };
 void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *out);
 
+/*
+ * The Wireshark export (A24, `vlte ims ipsec export --wireshark`): one line
+ * of Wireshark's ESP SA table (the `esp_sa` UAT file of a profile) per SA
+ * of every set held, temporary and old included, four per set, each ended
+ * by '\n'. Fields: protocol, source and destination address (ue and
+ * pcscf, by the SA's direction; NULL: "*", any), SPI, encryption
+ * algorithm, encryption key, authentication algorithm, authentication key,
+ * sequence number length, ESN high bits. aes-gcm-us: AES-GCM with a
+ * 16-octet ICV, its key the CK_ESP followed by the SA's own salt
+ * (RFC 4106 §8.1), no authentication algorithm; the CBC suites: CK_ESP,
+ * and IK_ESP with HMAC-SHA-256-128 or HMAC-SHA-1-96. The labels are those
+ * of the Wireshark version checked (docs/cli.md).
+ *
+ * This holds the ESP keys and salts: never written to a log, never kept.
+ * It holds no CK/IK, K or OPc. Returns the number of SAs written (0: no
+ * set held, buf "" ), or -1 for a NULL argument or no room, buf then
+ * wiped whole. *len: the bytes written, '\0' not counted.
+ */
+#define IMS_IPSEC_EXPORT_LINE_MAX 256   /* one SA's line, '\n' included */
+int ims_ipsec_export_wireshark(const struct ims_ipsec *ip, const uint8_t ue[4],
+                               const uint8_t pcscf[4], char *buf, size_t cap,
+                               size_t *len);
+
 #ifdef IMS_IPSEC_TESTING
 /* Unit tests only (never in the daemon build). */
 /* Called before each ims_esp_set_expiry with the set's current and new

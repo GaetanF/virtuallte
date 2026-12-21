@@ -236,6 +236,22 @@ struct ims_service_ipsec_info {
 };
 void ims_service_ipsec_info(struct ims_service *svc,
                             struct ims_service_ipsec_info *out);
+/*
+ * The Wireshark export of the IPsec SAs (A24, ctl `ims ipsec export
+ * wireshark`): ims_ipsec_export_wireshark, run on the worker into buf,
+ * with the addresses of the SIP transport. One request at a time; the
+ * caller waits for the worker, at most IMS_SERVICE_EXPORT_WAIT_MS before
+ * the worker has taken the request (once taken it only formats: it
+ * always ends). 0 and *len > 0; -ENOENT no set held; -ENODEV IPsec not
+ * required (or IMS off); -ENOSPC buf too small (buf wiped); -ESRCH the
+ * worker is not running; -ETIMEDOUT the worker did not take it in time;
+ * -EINVAL a NULL argument. buf then holds the ESP keys and salts (never
+ * CK/IK, K or OPc): the caller wipes it with vlte_crypto_cleanse once
+ * sent, and never logs it.
+ */
+#define IMS_SERVICE_EXPORT_WAIT_MS 1000
+int ims_service_ipsec_export(struct ims_service *svc, char *buf, size_t cap,
+                             size_t *len);
 /* ims_service_set_pdu() with a list of one P-CSCF (none without has_pcscf);
  * its generation moves when that address changes. */
 void ims_service_set_pdu_active(struct ims_service *svc,

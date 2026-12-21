@@ -274,7 +274,19 @@ struct at_ops {
     uint32_t (*ims_generation)(void *user);
     int (*ims_status)(void *user, struct at_ims_status *out);
     int (*ims_ipsec)(void *user, struct at_ims_ipsec *out);
+    /* The Wireshark export of the IPsec SAs (S3-32, ctl `ims ipsec export
+     * wireshark`): Wireshark esp_sa lines, one per SA of every set held,
+     * into buf (at most AT_IMS_EXPORT_MAX bytes are ever needed), *len
+     * its length. 0; -ENOENT no set; -ENODEV IPsec not required or no
+     * IMS; another negative errno on failure (ims_service_ipsec_export).
+     * buf then holds the ESP keys and salts: the caller wipes it and
+     * never logs it. NULL: not supported. */
+    int (*ims_ipsec_export)(void *user, char *buf, size_t cap, size_t *len);
 };
+
+/* The export of two sets (eight SAs) of IMS_IPSEC_EXPORT_LINE_MAX bytes
+ * each ('\0' included). */
+#define AT_IMS_EXPORT_MAX 2049
 
 struct at_config {
     char operator_short[32];

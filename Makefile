@@ -456,7 +456,7 @@ tests/ctl_port_test: tests/ctl_port_test.c src/ctl/ctl_port.c src/ctl/ctl_port.h
 
 # ctl_cmd_test defines the ctl_port functions itself (fake transport) and
 # log_write (it captures the WARN lines): src/common/log.c is not linked.
-tests/ctl_cmd_test: tests/ctl_cmd_test.c src/ctl/ctl_cmd.c src/ctl/ctl_cmd.h src/at/at_engine.h src/at/sms_codec.c src/common/sms_address.c src/ims_service/ims_call_util.c $(wildcard $(CURDIR)/debian/changelog)
+tests/ctl_cmd_test: tests/ctl_cmd_test.c tests/open_spy.c src/ctl/ctl_cmd.c src/ctl/ctl_cmd.h src/at/at_engine.h src/at/sms_codec.c src/common/sms_address.c src/ims_service/ims_call_util.c $(wildcard $(CURDIR)/debian/changelog)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(VLTE_VERSION_DEF) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_ip_test: tests/ims_ip_test.c src/ims_service/ims_ip.c

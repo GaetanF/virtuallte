@@ -1595,6 +1595,16 @@ static void expect_ims_ops_forward(void)
     assert(st.has_expiry && st.expires_in_s > 0 && st.expires_in_s <= 6000);
     assert(ips.required == bips.required && !strcmp(ips.state, bips.state) &&
            ips.n_sets == bips.n_sets);
+    /* The export op reaches the bridge (IPsec disabled here: -ENODEV). */
+    {
+        char eb[AT_IMS_EXPORT_MAX];
+        size_t el = 1, bl = 1;
+
+        assert(ops->ims_ipsec_export);
+        assert(!ips.required);
+        assert(ops->ims_ipsec_export(NULL, eb, sizeof(eb), &el) == -ENODEV && el == 0);
+        assert(state_bridge_ims_ipsec_export(eb, sizeof(eb), &bl) == -ENODEV && bl == 0);
+    }
     printf("  ims ops through the AT port: generation %u, %s, expires in %llu s ok\n",
            (unsigned)ops->ims_generation(NULL), st.impu,
            (unsigned long long)st.expires_in_s);

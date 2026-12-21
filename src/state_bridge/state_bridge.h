@@ -269,6 +269,10 @@ struct ims_service_reg_info;
 struct ims_service_ipsec_info;
 uint32_t state_bridge_ims_generation(void);
 int state_bridge_ims_status(struct at_ims_status *st, struct at_ims_ipsec *ips);
+/* `vlte ims ipsec export --wireshark` (S3-32): ims_service_ipsec_export
+ * (its codes), -ENODEV without a bridge or with IMS disabled. buf then
+ * holds the ESP keys and salts: the caller wipes it, never logs it. */
+int state_bridge_ims_ipsec_export(char *buf, size_t cap, size_t *len);
 /* The view of two published snapshots at now_ms (the service's clock):
  * what state_bridge_ims_status fills. Pure. */
 void state_bridge_ims_view(const struct ims_service_reg_info *ri,

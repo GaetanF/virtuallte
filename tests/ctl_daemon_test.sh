@@ -175,6 +175,17 @@ R=$(ctl req "u2 usim setup-host")
 case "$R" in *'"code":"not_supported"'*) ;; *) fail "usim setup-host via the daemon: $R" ;; esac
 R=$(ctl req "2 diag crypto status")
 case "$R" in *'"ok":true'*'"crypto":false'*) ;; *) fail "diag crypto status: $R" ;; esac
+# The IPsec export over the real socket (S3-A3): the daemon's own uid
+# passes the peer check; then the crypto diagnostic is required; then IMS
+# IPsec (here IMS is off). Never a key, never a file.
+R=$(ctl req "e1 ims ipsec export wireshark")
+case "$R" in *'"code":"not_supported"'*'diag crypto on'*) ;; *) fail "export without diag: $R" ;; esac
+R=$(ctl req "e2 diag crypto on")
+case "$R" in *'"ok":true'*) ;; *) fail "diag crypto on: $R" ;; esac
+R=$(ctl req "e3 ims ipsec export wireshark")
+case "$R" in *'"code":"not_supported"'*'not required'*) ;; *) fail "export with IMS off: $R" ;; esac
+R=$(ctl req "e4 diag crypto off")
+case "$R" in *'"ok":true'*) ;; *) fail "diag crypto off: $R" ;; esac
 
 # --- (b) a live socket is never replaced --------------------------------
 INODE=$(stat -c %i "$SOCK")

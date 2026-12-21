@@ -2326,9 +2326,172 @@ static void test_names_complete(void)
     printf("test_names_complete: ok\n");
 }
 
+
+/* ------------------------------------------------------------------------ */
+/* the Wireshark export (A24)                                                */
+/* ------------------------------------------------------------------------ */
+
+static void hexs(const uint8_t *b, size_t n, char *out)
+{
+    for (size_t i = 0; i < n; i++)
+        snprintf(out + 2 * i, 3, "%02x", b[i]);
+}
+
+/* The lines of an export, each '\n'-ended; their number. */
+static int lines_of(char *buf, char *line[8])
+{
+    int n = 0;
+
+    for (char *p = buf; *p; ) {
+        char *nl = strchr(p, '\n');
+
+        assert(nl && n < 8);
+        *nl = '\0';
+        line[n++] = p;
+        p = nl + 1;
+    }
+    return n;
+}
+
+/* Wireshark 4.6.10's labels (the esp_sa UAT), and each key from the
+ * vectors: aes-gcm-us CK_ESP || the SA's salt and no authentication
+ * key (RFC 4106 §8.1); the CBC suites CK_ESP and IK_ESP (33203.txt:1850,
+ * :1852, :1882); the SAs in slot order, each with its own SPI and the
+ * addresses of its direction; every line within IMS_IPSEC_EXPORT_LINE_MAX
+ * with the longest addresses. */
+static void test_export_wireshark_suites(void)
+{
+    static const struct {
+        enum ims_esp_suite esp;
+        const char *alg, *ealg, *encr, *auth;
+    } k[] = {
+        { IMS_ESP_SUITE_AES_GCM_US, "null", "aes-gcm-us",
+          "AES-GCM with 16 octet ICV [RFC4106]", "NULL" },
+        { IMS_ESP_SUITE_HMAC_SHA256_AES_CBC, "hmac-sha2-256-128", "aes-cbc",
+          "AES-CBC [RFC3602]", "HMAC-SHA-256-128 [RFC4868]" },
+        { IMS_ESP_SUITE_HMAC_SHA1_AES_CBC, "hmac-sha-1-96", "aes-cbc",
+          "AES-CBC [RFC3602]", "HMAC-SHA-1-96 [RFC2404]" },
+    };
+    static const uint8_t far[4] = { 255, 255, 255, 255 };
+
+    for (size_t t = 0; t < sizeof(k) / sizeof(k[0]); t++) {
+        struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+        char srv[256], verify[512], buf[4096], want[512], ck[41], ik[65], salt[9];
+        const char *v[1] = { srv };
+        struct ims_ipsec_verdict vd[4];
+        struct ims_esp_keys keys;
+        struct ims_ipsec_set_status st;
+        char *line[8];
+        size_t nv = 0, len = 0;
+        uint8_t rand[16];
+        uint32_t spi[4];
+
+        offer(ip);
+        rand_of(rand, 3);
+        snprintf(srv, sizeof(srv), "ipsec-3gpp;alg=%s;ealg=%s;spi-c=9000;spi-s=9001;"
+                 "port-c=6100;port-s=6101", k[t].alg, k[t].ealg);
+        assert(ims_ipsec_on_challenge(ip, v, 1, CK1, IK1, rand, NOW0, verify, sizeof(verify),
+                                      vd, 4, &nv) == IMS_IPSEC_R_NONE);
+        ims_ipsec_on_registered(ip, 600, NOW0);
+        st = set_of(ip, IMS_IPSEC_ROLE_CUR);
+        spi[0] = st.spi_ps;
+        spi[1] = st.spi_pc;
+        spi[2] = st.spi_us;
+        spi[3] = st.spi_uc;
+        assert(ims_ipsec_derive(k[t].esp, CK1, IK1, &keys) == 0);
+        hexs(keys.ck_esp, 16, ck);
+        hexs(keys.ik_esp, keys.ik_len, ik);
+
+        assert(ims_ipsec_export_wireshark(ip, UE_IP, PC_IP, buf, sizeof(buf), &len) == 4);
+        assert(len == strlen(buf));
+        assert(lines_of(buf, line) == 4);
+        for (int j = 0; j < 4; j++) {
+            bool out = j < 2;
+            uint8_t s4[4];
+
+            ims_ipsec_salt_for(&keys, (enum ims_esp_slot)j, s4);
+            hexs(s4, 4, salt);
+            snprintf(want, sizeof(want),
+                     "\"IPv4\",\"%s\",\"%s\",\"0x%08x\",\"%s\",\"0x%s%s\",\"%s\",\"%s%s\","
+                     "\"32-bit\",\"\"",
+                     out ? "10.60.0.2" : "10.60.0.1", out ? "10.60.0.1" : "10.60.0.2",
+                     (unsigned)spi[j], k[t].encr, ck,
+                     k[t].esp == IMS_ESP_SUITE_AES_GCM_US ? salt : "", k[t].auth,
+                     keys.ik_len ? "0x" : "", keys.ik_len ? ik : "");
+            if (strcmp(line[j], want)) {
+                fprintf(stderr, "got  %s\nwant %s\n", line[j], want);
+                abort();
+            }
+        }
+        /* SHA-1-96: IK_IM followed by 32 zero bits (33203.txt:1850). */
+        if (k[t].esp == IMS_ESP_SUITE_HMAC_SHA1_AES_CBC)
+            assert(keys.ik_len == 20 && !strcmp(ik + 32, "00000000"));
+        /* The longest lines: the widest addresses. */
+        assert(ims_ipsec_export_wireshark(ip, far, far, buf, sizeof(buf), &len) == 4);
+        assert(lines_of(buf, line) == 4);
+        for (int j = 0; j < 4; j++)
+            assert(strlen(line[j]) + 1 <= IMS_IPSEC_EXPORT_LINE_MAX);
+        ims_ipsec_keys_wipe(&keys);
+        ims_ipsec_destroy(ip);
+    }
+    printf("test_export_wireshark_suites: ok\n");
+}
+
+/* Every set held: the temporary one of a re-authentication too (its SAs
+ * carry the authentication's answer), eight lines, each set its own key;
+ * no address known: "*" (any). No set: nothing, 0. */
+static void test_export_wireshark_every_set(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    char buf[4096], *line[8], ck1[33], ck2[33];
+    size_t len = 9;
+
+    assert(ims_ipsec_export_wireshark(ip, UE_IP, PC_IP, buf, sizeof(buf), &len) == 0);
+    assert(len == 0 && buf[0] == '\0');
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    offer(ip);
+    assert(challenge(ip, GCM, 2, CK2, IK2, NOW0 + 10) == IMS_IPSEC_R_NONE);
+    assert(has_role(ip, IMS_IPSEC_ROLE_NEXT));
+    assert(ims_ipsec_export_wireshark(ip, NULL, NULL, buf, sizeof(buf), &len) == 8);
+    assert(lines_of(buf, line) == 8);
+    hexs(CK1, 16, ck1);
+    hexs(CK2, 16, ck2);
+    for (int j = 0; j < 8; j++) {
+        assert(!strncmp(line[j], "\"IPv4\",\"*\",\"*\",", 15));
+        assert(strstr(line[j], j < 4 ? ck1 : ck2) || strstr(line[j], j < 4 ? ck2 : ck1));
+    }
+    assert((strstr(line[0], ck1) != NULL) == (strstr(line[3], ck1) != NULL));
+    assert((strstr(line[0], ck1) != NULL) != (strstr(line[4], ck1) != NULL));
+    ims_ipsec_destroy(ip);
+    printf("test_export_wireshark_every_set: ok\n");
+}
+
+/* No room: -1, the buffer wiped whole (no key left in a cut line). */
+static void test_export_wireshark_no_room_wiped(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
+    char buf[400];
+    size_t len = 5;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    memset(buf, 'x', sizeof(buf));
+    assert(ims_ipsec_export_wireshark(ip, UE_IP, PC_IP, buf, sizeof(buf), &len) == -1);
+    assert(len == 0);
+    for (size_t i = 0; i < sizeof(buf); i++)
+        assert(buf[i] == 0);
+    assert(ims_ipsec_export_wireshark(NULL, UE_IP, PC_IP, buf, sizeof(buf), &len) == -1);
+    assert(ims_ipsec_export_wireshark(ip, UE_IP, PC_IP, NULL, sizeof(buf), &len) == -1);
+    assert(ims_ipsec_export_wireshark(ip, UE_IP, PC_IP, buf, 0, &len) == -1);
+    ims_ipsec_destroy(ip);
+    printf("test_export_wireshark_no_room_wiped: ok\n");
+}
+
 int main(void)
 {
     test_names_complete();
+    test_export_wireshark_suites();
+    test_export_wireshark_every_set();
+    test_export_wireshark_no_room_wiped();
     test_suite_mapping_identity();
     test_check_challenge_changes_nothing();
     test_check_challenge_refusals();

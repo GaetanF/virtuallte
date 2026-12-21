@@ -19,6 +19,8 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <unistd.h>
+
+#include "../src/common/mono_wait.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -6647,6 +6649,353 @@ static void test_main_pcap_still_esp(void)
 }
 
 
+/* ------------------------------------------------------------------------ */
+/* the Wireshark export (A24, S3-A3)                                         */
+/* ------------------------------------------------------------------------ */
+
+/* One esp_sa line split at its quoted fields; the number of fields. */
+static int uat_fields(const char *line, size_t n, char f[10][96])
+{
+    int k = 0;
+    size_t i = 0;
+
+    while (i < n && k < 10) {
+        size_t j = 0;
+
+        if (line[i] != '"')
+            return -1;
+        i++;
+        while (i < n && line[i] != '"' && j < 95)
+            f[k][j++] = line[i++];
+        f[k++][j] = '\0';
+        if (i >= n || line[i] != '"')
+            return -1;
+        i++;
+        if (i < n && line[i] == ',')
+            i++;
+    }
+    return k;
+}
+
+static int export_lines(const char *buf, size_t len, const char *line[8], size_t ll[8])
+{
+    int n = 0;
+    const char *p = buf, *end = buf + len;
+
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+
+        assert(nl && n < 8);
+        line[n] = p;
+        ll[n++] = (size_t)(nl - p);
+        p = nl + 1;
+    }
+    return n;
+}
+
+/*
+ * The export of a set a registration made: four lines, one per SA, its
+ * SPI, its direction's addresses (the UE's and the P-CSCF's), and its key
+ * (A22's exception): CK_ESP then the SA's own salt (aes-gcm-us, RFC 4106
+ * §8.1), no authentication key; the values the P-CSCF's side derived.
+ */
+static void test_export_lines_match_sa(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static const enum ims_esp_slot slots[4] = { IMS_ESP_OUT_UC_PS, IMS_ESP_OUT_US_PC,
+                                                IMS_ESP_IN_PC_US, IMS_ESP_IN_PS_UC };
+    struct peer_msg sm7;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept, 2, &sm7);
+    struct ims_service_ipsec_info i = ipinfo(svc);
+    const struct ims_esp_keys *ek = NULL;
+    const struct ims_ipsec_set_status *st = &i.status.sets[0];
+    char buf[4096], f[10][96], ue[16], pc[16], want[96], hex[64];
+    const char *line[8];
+    size_t ll[8], len = 0;
+    uint32_t spis[4];
+
+    for (unsigned k = 0; k < ESP_PEER_SETS; k++)
+        if (esp.set[k].used)
+            ek = &esp.set[k].keys;
+    assert(ek && i.status.n_sets == 1);
+    spis[0] = st->spi_ps;   /* OUT_UC_PS: the P-CSCF's server SPI */
+    spis[1] = st->spi_pc;   /* OUT_US_PC */
+    spis[2] = st->spi_us;   /* IN_PC_US: the UE's server SPI */
+    spis[3] = st->spi_uc;   /* IN_PS_UC */
+    snprintf(ue, sizeof(ue), "%u.%u.%u.%u", peer.ue_ip[0], peer.ue_ip[1], peer.ue_ip[2],
+             peer.ue_ip[3]);
+    snprintf(pc, sizeof(pc), "%u.%u.%u.%u", peer.pcscf_ip[0], peer.pcscf_ip[1],
+             peer.pcscf_ip[2], peer.pcscf_ip[3]);
+
+    assert(ims_service_ipsec_export(svc, buf, sizeof(buf), &len) == 0);
+    assert(len > 0 && len < sizeof(buf) && buf[len] == '\0' && strlen(buf) == len);
+    assert(export_lines(buf, len, line, ll) == 4);
+    for (int k = 0; k < 4; k++) {
+        bool out = k < 2;
+        uint8_t salt[4];
+
+        assert(ll[k] < IMS_IPSEC_EXPORT_LINE_MAX);
+        assert(uat_fields(line[k], ll[k], f) == 10);
+        assert(!strcmp(f[0], "IPv4"));
+        assert(!strcmp(f[1], out ? ue : pc) && !strcmp(f[2], out ? pc : ue));
+        snprintf(want, sizeof(want), "0x%08x", (unsigned)spis[k]);
+        assert(!strcmp(f[3], want));
+        assert(!strcmp(f[4], "AES-GCM with 16 octet ICV [RFC4106]"));
+        ims_ipsec_salt_for(ek, slots[k], salt);
+        hex_of(ek->ck_esp, 16, hex);
+        hex_of(salt, 4, hex + 32);
+        snprintf(want, sizeof(want), "0x%s", hex);
+        assert(!strcmp(f[5], want));
+        assert(!strcmp(f[6], "NULL") && f[7][0] == '\0');
+        assert(!strcmp(f[8], "32-bit") && f[9][0] == '\0');
+    }
+    vlte_crypto_cleanse(buf, sizeof(buf));
+    finish(svc, &esp);
+    printf("test_export_lines_match_sa: ok\n");
+}
+
+/*
+ * Never the USIM's permanent key K, nor OPc, raw or as hex; IK absent
+ * too (aes-gcm-us has no integrity key). CK does appear, once per line:
+ * it is the ESP encryption key itself (CK_ESP = CK_IM, TS 33.203 Annex I,
+ * 33203.txt:1884), the key the export exists to give.
+ */
+static void test_export_never_has_usim_key(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm7;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept, 2, &sm7);
+    const struct ims_esp_keys *ek = NULL;
+    char buf[4096], hex[33];
+    size_t len = 0;
+    uint8_t k[16], opc[16];
+    unsigned ck_seen = 0;
+
+    for (unsigned s = 0; s < ESP_PEER_SETS; s++)
+        if (esp.set[s].used)
+            ek = &esp.set[s].keys;
+    assert(ek && ek->suite == IMS_ESP_SUITE_AES_GCM_US);
+    hex_to(K_HEX, k, 16);
+    hex_to(OPC_HEX, opc, 16);
+    assert(ims_service_ipsec_export(svc, buf, sizeof(buf), &len) == 0 && len > 0);
+    assert_absent(buf, len, k, 16);
+    assert_absent(buf, len, opc, 16);
+    assert_hex_absent(buf, k, 16);
+    assert_hex_absent(buf, opc, 16);
+    /* The challenge's IK (the vector's, as the peer used it), never an
+     * ESP key with aes-gcm-us. */
+    assert(!memcmp(peer.sec_ik, IK, 16));
+    assert_absent(buf, len, IK, 16);
+    assert_hex_absent(buf, IK, 16);
+    assert(!memcmp(ek->ck_esp, CK, 16));
+    hex_of(ek->ck_esp, 16, hex);
+    for (const char *p = buf; (p = strstr(p, hex)); p++)
+        ck_seen++;
+    assert(ck_seen == 4);
+    vlte_crypto_cleanse(buf, sizeof(buf));
+    finish(svc, &esp);
+    printf("test_export_never_has_usim_key: ok\n");
+}
+
+/* TRACE on every domain and the crypto diagnostic on (the export's own
+ * condition): what the export call logs holds none of its keys (the A22
+ * lines of the install, before it, do, by design). */
+static void test_export_reply_not_logged(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm7;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept, 2, &sm7);
+    char buf[4096], ck[33];
+    size_t len = 0;
+    char *log;
+    int saved;
+
+    log_set_level(LOG_LVL_TRACE);
+    for (int d = 0; d < LOG_DOM_COUNT; d++)
+        log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_TRACE);
+    log_crypto_set_enabled(true);
+    saved = capture_begin();
+    LOG_WRN(IMS, "export probe start");
+    assert(ims_service_ipsec_export(svc, buf, sizeof(buf), &len) == 0 && len > 0);
+    LOG_WRN(IMS, "export probe end");
+    log = capture_end(saved);
+    log_crypto_set_enabled(false);
+    log_set_level(LOG_LVL_WARN);
+    for (int d = 0; d < LOG_DOM_COUNT; d++)
+        log_set_domain_level((enum log_domain)(1 << d), LOG_LVL_WARN);
+    assert(strstr(log, "export probe start") && strstr(log, "export probe end"));
+    hex_of(CK, 16, ck);
+    assert(strstr(buf, ck));
+    assert(!strstr(log, ck));
+    for (char *p = buf; (p = strstr(p, "\"0x")); p += 3) {
+        char v[64];
+        size_t k = strspn(p + 3, "0123456789abcdef");
+
+        if (k >= 32 && k < sizeof(v)) {
+            memcpy(v, p + 3, k);
+            v[k] = '\0';
+            assert(!strstr(log, v));
+        }
+    }
+    free(log);
+    vlte_crypto_cleanse(buf, sizeof(buf));
+    finish(svc, &esp);
+    printf("test_export_reply_not_logged: ok\n");
+}
+
+static void export_hold(void *ud)
+{
+    (void)ud;
+    usleep((IMS_SERVICE_EXPORT_WAIT_MS + 500) * 1000);
+}
+
+/* An export the worker has started is never given up by its caller, even
+ * past IMS_SERVICE_EXPORT_WAIT_MS: the worker writes into the caller's
+ * buffer until it is done. */
+static void test_export_waits_for_worker_in_progress(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct peer_msg sm7;
+    struct ims_service *svc = sec_registered(&peer, &esp, k_accept, 2, &sm7);
+    char buf[4096];
+    size_t len = 0;
+    uint64_t t0;
+    int rc;
+
+    pthread_mutex_lock(&svc->lock);
+    svc->ips.test_export_hold = export_hold;
+    svc->ips.test_export_ud = NULL;
+    pthread_mutex_unlock(&svc->lock);
+    t0 = mono_now_ms();
+    rc = ims_service_ipsec_export(svc, buf, sizeof(buf), &len);
+    assert(rc == 0 && len > 0 && strlen(buf) == len);
+    assert(mono_now_ms() - t0 >= IMS_SERVICE_EXPORT_WAIT_MS + 400);
+    pthread_mutex_lock(&svc->lock);
+    svc->ips.test_export_hold = NULL;
+    pthread_mutex_unlock(&svc->lock);
+    vlte_crypto_cleanse(buf, sizeof(buf));
+    finish(svc, &esp);
+    printf("test_export_waits_for_worker_in_progress: ok\n");
+}
+
+/* No set: -ENOENT; IPsec disabled: -ENODEV; the worker stopped: -ESRCH;
+ * a buffer too small: -ENOSPC and wiped. */
+static void test_export_errors(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc;
+    char buf[4096], small[64];
+    size_t len = 7;
+
+    svc = make(&peer, NULL, UE_IMS_IPSEC_DISABLED, k_accept, 2);
+    assert(ims_service_ipsec_export(svc, buf, sizeof(buf), &len) == -ENODEV && len == 0);
+    finish(svc, NULL);
+
+    svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    assert(ims_service_ipsec_export(svc, buf, sizeof(buf), &len) == -ENOENT && len == 0);
+    install(svc, NULL, 0, true);
+    memset(small, 'x', sizeof(small));
+    assert(ims_service_ipsec_export(svc, small, sizeof(small), &len) == -ENOSPC && len == 0);
+    for (size_t i = 0; i < sizeof(small); i++)
+        assert(small[i] == 0);
+    assert(ims_service_ipsec_export(svc, buf, sizeof(buf), &len) == 0 && len > 0);
+    /* No transport bound yet: any address. */
+    assert(!strncmp(buf, "\"IPv4\",\"*\",\"*\",", 15));
+    assert(ims_service_ipsec_export(NULL, buf, sizeof(buf), &len) == -EINVAL);
+    ims_service_stop(svc);
+    assert(ims_service_ipsec_export(svc, buf, sizeof(buf), &len) == -ESRCH && len == 0);
+    vlte_crypto_cleanse(buf, sizeof(buf));
+    finish(svc, &esp);
+    printf("test_export_errors: ok\n");
+}
+
+/* Two callers at once, while sets are made and replaced (re-keys): each
+ * reply one consistent view, four lines per set held, at most two sets,
+ * one key per set, its four SPIs distinct. */
+struct exp_thread {
+    struct ims_service *svc;
+    unsigned ok, bad;
+    volatile bool stop;
+};
+
+static void *export_loop(void *ud)
+{
+    struct exp_thread *t = ud;
+    char buf[4096];
+
+    while (!t->stop) {
+        const char *line[8];
+        size_t ll[8], len = 0;
+        char f[10][96], key[2][96] = { "", "" }, spi[8][16];
+        int n, rc = ims_service_ipsec_export(t->svc, buf, sizeof(buf), &len);
+
+        if (rc == -ENOENT)
+            continue;
+        if (rc != 0) {
+            t->bad++;
+            continue;
+        }
+        n = export_lines(buf, len, line, ll);
+        if (n != 4 && n != 8) {
+            t->bad++;
+            continue;
+        }
+        for (int k = 0; k < n; k++) {
+            if (uat_fields(line[k], ll[k], f) != 10) {
+                t->bad++;
+                break;
+            }
+            /* One key per set: CK_ESP, the first 32 hex digits. */
+            f[5][34] = '\0';
+            if (k % 4 == 0)
+                snprintf(key[k / 4], sizeof(key[0]), "%s", f[5]);
+            else if (strcmp(key[k / 4], f[5]))
+                t->bad++;
+            snprintf(spi[k], sizeof(spi[0]), "%s", f[3]);
+            for (int j = 0; j < k; j++)
+                if (!strcmp(spi[j], spi[k]))
+                    t->bad++;
+        }
+        t->ok++;
+    }
+    vlte_crypto_cleanse(buf, sizeof(buf));
+    return NULL;
+}
+
+static void test_concurrent_export_requests_consistent(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    struct exp_thread t[2] = { { .svc = svc }, { .svc = svc } };
+    pthread_t th[2];
+
+    install(svc, NULL, 0, true);
+    for (int k = 0; k < 2; k++)
+        assert(pthread_create(&th[k], NULL, export_loop, &t[k]) == 0);
+    for (unsigned k = 1; k <= 12; k++) {
+        struct seam s = install(svc, NULL, k, true);
+
+        assert(s.st.n_sets >= 1 && s.st.n_sets <= 2);
+        ms_sleep(5);
+    }
+    for (int k = 0; k < 2; k++) {
+        t[k].stop = true;
+        assert(pthread_join(th[k], NULL) == 0);
+    }
+    assert(t[0].bad == 0 && t[1].bad == 0);
+    assert(t[0].ok > 0 && t[1].ok > 0);
+    finish(svc, &esp);
+    printf("test_concurrent_export_requests_consistent: ok (%u + %u exports)\n",
+           t[0].ok, t[1].ok);
+}
+
+
 static bool selected(const char *name)
 {
     const char *only = getenv("TEST_ONLY");
@@ -6718,6 +7067,12 @@ int main(int argc, char **argv)
     RUN(test_inner_pcap_plain_sip_both_directions);
     RUN(test_inner_pcap_mode_0640);
     RUN(test_main_pcap_still_esp);
+    RUN(test_export_lines_match_sa);
+    RUN(test_export_never_has_usim_key);
+    RUN(test_export_reply_not_logged);
+    RUN(test_export_errors);
+    RUN(test_export_waits_for_worker_in_progress);
+    RUN(test_concurrent_export_requests_consistent);
     RUN(test_cur_expiry_starts_initial_registration);
     RUN(test_sweep_abandoned_register_not_n2);
     RUN(test_plain_2xx_to_bootstrap_abandons_without_n2);

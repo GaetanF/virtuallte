@@ -968,6 +968,126 @@ void ims_ipsec_tick(struct ims_ipsec *ip, uint64_t now_ms)
         drop_offer(ip);
 }
 
+/* --- the Wireshark export --------------------------------------------------- */
+
+struct exp_buf { char *b; size_t cap, n; bool full; };
+
+static void exp_put(struct exp_buf *e, const char *s, size_t n)
+{
+    if (e->full || e->cap - e->n <= n) {
+        e->full = true;
+        return;
+    }
+    memcpy(e->b + e->n, s, n);
+    e->n += n;
+    e->b[e->n] = '\0';
+}
+
+static void exp_str(struct exp_buf *e, const char *s)
+{
+    exp_put(e, s, strlen(s));
+}
+
+/* The bytes in hex, written straight into the buffer. */
+static void exp_hex(struct exp_buf *e, const uint8_t *k, size_t n)
+{
+    static const char dig[] = "0123456789abcdef";
+
+    for (size_t i = 0; i < n; i++) {
+        char h[2] = { dig[k[i] >> 4], dig[k[i] & 15] };
+
+        exp_put(e, h, 2);
+    }
+}
+
+static void exp_addr(struct exp_buf *e, const uint8_t a[4])
+{
+    char t[16];
+
+    if (!a) {
+        exp_str(e, "*");
+        return;
+    }
+    snprintf(t, sizeof(t), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+    exp_str(e, t);
+}
+
+/* Wireshark's labels (packet-ipsec.c, esp_sa UAT), as checked on the
+ * version named in docs/cli.md. */
+static const char *exp_encr(enum ims_esp_suite s)
+{
+    return s == IMS_ESP_SUITE_AES_GCM_US ? "AES-GCM with 16 octet ICV [RFC4106]"
+                                         : "AES-CBC [RFC3602]";
+}
+
+static const char *exp_auth(enum ims_esp_suite s)
+{
+    switch (s) {
+    case IMS_ESP_SUITE_HMAC_SHA256_AES_CBC: return "HMAC-SHA-256-128 [RFC4868]";
+    case IMS_ESP_SUITE_HMAC_SHA1_AES_CBC:   return "HMAC-SHA-1-96 [RFC2404]";
+    default:                                return "NULL";
+    }
+}
+
+static void exp_sa(struct exp_buf *e, const struct ims_esp *esp, enum ims_esp_slot slot,
+                   const uint8_t ue[4], const uint8_t pcscf[4])
+{
+    const struct ims_esp_sa *sa = &esp->sa[slot];
+    const struct ims_esp_keys *k = &esp->keys;
+    bool out = ims_esp_slot_dir(slot) == 0;
+    char spi[16];
+
+    snprintf(spi, sizeof(spi), "0x%08x", (unsigned)sa->spi);
+    exp_str(e, "\"IPv4\",\"");
+    exp_addr(e, out ? ue : pcscf);
+    exp_str(e, "\",\"");
+    exp_addr(e, out ? pcscf : ue);
+    exp_str(e, "\",\"");
+    exp_str(e, spi);
+    exp_str(e, "\",\"");
+    exp_str(e, exp_encr(k->suite));
+    exp_str(e, "\",\"");
+    exp_str(e, "0x");
+    exp_hex(e, k->ck_esp, sizeof(k->ck_esp));
+    /* RFC 4106 §8.1: the GCM key material is the key, then the salt. */
+    if (k->suite == IMS_ESP_SUITE_AES_GCM_US)
+        exp_hex(e, sa->salt, sizeof(sa->salt));
+    exp_str(e, "\",\"");
+    exp_str(e, exp_auth(k->suite));
+    exp_str(e, "\",\"");
+    if (k->suite != IMS_ESP_SUITE_AES_GCM_US) {
+        exp_str(e, "0x");
+        exp_hex(e, k->ik_esp, k->ik_len);
+    }
+    exp_str(e, "\",\"32-bit\",\"\"\n");
+}
+
+int ims_ipsec_export_wireshark(const struct ims_ipsec *ip, const uint8_t ue[4],
+                               const uint8_t pcscf[4], char *buf, size_t cap,
+                               size_t *len)
+{
+    struct exp_buf e = { buf, cap, 0, false };
+    int n = 0;
+
+    if (len)
+        *len = 0;
+    if (!ip || !buf || !len || cap == 0)
+        return -1;
+    buf[0] = '\0';
+    for (int i = 0; i < 2; i++) {
+        if (!ip->s[i].used || !ip->s[i].esp.active)
+            continue;
+        for (int j = 0; j < IMS_ESP_NSLOT; j++, n++)
+            exp_sa(&e, &ip->s[i].esp, (enum ims_esp_slot)j, ue, pcscf);
+    }
+    if (e.full) {
+        vlte_crypto_cleanse(buf, cap);
+        return -1;
+    }
+    *len = e.n;
+    return n;
+}
+
 void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *out)
 {
     if (!out)

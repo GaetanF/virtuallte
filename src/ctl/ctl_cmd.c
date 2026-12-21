@@ -18,6 +18,7 @@
 #include "../common/host_connect.h"
 #include "../common/log.h"
 #include "../common/sms_address.h"
+#include "../common/vlte_crypto.h"
 #include "../ims_service/ims_call.h"
 #include "../ue_engine/ue_engine.h"
 #include "../ue_engine/ue_ran_transport.h"
@@ -2250,7 +2251,65 @@ static void ims_ipsec_reply(struct ctl_client *c, const char *id,
     reply_result(c, id, &w);
 }
 
-/* ims status | ipsec status | ipsec stats */
+/* The worst export, every byte escaped (a control character: 6 bytes),
+ * fits a reply (test_export_two_sets_fits_json_max). */
+_Static_assert(6 * AT_IMS_EXPORT_MAX + 256 <= CTL_CMD_JSON_MAX,
+               "worst-case ims ipsec export does not fit CTL_CMD_JSON_MAX");
+
+/*
+ * ims ipsec export wireshark (S3-32, owner decision S3-A3): the ESP keys
+ * and salts of the sets held, as Wireshark esp_sa lines, returned in the
+ * reply; the client writes the file as the requesting user. The daemon
+ * opens no path for it (the request carries none). Checked in order:
+ * the peer (root, the daemon's uid or a member of its group, supplementary
+ * groups included, whatever the socket mode let through), the crypto
+ * diagnostic on, a set held. The export and the reply line are wiped once
+ * handed to the client, never logged, never in an event.
+ */
+static void ims_ipsec_export(struct ctl_client *c, const char *id)
+{
+    char exp[AT_IMS_EXPORT_MAX];
+    char buf[CTL_CMD_JSON_MAX];
+    size_t len = 0;
+    uint32_t sas = 0;
+    struct jw w;
+    int rc;
+
+    if (!peer_allowed(c, PEER_OR_GROUP)) {
+        reply_error(c, id, "permission_denied",
+                    "root, the daemon's user or a member of its group only");
+        return;
+    }
+    if (!log_crypto_enabled()) {
+        reply_error(c, id, "not_supported",
+                    "only while the crypto diagnostic is on (diag crypto on)");
+        return;
+    }
+    if (!g.ops->ims_ipsec_export) {
+        reply_error(c, id, "not_supported", "not supported");
+        return;
+    }
+    rc = g.ops->ims_ipsec_export(g.user, exp, sizeof(exp), &len);
+    if (rc == -ENOENT) {
+        reply_error(c, id, "not_found", "no IPsec security association set");
+    } else if (rc == -ENODEV) {
+        reply_error(c, id, "not_supported", "IMS IPsec is not required");
+    } else if (rc < 0 || len == 0 || len >= sizeof(exp)) {
+        reply_error(c, id, "failure", "the IMS service gave no export");
+    } else {
+        for (size_t i = 0; i < len; i++)
+            sas += exp[i] == '\n';
+        result_begin(&w, buf, sizeof(buf), id);
+        jw_kstr(&w, "format", "wireshark-esp_sa");
+        jw_kuint(&w, "sa_count", sas);
+        jw_kstrn(&w, "esp_sa", exp, len);
+        reply_result(c, id, &w);
+    }
+    vlte_crypto_cleanse(exp, sizeof(exp));
+    vlte_crypto_cleanse(buf, sizeof(buf));
+}
+
+/* ims status | ipsec status | ipsec stats | ipsec export wireshark */
 static void cmd_ims(struct ctl_client *c, const char *id, const char *args)
 {
     char buf[CTL_LINE_MAX], *w[ARGS_MAX];
@@ -2258,9 +2317,16 @@ static void cmd_ims(struct ctl_client *c, const char *id, const char *args)
     bool status = n == 1 && !strcmp(w[0], "status");
     bool ipsec = n == 2 && !strcmp(w[0], "ipsec") &&
                  (!strcmp(w[1], "status") || !strcmp(w[1], "stats"));
+    bool export = n == 3 && !strcmp(w[0], "ipsec") && !strcmp(w[1], "export") &&
+                  !strcmp(w[2], "wireshark");
 
+    if (export) {
+        ims_ipsec_export(c, id);
+        return;
+    }
     if (!status && !ipsec) {
-        reply_invalid(c, id, "usage: ims status|ipsec status|ipsec stats");
+        reply_invalid(c, id, "usage: ims status|ipsec status|ipsec stats|"
+                      "ipsec export wireshark");
         return;
     }
     if (!g.ops->ims_status || !g.ops->ims_ipsec) {

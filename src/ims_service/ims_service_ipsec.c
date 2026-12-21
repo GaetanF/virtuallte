@@ -32,6 +32,7 @@
 #include <string.h>
 
 #include "../common/log.h"
+#include "../common/mono_wait.h"
 #include "../common/pcap_writer.h"
 #include "../common/secure_zero.h"
 #include "ims_ip.h"
@@ -875,11 +876,115 @@ uint64_t ims_svc_ipsec_deadline(struct ims_service *svc, uint64_t now)
 bool ims_svc_ipsec_has_work_locked(const struct ims_service *svc)
 {
 #ifdef IMS_IPSEC_TESTING
-    return svc->ips.test_pending;
-#else
-    (void)svc;
-    return false;
+    if (svc->ips.test_pending)
+        return true;
 #endif
+    return svc->ips.exp.pending;
+}
+
+/* ------------------------------------------------------------------------ */
+/* the Wireshark export (A24)                                                */
+/* ------------------------------------------------------------------------ */
+
+/* On the worker: the request's buffer filled outside the lock (its caller
+ * waits while running is set, so the buffer stays). */
+static void run_export(struct ims_service *svc)
+{
+    struct ims_svc_ipsec *x = &svc->ips;
+    char *buf;
+    size_t cap, len = 0;
+    int rc;
+
+    pthread_mutex_lock(&svc->lock);
+    if (!x->exp.pending || x->exp.running) {
+        pthread_mutex_unlock(&svc->lock);
+        return;
+    }
+    x->exp.running = true;
+    buf = x->exp.buf;
+    cap = x->exp.cap;
+    pthread_mutex_unlock(&svc->lock);
+
+#ifdef IMS_IPSEC_TESTING
+    if (x->test_export_hold)
+        x->test_export_hold(x->test_export_ud);
+#endif
+    if (!x->ip) {
+        rc = -ENOENT;
+    } else {
+        rc = ims_ipsec_export_wireshark(x->ip, svc->tp_bound ? svc->tp_local : NULL,
+                                        svc->tp_bound ? svc->tp_pcscf : NULL, buf, cap,
+                                        &len);
+        rc = rc < 0 ? -ENOSPC : rc == 0 ? -ENOENT : 0;
+    }
+
+    pthread_mutex_lock(&svc->lock);
+    x->exp.rc = rc;
+    x->exp.len = rc == 0 ? len : 0;
+    x->exp.running = false;
+    x->exp.pending = false;
+    x->exp.done = true;
+    pthread_cond_broadcast(&svc->cond);
+    pthread_mutex_unlock(&svc->lock);
+}
+
+int ims_service_ipsec_export(struct ims_service *svc, char *buf, size_t cap, size_t *len)
+{
+    struct ims_svc_ipsec *x;
+    uint64_t until;
+    int rc;
+
+    if (len)
+        *len = 0;
+    if (!svc || !buf || !len || cap == 0)
+        return -EINVAL;
+    x = &svc->ips;
+    /* Copied at init, never changed. */
+    if (!svc->enabled || !x->required)
+        return -ENODEV;
+    until = mono_now_ms() + IMS_SERVICE_EXPORT_WAIT_MS;
+    pthread_mutex_lock(&svc->lock);
+    /* Another caller's request first, until its result is taken. */
+    while (svc->running && (x->exp.pending || x->exp.running || x->exp.done)) {
+        if (mono_cond_wait_until(&svc->cond, &svc->lock, until) == ETIMEDOUT &&
+            (x->exp.pending || x->exp.running || x->exp.done)) {
+            pthread_mutex_unlock(&svc->lock);
+            return -ETIMEDOUT;
+        }
+    }
+    if (!svc->running) {
+        pthread_mutex_unlock(&svc->lock);
+        return -ESRCH;
+    }
+    x->exp.buf = buf;
+    x->exp.cap = cap;
+    x->exp.len = 0;
+    x->exp.rc = 0;
+    x->exp.done = false;
+    x->exp.running = false;
+    x->exp.pending = true;
+    pthread_cond_broadcast(&svc->cond);
+    while (!x->exp.done) {
+        /* Never given up while the worker writes into buf. */
+        if (!x->exp.running && (!svc->running || mono_now_ms() >= until)) {
+            rc = svc->running ? -ETIMEDOUT : -ESRCH;
+            x->exp.pending = false;
+            x->exp.buf = NULL;
+            pthread_cond_broadcast(&svc->cond);
+            pthread_mutex_unlock(&svc->lock);
+            return rc;
+        }
+        (void)mono_cond_wait_until(&svc->cond, &svc->lock,
+                                   x->exp.running ? MONO_FOREVER : until);
+    }
+    rc = x->exp.rc;
+    *len = x->exp.len;
+    x->exp.done = false;
+    x->exp.buf = NULL;
+    x->exp.cap = 0;
+    pthread_cond_broadcast(&svc->cond);
+    pthread_mutex_unlock(&svc->lock);
+    return rc;
 }
 
 #ifdef IMS_IPSEC_TESTING
@@ -970,6 +1075,7 @@ void ims_svc_ipsec_cycle(struct ims_service *svc)
 #ifdef IMS_IPSEC_TESTING
     run_test_fn(svc);
 #endif
+    run_export(svc);
     if (!svc->ips.ip)
         return;
     ims_svc_ipsec_follow_registration(svc);

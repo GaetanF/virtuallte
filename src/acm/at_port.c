@@ -234,6 +234,11 @@ static int op_ims_ipsec(void *u, struct at_ims_ipsec *out)
     (void)u;
     return state_bridge_ims_status(NULL, out);
 }
+static int op_ims_ipsec_export(void *u, char *buf, size_t cap, size_t *len)
+{
+    (void)u;
+    return state_bridge_ims_ipsec_export(buf, cap, len);
+}
 static bool op_voice_enabled(void *u) { (void)u; return state_bridge_voice_enabled(); }
 static bool op_sms_enabled(void *u) { (void)u; return state_bridge_sms_enabled(); }
 static bool op_host_data_busy(void *u) { (void)u; return core_connect_pending(); }
@@ -324,6 +329,7 @@ static const struct at_ops g_ops = {
     .ims_generation = op_ims_generation,
     .ims_status = op_ims_status,
     .ims_ipsec = op_ims_ipsec,
+    .ims_ipsec_export = op_ims_ipsec_export,
 };
 
 const struct at_ops *at_port_ops(void)

@@ -118,12 +118,27 @@ struct ims_svc_ipsec {
     char auth_verify[IMS_SECAGREE_HDR_MAX];
     char last_verify[IMS_SECAGREE_HDR_MAX];
 
+    /* --- under svc->lock --- */
+    /* The Wireshark export asked by ims_service_ipsec_export: the
+     * caller's buffer, which the worker fills (running: it is writing;
+     * done: the result waits for its caller). One at a time. */
+    struct {
+        char *buf;
+        size_t cap, len;
+        int rc;
+        bool pending, running, done;
+    } exp;
+
 #ifdef IMS_IPSEC_TESTING
     /* --- under svc->lock --- */
     ims_service_ipsec_test_fn test_fn;
     void *test_ud;
     bool test_pending, test_done;
     bool test_running;             /* the worker is in test_fn */
+    /* Called on the worker inside an export, before the buffer is filled
+     * (not under the lock): holds the export in progress. */
+    void (*test_export_hold)(void *ud);
+    void *test_export_ud;
 #endif
 };
 

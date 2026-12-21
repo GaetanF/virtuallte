@@ -2276,6 +2276,19 @@ int state_bridge_ims_status(struct at_ims_status *st, struct at_ims_ipsec *ips)
     return 0;
 }
 
+/* Two sets of four SAs, each line at most IMS_IPSEC_EXPORT_LINE_MAX. */
+_Static_assert(2 * IMS_ESP_NSLOT * IMS_IPSEC_EXPORT_LINE_MAX + 1 <= AT_IMS_EXPORT_MAX,
+               "AT_IMS_EXPORT_MAX does not hold two sets");
+
+int state_bridge_ims_ipsec_export(char *buf, size_t cap, size_t *len)
+{
+    if (len)
+        *len = 0;
+    if (!g_default_bridge || !ims_service_enabled(g_default_bridge->ims))
+        return -ENODEV;
+    return ims_service_ipsec_export(g_default_bridge->ims, buf, cap, len);
+}
+
 bool state_bridge_sms_enabled(void)
 {
     return g_default_bridge && g_default_bridge->engine.ctx.cfg.sms.enabled;
