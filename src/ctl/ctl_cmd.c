@@ -98,6 +98,7 @@ static struct {
         unsigned n_sets;
         bool temporary;
         uint32_t rekeys;
+        uint32_t cur_id;        /* the set in use, 0 without one */
     } ims;
     uint8_t text_mr;            /* last TP-MR, as AT's text mode */
     unsigned nsms;              /* used slots in sms[] */
@@ -874,11 +875,13 @@ static uint32_t ims_generation(void)
 
 /* The IPsec event's state: negotiating while an offer or a temporary set
  * waits, established (rekeyed: a new set in use since the last one told),
- * failed, deleted once the sets went. */
+ * failed (also an offer that failed with no set held: no state, a
+ * reason), deleted once the sets went. */
 static const char *ipsec_event_state(const struct at_ims_ipsec *ips, bool temporary,
                                      const struct ims_ref *ref)
 {
-    if (!strcmp(ips->state, "failed"))
+    if (!strcmp(ips->state, "failed") ||
+        (!strcmp(ips->state, "none") && strcmp(ips->reason, "none")))
         return "failed";
     if (!strcmp(ips->state, "offered") || !strcmp(ips->state, "temporary") || temporary)
         return "negotiating";
@@ -928,14 +931,18 @@ static void ims_events(bool publish)
     struct at_ims_ipsec ips;
     struct ims_ref *r = &g.ims;
     bool temporary = false, reg_changed, ipsec_changed;
+    uint32_t cur_id = 0;
     char buf[512];
     struct jw w;
 
     if (!g.ops->ims_status || !g.ops->ims_ipsec || g.ops->ims_status(g.user, &st) < 0 ||
         g.ops->ims_ipsec(g.user, &ips) < 0)
         return;
-    for (unsigned i = 0; i < ips.n_sets && i < 2; i++)
+    for (unsigned i = 0; i < ips.n_sets && i < 2; i++) {
         temporary |= ips.sets[i].temporary;
+        if (!strcmp(ips.sets[i].role, "cur"))
+            cur_id = ips.sets[i].id;
+    }
     reg_changed = !r->known || r->registered != st.registered ||
                   r->pcscf_in_use != st.pcscf_in_use ||
                   (st.pcscf_in_use && memcmp(r->pcscf, st.pcscf, 4)) ||
@@ -958,13 +965,17 @@ static void ims_events(bool publish)
                     (!r->ipsec_known || strncmp(r->state, ips.state, sizeof(r->state)) ||
                      strncmp(r->reason, ips.reason, sizeof(r->reason)) ||
                      r->n_sets != ips.n_sets || r->temporary != temporary ||
-                     r->rekeys != ips.rekeys);
+                     r->rekeys != ips.rekeys || r->cur_id != cur_id);
     if (publish && ipsec_changed) {
         publish_ims_begin(&w, buf, sizeof(buf), "ipsec");
         jw_kstr(&w, "state", ipsec_event_state(&ips, temporary, r));
         jw_kfield(&w, "reason", ips.reason);
         jw_kuint(&w, "n_sets", ips.n_sets);
         jw_kuint(&w, "rekeys", ips.rekeys);
+        /* Set ids are never reused: a set in use replaced between two
+         * looks (wiped, then a fresh one) shows here. */
+        if (cur_id)
+            jw_kuint(&w, "cur_set", cur_id);
         publish_ims_end(&w);
     }
     r->known = true;
@@ -981,6 +992,7 @@ static void ims_events(bool publish)
         r->n_sets = ips.n_sets;
         r->temporary = temporary;
         r->rekeys = ips.rekeys;
+        r->cur_id = cur_id;
     }
 }
 

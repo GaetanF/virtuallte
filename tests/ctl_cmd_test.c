@@ -2466,7 +2466,8 @@ static void test_ims_event_on_state_change(void)
               "{\"event\":\"ims\",\"seq\":3,\"data\":{\"type\":\"aka_v1_only\",\"count\":2}}");
     EXPECT_EQ(nth_event(0, 3),
               "{\"event\":\"ims\",\"seq\":4,\"data\":{\"type\":\"ipsec\","
-              "\"state\":\"negotiating\",\"reason\":\"none\",\"n_sets\":2,\"rekeys\":0}}");
+              "\"state\":\"negotiating\",\"reason\":\"none\",\"n_sets\":2,\"rekeys\":0,"
+              "\"cur_set\":4}}");
 
     /* The new set in use, the old one retiring: rekeyed. */
     m.ips.sets[1].temporary = false;
@@ -2477,7 +2478,8 @@ static void test_ims_event_on_state_change(void)
     assert(count_events(0) == 5);
     EXPECT_EQ(nth_event(0, 4),
               "{\"event\":\"ims\",\"seq\":5,\"data\":{\"type\":\"ipsec\","
-              "\"state\":\"rekeyed\",\"reason\":\"none\",\"n_sets\":2,\"rekeys\":1}}");
+              "\"state\":\"rekeyed\",\"reason\":\"none\",\"n_sets\":2,\"rekeys\":1,"
+              "\"cur_set\":4}}");
     /* The old set gone: established. */
     m.ips.n_sets = 1;
     m.ims_gen++;
@@ -2542,6 +2544,52 @@ static void test_ims_event_level_and_reason_alone(void)
     assert(count_events(0) == 2);
     EXPECT_HAS(nth_event(0, 1), "\"type\":\"ipsec\",\"state\":\"established\","
                                 "\"reason\":\"rand-reused\",\"n_sets\":1");
+}
+
+/* A first offer failing with no set ever held is "failed", not
+ * "deleted": nothing was deleted. */
+static void test_ims_event_first_offer_failed(void)
+{
+    reset();
+    SET(m.ips.state, "none");
+    m.ips.n_sets = 0;
+    assert(ctl_cmd_init(&ops, NULL, "ue1") == 0);
+    exec(0, "s", "subscribe");
+    SET(m.ips.reason, "no-port");
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 1);
+    EXPECT_HAS(nth_event(0, 0), "\"type\":\"ipsec\",\"state\":\"failed\","
+                                "\"reason\":\"no-port\",\"n_sets\":0");
+    /* The sets wiped without a failure: deleted. */
+    SET(m.ips.state, "established");
+    SET(m.ips.reason, "none");
+    m.ips.n_sets = 1;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    SET(m.ips.state, "none");
+    m.ips.n_sets = 0;
+    m.ims_gen++;
+    ctl_cmd_tick();
+    assert(count_events(0) == 3);
+    EXPECT_HAS(nth_event(0, 2), "\"state\":\"deleted\",\"reason\":\"none\",\"n_sets\":0");
+}
+
+/* The sets wiped and a fresh one established between two looks: same
+ * state, set count and re-keys, but another set in use: one event, with
+ * the new set's id. */
+static void test_ims_event_wipe_and_fresh_set_between_looks(void)
+{
+    reset();
+    exec(0, "s", "subscribe");
+    m.ips.sets[0].id = 9;
+    m.ims_gen += 2;
+    ctl_cmd_tick();
+    assert(count_events(0) == 1);
+    EXPECT_EQ(nth_event(0, 0),
+              "{\"event\":\"ims\",\"seq\":1,\"data\":{\"type\":\"ipsec\","
+              "\"state\":\"established\",\"reason\":\"none\",\"n_sets\":1,\"rekeys\":0,"
+              "\"cur_set\":9}}");
 }
 
 /* Without IPsec (disabled): never an ipsec event. */
@@ -2636,6 +2684,7 @@ static void test_status_and_event_key_free(void)
         "esp_dropped", "esp_without_sa", "flushed_sip", "flushed_esp",
         "refused_unprotected", "unprotected_ok", "tx", "refused_no_sa", "refused_crypto",
         "totals", "esp_errors", "too_big", "rng_fail", "not_active", "crypto_fail",
+        "cur_set",
     };
     static const char *const vec[] = {
         "465b5ce8b199b49faa5f0a2ee238a6bc", "cd63cb71954a9f4e48a5994e37a02baf",
@@ -2676,6 +2725,8 @@ int main(void)
     test_ims_verb_errors();
     test_ims_event_on_state_change();
     test_ims_event_level_and_reason_alone();
+    test_ims_event_first_offer_failed();
+    test_ims_event_wipe_and_fresh_set_between_looks();
     test_ims_event_no_ipsec_when_disabled();
     test_no_event_without_subscriber();
     test_status_and_event_key_free();
