@@ -4012,6 +4012,7 @@ static void test_reaka_second_401_answer_on_new_temporary_set(void)
     peer.nonce_known = true;            /* the 401 below is the peer's */
     pthread_mutex_unlock(&peer.lock);
     assert(set3 >= 0 && set3 != ra.auth.esp_set);
+    assert(status_role(ra.svc, IMS_IPSEC_ROLE_NEXT, &first) != 0 && first.c.packets > 0);
     snprintf(extra, sizeof(extra), "WWW-Authenticate: %s\r\nSecurity-Server: %s\r\n",
              v3.www, SRV3);
     respond_on(&peer, &ra.auth, 401, "Unauthorized", extra, ra.auth.esp_set);
@@ -4027,8 +4028,18 @@ static void test_reaka_second_401_answer_on_new_temporary_set(void)
     /* Its 200: the new set cur, the first temporary one gone. */
     WAIT_INFO(ra.svc, role_of(&i.status, IMS_IPSEC_ROLE_CUR, NULL) != ra.old.id &&
                           role_of(&i.status, IMS_IPSEC_ROLE_CUR, NULL) != first.id);
-    for (unsigned k = 0; k < ipinfo(ra.svc).status.n_sets; k++)
-        assert(ipinfo(ra.svc).status.sets[k].id != first.id);
+    {
+        struct ims_ipsec_status st = ipinfo(ra.svc).status;
+        uint64_t live = 0;
+
+        for (unsigned k = 0; k < st.n_sets; k++) {
+            assert(st.sets[k].id != first.id);
+            live += st.sets[k].c.packets;
+        }
+        /* The first temporary set deleted, not overwritten: its packets
+         * kept in the totals. */
+        assert(st.totals.packets - live >= first.c.packets);
+    }
     assert(ims_service_registered(ra.svc) && peer_esp_plain_requests(&peer) == 0);
     finish(ra.svc, &esp);
     printf("test_reaka_second_401_answer_on_new_temporary_set: ok\n");

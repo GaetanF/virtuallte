@@ -6735,6 +6735,35 @@ static void test_stop_drops_unfinished_replacement_auth(void)
     printf("test_stop_drops_unfinished_replacement_auth: ok\n");
 }
 
+/*
+ * Without the agreement (no sets, ipsec = disabled) a stop keeps the
+ * stored challenge: the de-REGISTER answers it on the same Call-ID, as
+ * before. The drop of an unfinished authentication's data is the
+ * agreement's (33203.txt:1561, TS 33.203 §7.4.1a).
+ */
+static void test_stop_without_agreement_keeps_challenge(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct ims_reg_response r = challenge(true), ok = response(200, 3600);
+    struct ims_reg_request req;
+
+    fake_init_permissive(&f);
+    start_pol(&reg, &f, &ops, UE_IMS_AKA_POLICY_STANDARD);
+    assert(ims_reg_on_response(&reg, &ok, 0) == IMS_REG_EV_REGISTERED);
+    assert(ims_reg_tick(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    make_nonce_vector(1, false, r.challenge.nonce);
+    assert(ims_reg_on_response(&reg, &r, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(ims_reg_stop(&reg, reg.refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(ims_reg_build_request(&reg, &req) == 0);
+    assert(!strstr(req.authorization, "response=\"\"") &&
+           strstr(req.authorization, r.challenge.nonce) && reg.have_challenge);
+    printf("test_stop_without_agreement_keeps_challenge: ok\n");
+}
+
 /* Without the agreement (ipsec = disabled): USIM_USE_IMS, never with_sa. */
 static void test_accept_without_sa_when_disabled(void)
 {
@@ -6869,6 +6898,7 @@ int main(void)
     test_dereg_reauth_2xx_never_learns();
     test_stop_drops_unfinished_reauth();
     test_stop_drops_unfinished_replacement_auth();
+    test_stop_without_agreement_keeps_challenge();
     test_accept_without_sa_when_disabled();
     test_dereg_2xx_never_learns_akav2();
     test_with_sa_only_for_401_on_a_set();
