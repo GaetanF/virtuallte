@@ -1,26 +1,26 @@
 #!/bin/sh
-# ipsec = required runs in the IPsec test build only: its seams
-# (IMS_IPSEC_TESTING) are compiled there and in no object of the daemon.
-# Checked with nm on the daemon's objects that hold them, which build
-# wherever PJSIP and OpenSSL do (Darwin included), against the test binary
-# that must carry every seam: a check that cannot see a seam where it is
-# proves nothing where it is not.
+# The IPsec test seams (IMS_IPSEC_TESTING) are compiled in the IPsec test
+# build only, never in an object of the daemon, nor in the test binary that
+# runs ipsec = required as the daemon builds it. Checked with nm on the
+# daemon's objects that hold them, which build wherever PJSIP and OpenSSL
+# do (Darwin included), against the test binary that must carry every
+# seam: a check that cannot see a seam where it is proves nothing where it
+# is not.
 #  - ims_service_ipsec.o: ims_service_test_ipsec (the worker-side test
 #    function);
 #  - ims_ipsec.o: ims_ipsec_test_on_set_expiry, ims_ipsec_test_slot,
 #    ims_ipsec_test_fail_installs (an install of a temporary set refused);
 #  - ims_service.o: ims_service_test_register_result (a REGISTER's end
-#    handed to the service). What else IMS_IPSEC_TESTING changes there is
-#    a static function (ipsec_available) that leaves no symbol either way.
-# That the daemon refuses `required` is tests/ims_shutdown_test's.
+#    handed to the service);
+#  - tests/ims_ipsec_enable_test (optional fifth argument): all of them.
 # Usage: tests/no_ipsec_seam_in_production_test.sh tests/ims_service_ipsec_test \
 #            src/ims_service/ims_service_ipsec.o src/ims_service/ims_ipsec.o \
-#            src/ims_service/ims_service.o
+#            src/ims_service/ims_service.o [tests/ims_ipsec_enable_test]
 set -u
 
-usage="usage: $0 tests/ims_service_ipsec_test ims_service_ipsec.o ims_ipsec.o ims_service.o"
+usage="usage: $0 tests/ims_service_ipsec_test ims_service_ipsec.o ims_ipsec.o ims_service.o [ims_ipsec_enable_test]"
 test_bin=${1:?$usage}
-[ $# -eq 4 ] || { echo "FAIL $usage"; exit 1; }
+[ $# -eq 4 ] || [ $# -eq 5 ] || { echo "FAIL $usage"; exit 1; }
 shift
 
 # The anchor (a symbol every build of the object has) and the seams of
@@ -30,6 +30,7 @@ anchor_of() {
     ims_service_ipsec.o) echo ims_svc_ipsec_tx ;;
     ims_ipsec.o) echo ims_ipsec_on_challenge ;;
     ims_service.o) echo ims_service_init ;;
+    ims_ipsec_enable_test) echo ims_service_init ;;
     *) echo "" ;;
     esac
 }
@@ -38,6 +39,9 @@ seams_of() {
     ims_service_ipsec.o) echo ims_service_test_ipsec ;;
     ims_ipsec.o) echo ims_ipsec_test_on_set_expiry ims_ipsec_test_slot ims_ipsec_test_fail_installs ;;
     ims_service.o) echo ims_service_test_register_result ;;
+    ims_ipsec_enable_test) echo ims_service_test_ipsec ims_ipsec_test_on_set_expiry \
+                           ims_ipsec_test_slot ims_ipsec_test_fail_installs \
+                           ims_service_test_register_result ;;
     *) echo "" ;;
     esac
 }

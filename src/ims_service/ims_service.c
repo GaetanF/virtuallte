@@ -2252,17 +2252,6 @@ static int svc_usim_accept(void *u, const uint8_t rand[16], const uint8_t sqn[6]
 static int svc_usim_akav2_learned(void *u, const char *impi, const char *realm);
 static int svc_usim_learn_akav2(void *u, const char *impi, const char *realm);
 
-/* Whether this build may run ipsec = required: not yet in production;
- * in the test builds that exercise the IPsec plumbing only. */
-static bool ipsec_available(void)
-{
-#ifdef IMS_IPSEC_TESTING
-    return true;
-#else
-    return false;
-#endif
-}
-
 int ims_service_init(struct ims_service **out,
                      const struct ue_instance_config *cfg)
 {
@@ -2273,20 +2262,11 @@ int ims_service_init(struct ims_service **out,
     if (!out || !cfg)
         return -EINVAL;
     *out = NULL;
-    /* Until the protected registration is complete, a `required` instance
-     * must never register unprotected, so it refuses to start. Nothing is
-     * created or bound before the refusal. */
     if (cfg->ims.enabled && cfg->ims.ipsec == UE_IMS_IPSEC_REQUIRED &&
-        !ipsec_available()) {
-        if (cfg->ims.ipsec_policy == UE_IMS_IPSEC_POLICY_LAB_COMPAT)
-            LOG_WRN(IMS, "IMS: [ims] ipsec_policy=lab-compat offers the weaker "
-                    "hmac-sha2-256-128 and hmac-sha-1-96 algorithms in addition to "
-                    "the standard profile");
-        LOG_ERR(IMS, "IMS: [ims] ipsec=required, but IPsec registration is not "
-                "available in this build: refusing to start rather than register "
-                "unprotected");
-        return -ENOTSUP;
-    }
+        cfg->ims.ipsec_policy == UE_IMS_IPSEC_POLICY_LAB_COMPAT)
+        LOG_WRN(IMS, "IMS: [ims] ipsec_policy=lab-compat offers the weaker "
+                "hmac-sha2-256-128 and hmac-sha-1-96 algorithms in addition to "
+                "the standard profile");
     if (cfg->ims.enabled && cfg->ims.aka_policy == UE_IMS_AKA_POLICY_LAB_LEGACY)
         LOG_WRN(IMS, "IMS: [ims] aka_policy=lab-legacy also answers the "
                 "historical Digest MD5 (algorithm MD5 or none), a lab "

@@ -12,7 +12,9 @@
 #       (unreachable until restarted): accepted, the invariant is "never
 #       two daemons with one name";
 #   (d) --instance=NAME is honoured; an invalid name, from --instance=NAME
-#       or from the config file name, exits 2.
+#       or from the config file name, exits 2;
+#   (e) [ims] ipsec=required starts and serves its socket, with one WARN
+#       under ipsec_policy=lab-compat, none under standard.
 # Usage: tests/ctl_daemon_test.sh ./virtuallte
 set -eu
 
@@ -236,12 +238,32 @@ wait_exit $!
 [ "$STATUS" = 2 ] || fail "Bad.conf exit status $STATUS, want 2"
 grep -q "invalid instance name" "$TMP/h.log" || fail "Bad.conf: no message"
 
-# --- [ims] ipsec=required refuses to start -------------------------------
+# --- [ims] ipsec=required starts (with lab-compat: one WARN) ------------
 sed -e 's/^enabled=false/enabled=true\nipsec=required/' "$CONF" > "$TMP/ipsec.conf"
 grep -q '^ipsec=required' "$TMP/ipsec.conf" || fail "ipsec.conf premise"
-"$DAEMON" --config "$TMP/ipsec.conf" --instance=ipsec1 > "$TMP/i.log" 2>&1 &
-wait_exit $!
-[ "$STATUS" != 0 ] || fail "ipsec=required daemon exit status 0"
-grep -q "refusing to start" "$TMP/i.log" || fail "ipsec=required: no refusal message"
+for POLICY in standard lab-compat; do
+    sed -e "s/^ipsec=required/ipsec=required\nipsec_policy=$POLICY/" "$TMP/ipsec.conf" \
+        > "$TMP/ipsec-$POLICY.conf"
+    "$DAEMON" --config "$TMP/ipsec-$POLICY.conf" --instance=ipsec1 > "$TMP/i-$POLICY.log" 2>&1 &
+    I=$!
+    PIDS="$PIDS $I"
+    SOCK="$VLTE_RUNTIME_DIR/ipsec1/control.sock"
+    ctl wait > /dev/null || fail "ipsec=required ($POLICY) never served $SOCK"
+    R=$(ctl req "i1 status")
+    case "$R" in *'"ok":true'*'"instance":"ipsec1"'*) ;; *) fail "ipsec=required status: $R" ;; esac
+    kill -0 "$I" 2>/dev/null || fail "ipsec=required ($POLICY) daemon exited"
+    if grep -q "refusing to start\|not available in this build" "$TMP/i-$POLICY.log"; then
+        fail "ipsec=required ($POLICY): refusal logged"
+    fi
+    N=$(grep -c "ipsec_policy=lab-compat offers the weaker" "$TMP/i-$POLICY.log" || true)
+    if [ "$POLICY" = lab-compat ]; then
+        [ "$N" = 1 ] || fail "lab-compat: $N WARN lines, want 1"
+    else
+        [ "$N" = 0 ] || fail "standard: $N lab-compat WARN lines, want 0"
+    fi
+    kill -TERM "$I"
+    wait_exit "$I"
+    [ "$STATUS" = 0 ] || fail "ipsec=required ($POLICY) SIGTERM exit status $STATUS, want 0"
+done
 
 echo "ctl_daemon_test: test_control_socket_collision passed"

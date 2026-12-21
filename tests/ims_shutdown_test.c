@@ -58,38 +58,70 @@ static int init_logged(struct ims_service **svc, const struct ue_instance_config
     return rc;
 }
 
-/* ipsec=required must never register unprotected. */
-static void test_required_refuses_to_start(void)
+/* This binary is a production build of the service (no IPsec test seam):
+ * ipsec=required starts, with IPsec, and logs no refusal; without
+ * lab-compat, no WARN about the weaker algorithms. */
+static void test_required_starts_in_production_build(void)
 {
     struct ue_instance_config cfg;
-    struct ims_service *service = (struct ims_service *)1;
+    struct ims_service *service = NULL;
+    struct ims_service_ipsec_info info;
     char log[4096];
 
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.enabled = true;
     cfg.ims.ipsec = UE_IMS_IPSEC_REQUIRED;
+    with_keys(&cfg);
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
-    assert(init_logged(&service, &cfg, log, sizeof(log)) == -ENOTSUP);
-    assert(service == NULL);
-    assert(strstr(log, "ipsec=required"));
-    assert(strstr(log, "refusing to start"));
-    assert(!strstr(log, "lab-compat"));
-
-    /* lab-compat: one WARN, emitted before the refusal. */
-    cfg.ims.ipsec_policy = UE_IMS_IPSEC_POLICY_LAB_COMPAT;
-    assert(init_logged(&service, &cfg, log, sizeof(log)) == -ENOTSUP);
-    assert(service == NULL);
-    assert(strstr(log, "lab-compat"));
-    assert(strstr(log, "refusing to start"));
-    assert(strstr(log, "lab-compat") < strstr(log, "refusing to start"));
-
-    /* No IMS, nothing can go out unprotected: init succeeds. */
-    cfg.ims.enabled = false;
     assert(init_logged(&service, &cfg, log, sizeof(log)) == 0);
     assert(service);
+    ims_service_ipsec_info(service, &info);
+    assert(info.required);
+    assert(!strstr(log, "refusing"));
+    assert(!strstr(log, "not available"));
+    assert(!strstr(log, "lab-compat"));
+    ims_service_stop(service);
+    ims_service_destroy(service);
+    printf("test_required_starts_in_production_build: ok\n");
+}
+
+/* ipsec_policy=lab-compat with ipsec=required: one WARN at start, and the
+ * service starts; not with ipsec disabled or IMS off. */
+static void test_lab_compat_warn_kept(void)
+{
+    struct ue_instance_config cfg;
+    struct ims_service *service = NULL;
+    char log[4096];
+    const char *w;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.ims.enabled = true;
+    cfg.ims.ipsec = UE_IMS_IPSEC_REQUIRED;
+    cfg.ims.ipsec_policy = UE_IMS_IPSEC_POLICY_LAB_COMPAT;
+    with_keys(&cfg);
+    assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
+    assert(init_logged(&service, &cfg, log, sizeof(log)) == 0);
+    assert(service);
+    w = strstr(log, "ipsec_policy=lab-compat");
+    assert(w && strstr(w, "hmac-sha2-256-128") && strstr(w, "hmac-sha-1-96"));
+    assert(!strstr(w + 1, "ipsec_policy=lab-compat"));
     assert(!strstr(log, "refusing"));
     ims_service_stop(service);
     ims_service_destroy(service);
+
+    /* No IPsec, or no IMS: the policy has no effect, no WARN. */
+    cfg.ims.ipsec = UE_IMS_IPSEC_DISABLED;
+    assert(init_logged(&service, &cfg, log, sizeof(log)) == 0);
+    assert(!strstr(log, "lab-compat"));
+    ims_service_stop(service);
+    ims_service_destroy(service);
+    cfg.ims.ipsec = UE_IMS_IPSEC_REQUIRED;
+    cfg.ims.enabled = false;
+    assert(init_logged(&service, &cfg, log, sizeof(log)) == 0);
+    assert(!strstr(log, "lab-compat"));
+    ims_service_stop(service);
+    ims_service_destroy(service);
+    printf("test_lab_compat_warn_kept: ok\n");
 }
 
 int main(void)
@@ -97,7 +129,8 @@ int main(void)
     struct ue_instance_config cfg;
     struct ims_service *service = NULL;
 
-    test_required_refuses_to_start();
+    test_required_starts_in_production_build();
+    test_lab_compat_warn_kept();
     ims_service_test_on_free = on_free;
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.enabled = true;

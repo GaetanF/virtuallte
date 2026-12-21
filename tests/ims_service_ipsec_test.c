@@ -1733,6 +1733,28 @@ static void test_disabled_esp_dropped_counted(void)
     printf("test_disabled_esp_dropped_counted: ok\n");
 }
 
+/* With ipsec = disabled the worker never makes an IPsec state, through a
+ * registration and an SMS either (the wire half, no Security header in
+ * any message, is tests/ims_ipsec_enable_test's, in a production build). */
+static void test_disabled_never_creates_ipsec_object(void)
+{
+    static struct sip_peer peer;
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_DISABLED, k_accept, 2);
+    struct peer_msg m;
+    struct seam s;
+    uint32_t ref = 0;
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    assert(peer_wait(&peer, "MESSAGE", 2000, &m) == 0 && !strstr(m.text, "Security-"));
+    s = seam_run(svc, (struct seam){ .op = SEAM_STATUS });
+    assert(!s.had_ipsec);
+    assert(!ipinfo(svc).required && ipinfo(svc).status.state == IMS_IPSEC_NONE);
+    finish(svc, NULL);
+    printf("test_disabled_never_creates_ipsec_object: ok\n");
+}
+
 /* An ESP packet whose SPI no set has: dropped, counted. */
 static void test_esp_unknown_spi_dropped(void)
 {
@@ -5291,6 +5313,7 @@ int main(void)
     RUN(test_required_plain_inbound_message_dropped_in_offered);
     RUN(test_esp_dl_decapsulated_to_engine);
     RUN(test_disabled_esp_dropped_counted);
+    RUN(test_disabled_never_creates_ipsec_object);
     RUN(test_esp_unknown_spi_dropped);
     RUN(test_temporary_set_takes_register_responses_only);
     RUN(test_required_plain_401_dropped_without_offer);
