@@ -325,6 +325,12 @@ struct ims_registration {
     uint8_t auts[14];
     uint32_t nc;
     int auth_rounds;             /* valid challenges answered in this attempt */
+    /* With the agreement: the stored challenge was accepted and no 2xx
+     * has answered it yet (its authentication is incomplete). Set with the
+     * acceptance; cleared only by a REGISTER's 2xx, a new binding, or the
+     * build that gives it up. No restart of the rounds (a stop, a refresh
+     * that starts again) clears it. */
+    bool auth_unfinished;
     int invalid_challenges;      /* refused challenges in a row */
     /* CK and IK of the last valid challenge (see ims_reg_take_aka_keys):
      * wiped on every exit, and once the REGISTER answering it is built. */

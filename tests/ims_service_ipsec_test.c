@@ -4566,6 +4566,40 @@ static void test_dereg_during_overlap_on_cur(void)
 }
 
 /*
+ * A short 503 to the re-authentication's answer (SM7, on the temporary
+ * set; 24229a.txt:5377-5384): the binding kept, the temporary set
+ * deleted, the refresh again after the Retry-After, on cur. That
+ * authentication is incomplete (33203.txt:1561): the refresh carries no
+ * answer to its challenge (:1569).
+ */
+static void test_refresh_after_503_to_reauth_answer_carries_no_answer(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 2, .expires_s = 8 },
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .count = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_RESPOND, .code = 503, .count = 1,
+          .has_retry_after = true, .retry_after_s = 1 },
+        { .method = "REGISTER", .act = PEER_ACT_SILENT },
+    };
+    struct reauth ra;
+    struct peer_msg r2;
+    char v[1024];
+
+    reauth_start(&ra, &peer, &esp, rules, 4);
+    assert(peer_wait(&peer, "REGISTER", 3000, &r2) == 0);
+    assert(r2.esp_set == ra.sm7.esp_set && same_call_id(&ra.ref, &r2));
+    hdr_of(&r2, "Authorization", v, sizeof(v));
+    assert(empty_response(&r2) && !strstr(v, ra.v.nonce));
+    hdr_of(&r2, "Security-Verify", v, sizeof(v));
+    assert(!strcmp(v, SRV_OK));
+    assert(ipinfo(ra.svc).status.n_sets == 1 && peer_esp_plain_requests(&peer) == 0);
+    finish(ra.svc, &esp);
+    printf("test_refresh_after_503_to_reauth_answer_carries_no_answer: ok\n");
+}
+
+/*
  * The same with the initial registration replacing the binding (the
  * refresh's 403, D-5(a): on cur, a new Call-ID): challenged, its answer
  * pending on the temporary set, a stop. The de-REGISTER on cur carries
@@ -5302,6 +5336,7 @@ int main(void)
     RUN(test_dereg_reauth_on_temporary_set);
     RUN(test_dereg_during_overlap_on_cur);
     RUN(test_dereg_during_replacement_auth_on_cur);
+    RUN(test_refresh_after_503_to_reauth_answer_carries_no_answer);
     RUN(test_dereg_reauth_refused_ends);
     RUN(test_protected_call_through_pcscf_list_change);
     RUN(test_deregister_on_sa_then_deleted);

@@ -6736,6 +6736,73 @@ static void test_stop_drops_unfinished_replacement_auth(void)
 }
 
 /*
+ * A refresh's accepted challenge whose answer (SM7) ends without its 2xx
+ * and back to REGISTERED, the binding kept: a short 503 to it, a SM7 that
+ * never left, a local failure. That authentication is incomplete
+ * (33203.txt:1561): the next refresh, on the set in use, carries no
+ * answer to it (:1569), however its rounds were counted again.
+ */
+static void reauth_answer_pending(struct ims_registration *reg, struct ims_usim_fake *f,
+                                  struct ims_usim_ops *ops, struct fake_sec *fs,
+                                  struct ims_reg_response *r)
+{
+    struct ims_reg_request req;
+    uint64_t t;
+
+    *r = challenge(true);
+    sec_registered_refreshing(reg, f, ops, fs);
+    t = reg->refresh_at_ms;
+    assert(ims_reg_build_request(reg, &req) == 0);
+    make_nonce_vector(1, false, r->challenge.nonce);
+    r->on_sa = true;
+    assert(ims_reg_on_response(reg, r, t) == IMS_REG_EV_SEND);
+    reg->auth_register = true;
+    assert(ims_reg_build_request(reg, &req) == 0 && req.req.auth_register);
+}
+
+static void next_refresh_carries_no_answer(struct ims_registration *reg, const char *nonce)
+{
+    struct ims_reg_request req;
+
+    assert(reg->state == IMS_REG_REGISTERED && reg->refresh_at_ms != 0);
+    assert(ims_reg_tick(reg, reg->refresh_at_ms) == IMS_REG_EV_SEND);
+    assert(reg->state == IMS_REG_REFRESHING);
+    assert(ims_reg_build_request(reg, &req) == 0 && !req.req.auth_register);
+    assert(strstr(req.authorization, "response=\"\"") && !strstr(req.authorization, nonce));
+}
+
+static void test_refresh_after_unfinished_reauth_carries_no_answer(void)
+{
+    struct ims_registration reg;
+    struct ims_usim_fake f;
+    struct ims_usim_ops ops;
+    struct fake_sec fs = { 0 };
+    struct ims_reg_response r, busy = response(503, 0), lost = response(0, 0);
+
+    /* A 503 with a Retry-After not above Timer F (24229a.txt:5377-5384). */
+    reauth_answer_pending(&reg, &f, &ops, &fs, &r);
+    busy.has_retry_after = true;
+    busy.retry_after_s = 1;
+    busy.sent = true;
+    busy.on_sa = true;
+    assert(ims_reg_on_response(&reg, &busy, reg.refresh_at_ms + 1) == IMS_REG_EV_NONE);
+    next_refresh_carries_no_answer(&reg, r.challenge.nonce);
+    /* The answer never left (no transmission). */
+    memset(&fs, 0, sizeof(fs));
+    reauth_answer_pending(&reg, &f, &ops, &fs, &r);
+    lost.outcome = IMS_SIP_OUTCOME_TIMEOUT;
+    lost.sent = false;
+    assert(ims_reg_on_response(&reg, &lost, reg.refresh_at_ms + 1) == IMS_REG_EV_NONE);
+    next_refresh_carries_no_answer(&reg, r.challenge.nonce);
+    /* A local failure (not built, no transaction). */
+    memset(&fs, 0, sizeof(fs));
+    reauth_answer_pending(&reg, &f, &ops, &fs, &r);
+    assert(ims_reg_on_local_failure(&reg, reg.refresh_at_ms + 1) == IMS_REG_EV_NONE);
+    next_refresh_carries_no_answer(&reg, r.challenge.nonce);
+    printf("test_refresh_after_unfinished_reauth_carries_no_answer: ok\n");
+}
+
+/*
  * Without the agreement (no sets, ipsec = disabled) a stop keeps the
  * stored challenge: the de-REGISTER answers it on the same Call-ID, as
  * before. The drop of an unfinished authentication's data is the
@@ -6899,6 +6966,7 @@ int main(void)
     test_stop_drops_unfinished_reauth();
     test_stop_drops_unfinished_replacement_auth();
     test_stop_without_agreement_keeps_challenge();
+    test_refresh_after_unfinished_reauth_carries_no_answer();
     test_accept_without_sa_when_disabled();
     test_dereg_2xx_never_learns_akav2();
     test_with_sa_only_for_401_on_a_set();

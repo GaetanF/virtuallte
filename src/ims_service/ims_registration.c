@@ -720,6 +720,7 @@ static int new_binding(struct ims_registration *reg)
     reg->challenge_refused = false;
     reg->nc = 0;
     reg->auth_rounds = 0;
+    reg->auth_unfinished = false;
     reg->invalid_challenges = 0;
     reg->attempt_alg = IMS_REG_ALG_NONE;
     reg->challenge_fresh = false;
@@ -1248,17 +1249,6 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
     /* The attempt that answered a challenge ends without its REGISTER's
      * 2xx: the de-REGISTER's learns nothing from it. */
     reg->challenge_fresh = false;
-    /* With the security agreement, a challenge accepted in the attempt
-     * that ends here (auth_rounds: no 2xx yet) belongs to an incomplete
-     * authentication: its data goes (33203.txt:1561), and its answer,
-     * which leaves only on the temporary set (:1569), is never sent again
-     * in the de-REGISTER on the set in use. The de-REGISTER carries no
-     * response (the stored challenge was that authentication's). */
-    if (reg->sec && reg->auth_rounds > 0 && reg->have_challenge) {
-        reg->have_challenge = false;
-        reg->challenge_accepted = false;
-        reg->nc = 0;
-    }
     /* The binding kept for its replacement is still the one in use: it is
      * removed too. Expires 0 removes a contact's binding whatever the
      * Call-ID (RFC 3261 §10.3, rfc3261.txt:3647-3653): the current one is
@@ -1865,16 +1855,18 @@ int ims_reg_build_request(struct ims_registration *reg,
     snprintf(out->allow, sizeof(out->allow), "%s",
              reg->id.mmtel ? "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, MESSAGE, OPTIONS"
                            : "MESSAGE");
-    /* With the security agreement, an answer to a challenge accepted in
-     * this attempt (auth_rounds: none answered by a 2xx yet; an ordinary
-     * refresh answers the stored one of an earlier attempt) goes only on
-     * the temporary set built for it (33203.txt:1477, :1569): any other
-     * REGISTER of the attempt gives that authentication up, with no
-     * response in it. The initial registration starts again unprotected
-     * on a new Call-ID; a refresh or a de-REGISTER goes on the set in use,
-     * the challenge dropped. */
+    /* With the security agreement, an answer to an accepted challenge no
+     * 2xx has answered yet (auth_unfinished; an ordinary refresh answers
+     * the stored one of a completed authentication) goes only on the
+     * temporary set built for it (33203.txt:1477, :1569): any other
+     * REGISTER gives that authentication up, with no response in it, and
+     * its data goes (:1561). That holds whatever ended the attempt that
+     * answered it (a stop, a short 503, a REGISTER never sent): the
+     * initial registration starts again unprotected on a new Call-ID; a
+     * refresh or a de-REGISTER goes on the set in use, the challenge
+     * dropped. */
     if (sec_now(reg) && reg->have_challenge && reg->challenge_accepted &&
-        reg->auth_rounds > 0 && !reg->auth_register) {
+        reg->auth_unfinished && !reg->auth_register) {
         if (reg->state == IMS_REG_REGISTERING) {
             LOG_WRN(IMS, "IMS REGISTER: the answer to the challenge has no security "
                     "association set to go on: authentication given up, new Call-ID");
@@ -1885,6 +1877,7 @@ int ims_reg_build_request(struct ims_registration *reg,
                     "association set to go on: authentication given up");
             reg->have_challenge = false;
             reg->challenge_accepted = false;
+            reg->auth_unfinished = false;
             reg->challenge_fresh = false;
             reg->nc = 0;
         }
@@ -2020,6 +2013,8 @@ static enum ims_reg_event on_success(struct ims_registration *reg,
     if (reg->max_refresh_ms && reg->refresh_at_ms > now_ms + reg->max_refresh_ms)
         reg->refresh_at_ms = now_ms + reg->max_refresh_ms;
     reg->state = IMS_REG_REGISTERED;
+    /* The authentication the 2xx answers is complete. */
+    reg->auth_unfinished = false;
     /* A refused challenge the core took with a 2xx is over: nothing is
      * answered from it again (its AUTN does not verify); the next
      * REGISTER goes with no challenge, as an initial one. */
@@ -2309,6 +2304,7 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
             reg->have_challenge = true;
             reg->challenge_refused = false;
             reg->challenge_accepted = true;     /* recorded by the verdict */
+            reg->auth_unfinished = reg->sec != NULL;
             reg->challenge_fresh = true;
             reg->nc = 0;
             return resend(reg, rereg);
