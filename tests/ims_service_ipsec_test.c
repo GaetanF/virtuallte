@@ -2025,6 +2025,11 @@ static void test_pcscf_change_wipes_sets(void)
  * failed with its sets, and the REGISTER sent at once after is the
  * bootstrap, its Via on the plain port: never a new transaction on the
  * dead flow's set.
+ *
+ * Judged on the REGISTERs the peer received, in their order (each one
+ * dequeued), never on its running count: the bootstrap's plaintext 200 is
+ * refused (no set) and the next REGISTER leaves at once, so the count can
+ * already be 3 when the bootstrap is read (nr-flaky.md, 2026-12-21 L6).
  */
 static void test_initial_register_timer_f_bootstraps(void)
 {
@@ -2036,20 +2041,24 @@ static void test_initial_register_timer_f_bootstraps(void)
     };
     struct ims_service *svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, rules, 2);
     struct peer_msg m;
-    char via[256];
+    char via[256], first[256];
 
     install(svc, &peer, 0, true);
     peer_activate(&peer);
     assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == 0);
+    assert(sip_hdr(m.text, "Via", first, sizeof(first)) == 0 && strstr(first, "branch="));
     for (;;) {
         assert(peer_wait(&peer, "REGISTER", 8000, &m) == 0);
-        if (m.esp_set == -1)
+        assert(sip_hdr(m.text, "Via", via, sizeof(via)) == 0);
+        if (strcmp(via, first) != 0)
             break;
         /* Retransmissions of the first (one transaction), on its set. */
-        assert(m.esp_set == 0 && peer_count(&peer, "REGISTER") == 1);
+        assert(m.esp_set == 0);
     }
-    assert(peer_count(&peer, "REGISTER") == 2);
-    assert(sip_hdr(m.text, "Via", via, sizeof(via)) == 0 && strstr(via, ":5062;"));
+    /* The second transaction is the bootstrap: plaintext, its Via on the
+     * plain port. */
+    assert(m.esp_set == -1 && strstr(via, ":5062;"));
+    assert(peer_count(&peer, "REGISTER") >= 2);
     WAIT_INFO(svc, i.status.n_sets == 0);
     assert(peer_esp_plain_requests(&peer) == 0);
     finish(svc, &esp);
