@@ -34,6 +34,7 @@
 /* An Authentication Request (TS 24.501 §8.2.1) with ngKSI 0, ABBA 0000,
  * RAND and AUTN: 42 octets. */
 #define FC_AUTH_REQUEST_LEN 42
+#define FC_AUTS_LEN         14      /* TS 33.102 §6.3.3 */
 
 struct fc_hss_sub {
     char supi[FC_SUPI_MAX];     /* empty: a free entry */
@@ -86,11 +87,21 @@ enum fc_auth_failure {
     FC_AUTH_FAILURE_BAD_MAC_S,  /* MAC-S wrong: the challenge is refused */
 };
 
+/* The AUTS of a synchronisation failure (TS 33.102 §6.3.3: SQN_MS xor AK* ||
+ * MAC-S, AMF 0000 in f1*) answering the challenge of RAND `rand` for `supi`,
+ * whichever domain carried it (NAS here, an IMS REGISTER's auts= in RFC
+ * 3310 §3.4): AK* from f5*, SQN_MS recovered, MAC-S checked with f1*; when
+ * it matches, SEQ_HE becomes SEQ_MS + 1 (RESYNCED) and the caller sends a
+ * new challenge (§6.3.5); otherwise BAD_MAC_S. MALFORMED for an unusable
+ * SUPI. */
+enum fc_auth_failure fc_hss_resync(struct fc_hss *h, const char *supi,
+                                   const uint8_t k[16], const uint8_t opc[16],
+                                   const uint8_t rand[16],
+                                   const uint8_t auts[FC_AUTS_LEN]);
+
 /* A plain Authentication Failure (TS 24.501 §8.2.4) answering the challenge
- * of RAND `rand` for `supi`. On cause #21 (synch failure) with an AUTS
- * (TS 33.102 §6.3.3: SQN_MS xor AK* || MAC-S, AMF 0000 in f1*): AK* from
- * f5*, SQN_MS recovered, MAC-S checked with f1*; when it matches, SEQ_HE
- * becomes SEQ_MS + 1 and the caller sends a new challenge (§6.3.5). */
+ * of RAND `rand` for `supi`. On cause #21 (synch failure), its AUTS (TS
+ * 33.102 §6.3.3) is checked by fc_hss_resync(). */
 enum fc_auth_failure fc_hss_auth_failure(struct fc_hss *h, const char *supi,
                                          const uint8_t k[16],
                                          const uint8_t opc[16],

@@ -10,7 +10,6 @@
 #define MSG_AUTHENTICATION_FAILURE 0x59
 #define CAUSE_SYNCH_FAILURE        21      /* TS 24.501 table 9.11.3.2.1 */
 #define IEI_AUTH_FAILURE_PARAM     0x30    /* TS 24.501 §8.2.4.2 */
-#define AUTS_LEN                   14
 
 void fc_hss_init(struct fc_hss *h, uint64_t initial_seq)
 {
@@ -137,27 +136,18 @@ out:
     return rc;
 }
 
-enum fc_auth_failure fc_hss_auth_failure(struct fc_hss *h, const char *supi,
-                                         const uint8_t k[16],
-                                         const uint8_t opc[16],
-                                         const uint8_t rand[16],
-                                         const uint8_t *plain, size_t len)
+enum fc_auth_failure fc_hss_resync(struct fc_hss *h, const char *supi,
+                                   const uint8_t k[16], const uint8_t opc[16],
+                                   const uint8_t rand[16],
+                                   const uint8_t auts[FC_AUTS_LEN])
 {
     const uint8_t amf0[2] = { 0, 0 };   /* AMF* of f1* (TS 33.102 §6.3.3) */
-    const uint8_t *auts;
     struct ue_milenage_result m;
     uint8_t sqn_ms[6] = { 0 }, diff = 0;
     enum fc_auth_failure rc = FC_AUTH_FAILURE_BAD_MAC_S;
 
-    if (len < 4 || plain[2] != MSG_AUTHENTICATION_FAILURE ||
-        plain[3] != CAUSE_SYNCH_FAILURE)
-        return FC_AUTH_FAILURE_OTHER;
-    /* The cause, then the Authentication failure parameter IE carrying the
-     * AUTS, and nothing else. */
-    if (len != 6 + AUTS_LEN || plain[4] != IEI_AUTH_FAILURE_PARAM ||
-        plain[5] != AUTS_LEN || !supi_ok(supi))
+    if (!supi_ok(supi))
         return FC_AUTH_FAILURE_MALFORMED;
-    auts = plain + 6;
     /* AK* = f5*(RAND): the SQN given to this first run does not matter. */
     if (ue_milenage_compute(opc, k, rand, sqn_ms, amf0, &m) != 0)
         goto out;
@@ -178,4 +168,21 @@ out:
     memset(&m, 0, sizeof(m));
     memset(sqn_ms, 0, sizeof(sqn_ms));
     return rc;
+}
+
+enum fc_auth_failure fc_hss_auth_failure(struct fc_hss *h, const char *supi,
+                                         const uint8_t k[16],
+                                         const uint8_t opc[16],
+                                         const uint8_t rand[16],
+                                         const uint8_t *plain, size_t len)
+{
+    if (len < 4 || plain[2] != MSG_AUTHENTICATION_FAILURE ||
+        plain[3] != CAUSE_SYNCH_FAILURE)
+        return FC_AUTH_FAILURE_OTHER;
+    /* The cause, then the Authentication failure parameter IE carrying the
+     * AUTS, and nothing else. */
+    if (len != 6 + FC_AUTS_LEN || plain[4] != IEI_AUTH_FAILURE_PARAM ||
+        plain[5] != FC_AUTS_LEN || !supi_ok(supi))
+        return FC_AUTH_FAILURE_MALFORMED;
+    return fc_hss_resync(h, supi, k, opc, rand, plain + 6);
 }
