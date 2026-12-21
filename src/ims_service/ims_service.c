@@ -2463,7 +2463,8 @@ void ims_service_ipsec_info(struct ims_service *svc,
         return;
     pthread_mutex_lock(&svc->lock);
     *out = svc->ipsec_info;
-    out->rx_flushed = svc->ip_flushed;
+    out->rx_flushed_sip = svc->ip_flushed_sip;
+    out->rx_flushed_esp = svc->ip_flushed_esp;
     pthread_mutex_unlock(&svc->lock);
 }
 
@@ -2507,6 +2508,14 @@ void ims_service_set_pdu_active(struct ims_service *svc,
     ims_service_set_pdu(svc, &f);
 }
 
+/* A queued datagram is ESP (IPv4 protocol 50) or SIP: nothing else is
+ * queued (ims_service_receive_ip). */
+static bool ip_item_is_esp(const struct ims_ip_item *it)
+{
+    return it->packet_len >= 20 && (it->packet[0] >> 4) == 4 &&
+           it->packet[9] == IMS_IP_PROTO_ESP;
+}
+
 void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
 {
     struct ims_pdu_facts next;
@@ -2535,8 +2544,12 @@ void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
             /* Queued work belongs to the torn-down session; the datagrams
              * dropped unread are counted. */
             svc->sms_head = svc->sms_tail = 0;
-            svc->ip_flushed += (uint32_t)((svc->ip_tail - svc->ip_head + IMS_IP_QUEUE_SIZE) %
-                                          IMS_IP_QUEUE_SIZE);
+            for (int k = svc->ip_head; k != svc->ip_tail; k = (k + 1) % IMS_IP_QUEUE_SIZE) {
+                if (ip_item_is_esp(&svc->ip_queue[k]))
+                    svc->ip_flushed_esp++;
+                else
+                    svc->ip_flushed_sip++;
+            }
             svc->ip_head = svc->ip_tail = 0;
             ims_voice_flush_locked(svc);
             if (svc->registered)

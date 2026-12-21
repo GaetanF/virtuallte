@@ -245,8 +245,10 @@ struct ims_service {
     int sms_head, sms_tail;
     struct ims_ip_item ip_queue[IMS_IP_QUEUE_SIZE];
     int ip_head, ip_tail;
-    /* Queued datagrams dropped when the IMS PDU session went down. */
-    uint32_t ip_flushed;
+    /* Queued datagrams dropped when the IMS PDU session went down: SIP
+     * and ESP apart. */
+    uint32_t ip_flushed_sip;
+    uint32_t ip_flushed_esp;
     /* The IPsec side as last published by the worker. */
     struct ims_service_ipsec_info ipsec_info;
     /* IPsec: configuration, worker state, test seam. */

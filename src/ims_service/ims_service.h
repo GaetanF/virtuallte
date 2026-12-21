@@ -185,9 +185,11 @@ struct ims_service_ipsec_info {
     uint32_t rx_esp_dropped;
     /* ESP packets a set opened (their SIP handed on). */
     uint32_t rx_esp_opened;
-    /* Datagrams queued for the worker (ESP or SIP) and dropped unread when
-     * the IMS PDU session went down. */
-    uint32_t rx_flushed;
+    /* Datagrams queued for the worker and dropped unread when the IMS PDU
+     * session went down: plaintext SIP, and ESP (each counted once, by its
+     * IP protocol). */
+    uint32_t rx_flushed_sip;
+    uint32_t rx_flushed_esp;
     /* SIP the UE did not send: its set gone or not held (no_sa), the
      * protection failed (crypto), or plaintext the policy refuses. Never
      * sent in plaintext instead. */

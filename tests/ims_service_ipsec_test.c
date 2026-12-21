@@ -5616,28 +5616,45 @@ static size_t stray_esp(const struct sip_peer *peer, uint8_t *pkt, size_t cap)
 }
 
 /* The ESP packets the service took: each one opened, dropped without SA,
- * dropped by its set, or dropped with the session's queue. rx_flushed
- * counts every datagram flushed, SIP too: the tests that use this sum
- * queue ESP only while the session can go down. */
+ * dropped by its set, or dropped with the session's queue (rx_flushed_esp:
+ * the SIP flushed with it is counted apart). */
 static uint64_t esp_counted(const struct ims_service_ipsec_info *i)
 {
-    return (uint64_t)i->rx_esp_opened + i->esp_without_sa + i->rx_esp_dropped + i->rx_flushed;
+    return (uint64_t)i->rx_esp_opened + i->esp_without_sa + i->rx_esp_dropped +
+           i->rx_flushed_esp;
+}
+
+/* A plaintext SIP datagram from the P-CSCF to the UE's SIP port. */
+static size_t stray_sip(const struct sip_peer *peer, uint8_t *pkt, size_t cap)
+{
+    static const char sip[] = "OPTIONS sip:u@ims.test SIP/2.0\r\n"
+                              "Via: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKfl\r\n"
+                              "Call-ID: fl\r\nCSeq: 1 OPTIONS\r\n"
+                              "Content-Length: 0\r\n\r\n";
+    int n = ims_ip_build_udp_ipv4(pkt, cap, peer->pcscf_ip, peer->ue_ip, 5060,
+                                  IMS_SIP_LOCAL_PORT, (const uint8_t *)sip,
+                                  sizeof(sip) - 1);
+
+    assert(n > 0);
+    return (size_t)n;
 }
 
 /*
- * The worker held (in the USIM, by a 401) while 20 ESP packets are queued;
- * the IMS PDU session then goes down, which empties the queue: each packet
- * is counted, dropped with the queue or (none here) after it.
+ * The worker held (in the USIM, by a 401) while n_esp ESP packets and
+ * n_sip SIP datagrams are queued; the IMS PDU session then goes down,
+ * which empties the queue. The counters once the queue is gone.
  */
-static void test_dl_esp_flushed_at_pdu_loss_counted(void)
+static struct ims_service_ipsec_info flush_at_pdu_loss(unsigned n_esp, unsigned n_sip)
 {
     static struct sip_peer peer;
     struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_REQUIRED, k_once, 2);
     struct ims_usim_fake *f = &g_usims[g_n_usims++ % 16];
     struct ims_usim_ops ops;
     char nonce[128], www[256];
-    uint8_t pkt[128];
+    struct ims_service_ipsec_info out;
+    uint8_t pkt[128], sip[512];
     size_t n = stray_esp(&peer, pkt, sizeof(pkt));
+    size_t n2 = stray_sip(&peer, sip, sizeof(sip));
     uint64_t end;
 
     fake_init_permissive(f);
@@ -5660,17 +5677,45 @@ static void test_dl_esp_flushed_at_pdu_loss_counted(void)
     }
     assert(g_gate_in);
     pthread_mutex_unlock(&g_gate_lock);
-    for (int k = 0; k < 20; k++)
-        assert(ims_service_receive_ip(svc, 2, pkt, n) == 0);
+    /* Interleaved: the count is by each datagram's protocol, not its place. */
+    for (unsigned k = 0; k < n_esp || k < n_sip; k++) {
+        if (k < n_sip)
+            assert(ims_service_receive_ip(svc, 2, sip, n2) == 0);
+        if (k < n_esp)
+            assert(ims_service_receive_ip(svc, 2, pkt, n) == 0);
+    }
     ims_service_set_pdu_active(svc, false, NULL, false, NULL);
     pthread_mutex_lock(&g_gate_lock);
     g_gate_open = true;
     pthread_cond_broadcast(&g_gate_cond);
     pthread_mutex_unlock(&g_gate_lock);
-    WAIT_INFO(svc, esp_counted(&i) == 20);
-    assert(ipinfo(svc).rx_flushed == 20 && ipinfo(svc).rx_esp_opened == 0);
+    WAIT_INFO(svc, esp_counted(&i) == n_esp &&
+                   i.rx_flushed_sip + i.rx_flushed_esp == n_esp + n_sip);
+    out = ipinfo(svc);
     finish(svc, NULL);
+    return out;
+}
+
+/*
+ * 20 ESP packets queued while the worker is held, then the IMS PDU session
+ * goes: each packet is counted, dropped with the queue or (none here)
+ * after it.
+ */
+static void test_dl_esp_flushed_at_pdu_loss_counted(void)
+{
+    struct ims_service_ipsec_info i = flush_at_pdu_loss(20, 0);
+
+    assert(i.rx_flushed_esp == 20 && i.rx_flushed_sip == 0 && i.rx_esp_opened == 0);
     printf("test_dl_esp_flushed_at_pdu_loss_counted: ok\n");
+}
+
+/* SIP and ESP flushed together are counted apart, each once. */
+static void test_flushed_sip_and_esp_counted_apart(void)
+{
+    struct ims_service_ipsec_info i = flush_at_pdu_loss(5, 7);
+
+    assert(i.rx_flushed_esp == 5 && i.rx_flushed_sip == 7 && i.rx_esp_opened == 0);
+    printf("test_flushed_sip_and_esp_counted_apart: ok\n");
 }
 
 /* In the worker (the IPsec test seam): n ESP packets sealed on the peer's
@@ -5745,7 +5790,7 @@ static void test_dl_esp_queued_then_sadb_destroyed_counted(void)
     WAIT_INFO(svc, esp_counted(&i) == esp_counted(&a) + 8);
     b = ipinfo(svc);
     assert(b.esp_without_sa == a.esp_without_sa + 8 && b.rx_esp_opened == a.rx_esp_opened &&
-           b.rx_esp_dropped == a.rx_esp_dropped && b.rx_flushed == a.rx_flushed);
+           b.rx_esp_dropped == a.rx_esp_dropped && b.rx_flushed_esp == a.rx_flushed_esp);
 
     install(svc, &peer, 1, true);
     q = (struct queued_gone){ .svc = svc, .peer = &peer, .n = 8, .reinstall = true };
@@ -5756,7 +5801,7 @@ static void test_dl_esp_queued_then_sadb_destroyed_counted(void)
     assert(b.rx_esp_dropped == a.rx_esp_dropped + 8 &&
            b.status.unknown_spi == a.status.unknown_spi + 8 &&
            b.rx_esp_opened == a.rx_esp_opened && b.esp_without_sa == a.esp_without_sa &&
-           b.rx_flushed == a.rx_flushed);
+           b.rx_flushed_esp == a.rx_flushed_esp);
     finish(svc, &esp);
     printf("test_dl_esp_queued_then_sadb_destroyed_counted: ok\n");
 }
@@ -5847,7 +5892,7 @@ static void test_dl_esp_queued_while_sadb_destroyed(void)
            "opened %u, without SA %u, dropped %u, flushed %u\n",
            (unsigned long long)d.taken, (unsigned long long)d.sealed,
            (unsigned long long)d.refused, i.rx_esp_opened, i.esp_without_sa,
-           i.rx_esp_dropped, i.rx_flushed);
+           i.rx_esp_dropped, i.rx_flushed_esp);
     assert(d.taken > 0 && d.taken + d.refused > 200);
     /* Outside the sanitizers, some packets met a set (a timing fact). */
     if (!SLOW_SANITIZER)
@@ -6204,6 +6249,7 @@ int main(int argc, char **argv)
     RUN(test_call_ends_at_pcscf_switch_after_message_timer_f_protected);
     RUN(test_call_ends_flow_failed_on_rereg_timer_f_protected);
     RUN(test_dl_esp_flushed_at_pdu_loss_counted);
+    RUN(test_flushed_sip_and_esp_counted_apart);
     RUN(test_dl_esp_queued_then_sadb_destroyed_counted);
     RUN(test_dl_esp_queued_while_sadb_destroyed);
     RUN(test_two_instances_isolated);
