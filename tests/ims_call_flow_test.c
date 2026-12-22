@@ -1318,6 +1318,71 @@ static void test_stop_with_call(struct sip_peer *peer, struct ims_service *svc)
     assert(test_now_ms() - t0 < 2500);
 }
 
+/*
+ * [ims] impu configured: the REGISTER identity, and the From of MO calls and
+ * SMS only when the P-Associated-URI of the registration lists it. pau: the
+ * header, from: the identity expected in both, NULL when both are refused.
+ */
+static void check_mo_from(struct sip_peer *peer, struct ims_service *svc,
+                          const char *pau, const char *from)
+{
+    /* [SCA-len=0] SUBMIT to +33611223344, "hi" */
+    static const uint8_t pdu[] = {0x00, 0x01, 0x00, 0x0b, 0x91, 0x33, 0x16,
+                                  0x21, 0x32, 0x43, 0xf4, 0x00, 0x00, 0x02,
+                                  0xe8, 0x34};
+    struct peer_msg inv, m;
+    char v[512];
+    uint32_t id, ref;
+
+    reregister_pau(peer, svc, pau);
+    if (!from) {
+        assert(ims_service_call_dial(svc, "+33688888888", &id) == -EACCES);
+        assert(ims_service_submit_sms(svc, pdu, sizeof(pdu), &ref) == -EACCES);
+        assert(peer_wait(peer, "INVITE ", 300, &m) != 0);
+        assert(peer_wait(peer, "MESSAGE ", 300, &m) != 0);
+        return;
+    }
+    assert(ims_service_submit_sms(svc, pdu, sizeof(pdu), &ref) == 0);
+    assert(peer_wait(peer, "MESSAGE ", 3000, &m) == 0);
+    assert(sip_hdr(m.text, "From", v, sizeof(v)) == 0 && strstr(v, from));
+    peer_respond(peer, &m, 403, "Forbidden", NULL, NULL, NULL, 0);
+
+    assert(ims_service_call_dial(svc, "+33688888888", &id) == 0);
+    assert(peer_wait(peer, "INVITE ", 3000, &inv) == 0);
+    assert(sip_hdr(inv.text, "From", v, sizeof(v)) == 0 && strstr(v, from));
+    peer_respond(peer, &inv, 486, "Busy Here", NULL, NULL, NULL, 0);
+    assert(peer_wait(peer, "ACK ", 2000, &m) == 0);
+    assert(wait_state(svc, id, IMS_CALL_RELEASED, 2000));
+    wait_idle(svc);
+}
+
+static void test_configured_impu_needs_the_network(void)
+{
+    struct ue_instance_config cfg;
+    struct ims_service *svc;
+    struct sip_peer peer;
+
+    assert(ue_instance_config_set_defaults(&cfg) == 0);
+    cfg.voice.enabled = true;
+    snprintf(cfg.ims.impu, sizeof(cfg.ims.impu), "sip:me@ims.test");
+    assert(ims_service_init(&svc, &cfg) == 0);
+    peer_init(&peer, svc);
+
+    /* Listed second: chosen before the first. */
+    check_mo_from(&peer, svc,
+                  "P-Associated-URI: <tel:+33600000001>, <sip:me@ims.test>\r\n",
+                  "<sip:me@ims.test>");
+    /* Not listed: the network's default identity. */
+    check_mo_from(&peer, svc, "P-Associated-URI: <tel:+33600000001>\r\n",
+                  "<tel:+33600000001>");
+    /* No list, or the temporary IMPU alone: refused, as without [ims] impu. */
+    check_mo_from(&peer, svc, "", NULL);
+    check_mo_from(&peer, svc,
+                  "P-Associated-URI: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>\r\n",
+                  NULL);
+    ims_service_destroy(svc);
+}
+
 int main(void)
 {
     struct ue_instance_config cfg;
@@ -1410,6 +1475,7 @@ int main(void)
         assert(peer_wait(&peer, "SIP/2.0 405", 2000, &m) == 0);
         ims_service_destroy(svc);
     }
+    test_configured_impu_needs_the_network();
     printf("ims_call_flow_test: OK\n");
     return 0;
 }

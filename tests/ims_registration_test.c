@@ -162,21 +162,51 @@ static void test_identity(void)
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
     assert(!strcmp(ims_reg_mo_identity(&reg), "<tel:+33600000001>"));
 
-    /* An explicitly configured IMPU always wins, even with no
-     * P-Associated-URI at all. */
+    /* A configured IMPU is the MO identity only when the network returns
+     * it; otherwise the learned order applies, and nothing is used before
+     * the network answers. */
     snprintf(cfg.ims.impu, sizeof(cfg.ims.impu), "sip:me@ims.example");
     cfg.voice.enabled = true;
     ims_reg_identity_from_config(&id, &cfg);
     assert(id.impu_configured && id.mmtel);
     reg_init(&reg, &id);
+    assert(!ims_reg_mo_identity(&reg));
     ims_reg_start(&reg, IP, 5062, 0);
     assert(strstr(reg.contact, "+g.3gpp.icsi-ref"));
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
-    assert(!strcmp(ims_reg_mo_identity(&reg), "<sip:me@ims.example>"));
+    assert(!strcmp(ims_reg_mo_identity(&reg), "<tel:+33600000001>"));
+    /* Listed, wherever it is and whatever the case: used, as listed. */
+    r.n_pau = 3;
+    snprintf(r.pau[2], sizeof(r.pau[2]), "SIP:Me@ims.example");
+    ims_reg_start(&reg, IP, 5062, 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    assert(!strcmp(ims_reg_mo_identity(&reg), "<SIP:Me@ims.example>"));
+    /* No list: no MO identity. The UE's answers to the network keep the
+     * identity it registered with. */
     r.n_pau = 0;
     ims_reg_start(&reg, IP, 5062, 0);
     assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
-    assert(!strcmp(ims_reg_mo_identity(&reg), "<sip:me@ims.example>"));
+    assert(!ims_reg_mo_identity(&reg));
+    assert(!strcmp(ims_reg_answer_identity(&reg), "<sip:me@ims.example>"));
+
+    /* A configured IMPU that is the temporary IMPU is never the MO
+     * identity, even when the network lists it. */
+    cfg.ims.impu[0] = '\0';
+    ims_reg_identity_from_config(&id, &cfg);
+    snprintf(cfg.ims.impu, sizeof(cfg.ims.impu), "%s", id.temp_impu);
+    ims_reg_identity_from_config(&id, &cfg);
+    assert(id.impu_configured && id.temp_impu[0] && !strcmp(id.impu, id.temp_impu));
+    reg_init(&reg, &id);
+    ims_reg_start(&reg, IP, 5062, 0);
+    r.n_pau = 2;
+    snprintf(r.pau[0], sizeof(r.pau[0]), "%s", id.temp_impu);
+    snprintf(r.pau[1], sizeof(r.pau[1]), "tel:+33600000002");
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    assert(!strcmp(ims_reg_mo_identity(&reg), "<tel:+33600000002>"));
+    r.n_pau = 1;
+    ims_reg_start(&reg, IP, 5062, 0);
+    assert(ims_reg_on_response(&reg, &r, 0) == IMS_REG_EV_REGISTERED);
+    assert(!ims_reg_mo_identity(&reg));
 }
 
 /* RFC 3455 4.1: a comma-separated list of name-addr, each with an optional

@@ -61,7 +61,8 @@ struct ims_reg_identity {
     char realm[96];
     char impi[160];
     char impu[180];          /* REGISTER From/To: [ims] impu or temp_impu */
-    bool impu_configured;    /* explicit [ims] impu= wins over P-Associated-URI */
+    bool impu_configured;    /* [ims] impu= set: the REGISTER identity, and the
+                              * MO identity when P-Associated-URI lists it */
     char temp_impu[180];     /* sip:<IMSI>@<home domain> (TS 23.003 13.4B),
                               * used for REGISTER only */
     char contact_user[64];
@@ -875,10 +876,12 @@ int ims_reg_parse_pau(const char *value, char (*out)[IMS_SIP_URI_MAX], int n,
 
 /*
  * Identity for the From of MO requests (INVITE, SMS MESSAGE), "<uri>": the
- * configured [ims] impu, else the first P-Associated-URI entry of this
- * registration that is not the temporary IMPU (the default public user
- * identity). NULL when there is none: MO requests are then refused, never
- * sent with the temporary IMPU, which is for REGISTER only.
+ * configured [ims] impu when the P-Associated-URI of this registration lists
+ * it and it is not the temporary IMPU, else the first P-Associated-URI entry
+ * that is not the temporary IMPU (the default public user identity). NULL
+ * when there is none: MO requests are then refused, never sent with the
+ * temporary IMPU, which is for REGISTER only, nor with an identity the
+ * network did not return.
  */
 const char *ims_reg_mo_identity(const struct ims_registration *reg);
 

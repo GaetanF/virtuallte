@@ -854,28 +854,45 @@ static bool is_temp_impu(const struct ims_reg_identity *id, const char *uri)
     return tl == ul && !strncasecmp(t, u, tl);
 }
 
-static void pick_public_uri(struct ims_registration *reg)
+/* A learned entry usable for MO: sip, sips or tel, and not the temporary
+ * IMPU. */
+static bool mo_usable(const struct ims_registration *reg, const char *uri)
+{
+    return usable_scheme(uri) && !is_temp_impu(&reg->id, uri);
+}
+
+/* The MO identity: the configured [ims] impu when the network returned it
+ * (and it is not the temporary IMPU), else the first usable learned entry.
+ * Returns false when an [ims] impu is configured but not used. */
+static bool pick_public_uri(struct ims_registration *reg)
 {
     int i;
 
     reg->public_uri[0] = '\0';
     if (reg->id.impu_configured) {
-        snprintf(reg->public_uri, sizeof(reg->public_uri), "<%s>", reg->id.impu);
-        return;
-    }
-    for (i = 0; i < reg->n_pau; i++) {
-        if (usable_scheme(reg->pau[i]) && !is_temp_impu(&reg->id, reg->pau[i])) {
-            snprintf(reg->public_uri, sizeof(reg->public_uri), "<%s>", reg->pau[i]);
-            return;
+        for (i = 0; i < reg->n_pau; i++) {
+            if (mo_usable(reg, reg->pau[i]) &&
+                !strcasecmp(reg->pau[i], reg->id.impu)) {
+                snprintf(reg->public_uri, sizeof(reg->public_uri), "<%s>",
+                         reg->pau[i]);
+                return true;
+            }
         }
     }
+    for (i = 0; i < reg->n_pau; i++) {
+        if (mo_usable(reg, reg->pau[i])) {
+            snprintf(reg->public_uri, sizeof(reg->public_uri), "<%s>", reg->pau[i]);
+            break;
+        }
+    }
+    return !reg->id.impu_configured;
 }
 
 /* Identities learned from the network belong to one registration. */
 static void forget_public_ids(struct ims_registration *reg)
 {
     reg->n_pau = 0;
-    pick_public_uri(reg);
+    (void)pick_public_uri(reg);
 }
 
 static void learn_public_ids(struct ims_registration *reg,
@@ -886,18 +903,11 @@ static void learn_public_ids(struct ims_registration *reg,
     reg->n_pau = 0;
     for (i = 0; i < rsp->n_pau && i < IMS_REG_MAX_PAU; i++)
         snprintf(reg->pau[reg->n_pau++], IMS_SIP_URI_MAX, "%s", rsp->pau[i]);
-    pick_public_uri(reg);
-    if (reg->id.impu_configured) {
-        bool listed = false;
-
-        for (i = 0; i < reg->n_pau; i++)
-            listed |= !strcasecmp(reg->pau[i], reg->id.impu);
-        if (reg->n_pau > 0 && !listed)
-            LOG_WRN(IMS, "IMS: configured [ims] impu is not among the %d "
-                    "P-Associated-URI entries; MO requests use it anyway",
-                    reg->n_pau);
-        return;
-    }
+    if (!pick_public_uri(reg))
+        LOG_WRN(IMS, "IMS: configured [ims] impu is not a P-Associated-URI "
+                "identity of this registration other than the temporary IMPU; "
+                "ignored for MO requests%s",
+                reg->public_uri[0] ? ", which use the first learned identity" : "");
     if (!reg->public_uri[0])
         LOG_WRN(IMS, "IMS: %s; MO calls and SMS are refused until a "
                 "registration provides one",
@@ -983,7 +993,7 @@ static void reg_defaults(struct ims_registration *reg,
     reg->access = true;
     if (id->impu[0])
         snprintf(reg->registered_uri, sizeof(reg->registered_uri), "<%s>", id->impu);
-    pick_public_uri(reg);
+    (void)pick_public_uri(reg);
 }
 
 void ims_reg_set_usim(struct ims_registration *reg,

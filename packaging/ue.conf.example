@@ -68,9 +68,9 @@ enabled=true
 # Optional overrides. Empty or omitted: realm = home network domain
 # ims.mnc<MNC>.mcc<MCC>.3gppnetwork.org of the home PLMN, impi from imsi; the
 # REGISTER uses the temporary IMPU sip:<imsi>@realm and MO calls and SMS the
-# first P-Associated-URI entry that is not it (none: MO refused). impu is an
-# explicit override for cores without P-Associated-URI: REGISTER and every MO
-# request use it, whatever the network lists.
+# first P-Associated-URI entry that is not it (none: MO refused). impu replaces
+# the temporary IMPU in the REGISTER; MO requests use it only when the
+# P-Associated-URI lists it, otherwise it is ignored for MO with a warning.
 # realm=ims.example.test
 # impi=subscriber@ims.example.test
 # impu=sip:subscriber@ims.example.test
