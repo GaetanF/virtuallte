@@ -70,6 +70,9 @@ static const struct ims_sec_local UE1 = { SPI_UC, SPI_US, PORT_UC, PORT_US };
 
 static uint8_t batch[BATCH][PKT_MAX];
 static size_t batch_len[BATCH];
+/* The decapsulated datagrams of a batch, each compared after the timing. */
+static uint8_t opened[BATCH][PKT_MAX];
+static size_t opened_len[BATCH];
 
 static void fail(const char *what, int rc)
 {
@@ -169,14 +172,17 @@ static void run(int k, long count, size_t payload_len, double *enc_ns, double *d
         }
         t0 = now_ns();
         for (long i = 0; i < b; i++) {
-            rc = ims_esp_decap(&ue, batch[i], batch_len[i], out, sizeof(out), &n, NOW_MS);
+            rc = ims_esp_decap(&ue, batch[i], batch_len[i], opened[i], PKT_MAX,
+                               &opened_len[i], NOW_MS);
             if (rc != IMS_ESP_OK)
                 fail("ims_esp_decap", rc);
         }
         t_dec += now_ns() - t0;
-        /* Checked once per batch, outside the timed loop: the last result. */
-        if (n != down_len || memcmp(out + 20, down + 20, down_len - 20) != 0)
-            fail("ims_esp_decap: not the datagram sent", -1);
+        /* Every result of the batch, outside the timed loop. */
+        for (long i = 0; i < b; i++)
+            if (opened_len[i] != down_len ||
+                memcmp(opened[i] + 20, down + 20, down_len - 20) != 0)
+                fail("ims_esp_decap: not the datagram sent", -1);
         done += b;
     }
     esp_peer_wipe(&peer);
