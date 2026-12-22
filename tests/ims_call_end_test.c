@@ -1405,6 +1405,16 @@ static bool using(struct ims_service *svc, const uint8_t ip[4])
     return i.registered && i.pcscf_in_use && !memcmp(i.pcscf_used, ip, 4);
 }
 
+/* Registered via B, both read from one publication of the worker. A wait
+ * for "registered" alone can end on a publication made before the worker
+ * moved to B, which still says registered via A: the worker sends the
+ * REGISTER to B in the pass that loses or leaves the registration via A,
+ * and publishes only after it. */
+static int registered_via_pb(void *ud)
+{
+    return using(ud, k_pb);
+}
+
 static int register_to(struct sip_peer *p, const uint8_t ip[4], int n,
                        unsigned max_ms)
 {
@@ -1453,7 +1463,7 @@ static void test_pcscf_change_waits_for_call_end(void)
            "after the BYE's last send\n",
            (long long)reg.first_ms - (long long)bye.last_ms);
     assert((long long)reg.first_ms - (long long)bye.last_ms < 500);
-    assert(wait_until(is_registered, svc, 1000) == 0 && using(svc, k_pb));
+    assert(wait_until(registered_via_pb, svc, 1000) == 0);
     finish(svc);
     printf("test_pcscf_change_waits_for_call_end: ok\n");
 }
@@ -1532,9 +1542,16 @@ static void test_call_kept_through_request_loss(void)
     id = mo_active(&peer, svc, &d);
     assert(rtp_flowing(200));
     before = sip_counts(&peer);
+    /* The worker that loses the registration sends the REGISTER to B in
+     * the same pass and publishes the loss only after it: until then the
+     * published state still says registered via A. The peer holds that
+     * pass for 300 ms once it has seen the REGISTER, as a slow pass would:
+     * the wait below must not take that old state for the new
+     * registration. */
+    peer_stall(&peer, "REGISTER", k_pb, 1, 300);
     sms_lost_by_timer_f(&peer, svc);
     assert(register_to(&peer, k_pb, 1, 1000) == 0);
-    assert(wait_until(is_registered, svc, 1000) == 0 && using(svc, k_pb));
+    assert(wait_until(registered_via_pb, svc, 1000) == 0);
     expect_live(svc, id);
     assert(rtp_flowing(200));
     assert(same_counts(before, sip_counts(&peer)));
@@ -1609,7 +1626,7 @@ static void test_pcscf_change_with_call_recovery_trigger_first(void)
            "%lld ms after the refresh's last send\n",
            (long long)reg.first_ms - (long long)refresh.last_ms);
     assert(peer_bye_count(&peer) == 0 && peer_count(&peer, "CANCEL") == 0);
-    assert(wait_until(is_registered, svc, 1000) == 0 && using(svc, k_pb));
+    assert(wait_until(registered_via_pb, svc, 1000) == 0);
     finish(svc);
 
     svc = start_ab(&peer, m1_rules, 3);
@@ -1626,7 +1643,7 @@ static void test_pcscf_change_with_call_recovery_trigger_first(void)
         ms_sleep(5);
     }
     assert(done && res == IMS_SMS_RESULT_SEND_FAILED);
-    assert(wait_until(is_registered, svc, 1000) == 0 && using(svc, k_pb));
+    assert(wait_until(registered_via_pb, svc, 1000) == 0);
     assert(call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL));
     assert(ims_service_call_hangup(svc, id) == 0);
     assert(call_in_state(svc, id, IMS_CALL_RELEASED, 2000, NULL));
@@ -1659,7 +1676,7 @@ static void test_pcscf_change_with_call_recovery_trigger_first(void)
         assert(peer_count(&peer, "REGISTER") == 1);
         peer_radio(&peer, true);
         assert(register_to(&peer, k_pb, 1, 5000) == 0);
-        assert(wait_until(is_registered, svc, 1000) == 0 && using(svc, k_pb));
+        assert(wait_until(registered_via_pb, svc, 1000) == 0);
         printf("  the expiry first: registered via B after the access came "
                "back, the call %s\n",
                call_in_state(svc, id, IMS_CALL_ACTIVE, 0, NULL) ? "kept"

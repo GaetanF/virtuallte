@@ -252,6 +252,13 @@ struct sip_peer {
     int down_after_left;
     /* The access facts last pushed to the service (peer_radio). */
     struct ims_access_facts access;
+    /* peer_stall: the next `stall_left` requests of stall_method sent to
+     * stall_to hold the UE's uplink call (the IMS worker, which sends
+     * them) for stall_ms once recorded, before their answer is queued. */
+    char stall_method[16];
+    uint8_t stall_to[4];
+    int stall_left;
+    unsigned stall_ms;
 };
 
 PEER_FN uint64_t test_now_ms(void)
@@ -802,6 +809,7 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
     static _Thread_local struct peer_msg in;
     size_t answer_len = 0;
     uint16_t answer_port = 0;
+    unsigned stall_ms = 0;
     bool esp_mode;
 
     in.esp_set = -1;
@@ -864,6 +872,12 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
         }
         answer_len = peer_on_request(p, &in, answer, sizeof(answer));
         answer_port = in.src_port;
+        if (p->stall_left > 0 && !memcmp(in.dst_ip, p->stall_to, 4) &&
+            !strncmp(in.text, p->stall_method, strlen(p->stall_method)) &&
+            in.text[strlen(p->stall_method)] == ' ') {
+            p->stall_left--;
+            stall_ms = p->stall_ms;
+        }
         if (p->down_after_left > 0 &&
             (!p->down_after_method[0] ||
              (!strncmp(in.text, p->down_after_method,
@@ -881,6 +895,9 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
     }
     pthread_cond_broadcast(&p->cond);
     pthread_mutex_unlock(&p->lock);
+    if (stall_ms)
+        nanosleep(&(struct timespec){ stall_ms / 1000,
+                                      (long)(stall_ms % 1000) * 1000000L }, NULL);
     if (answer_len)
         peer_inject_on(p, in.dst_ip, (const uint8_t *)answer, answer_len,
                        5060, answer_port, esp_mode ? in.esp_set : -1);
@@ -1059,6 +1076,21 @@ PEER_FN void peer_refuse(struct sip_peer *p, const char *method, int n)
     snprintf(p->refuse_method, sizeof(p->refuse_method), "%s",
              method ? method : "");
     p->refuse_left = n;
+    pthread_mutex_unlock(&p->lock);
+}
+
+/* The next `n` requests of `method` sent to `to` hold the UE's uplink
+ * call for `ms` once the peer has recorded them (peer_count_to sees them),
+ * before their answer is queued: the IMS worker that sent them is held
+ * there, so whatever it publishes after that send is late by `ms`. */
+PEER_FN void peer_stall(struct sip_peer *p, const char *method,
+                        const uint8_t to[4], int n, unsigned ms)
+{
+    pthread_mutex_lock(&p->lock);
+    snprintf(p->stall_method, sizeof(p->stall_method), "%s", method);
+    memcpy(p->stall_to, to, 4);
+    p->stall_left = n;
+    p->stall_ms = ms;
     pthread_mutex_unlock(&p->lock);
 }
 
