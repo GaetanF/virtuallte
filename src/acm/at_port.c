@@ -29,10 +29,13 @@ static struct at_engine *g_at;
 
 static void op_view(void *user, struct at_modem_view *v)
 {
-    const struct modem_state *st = &g_modem_state;
+    struct modem_state copy;
+    const struct modem_state *st = &copy;
     struct mbim_register_state_fields rs;
 
     (void)user;
+    /* One publication: the state, its cause and the operator go together. */
+    state_bridge_get_modem_state(&copy);
     v->sim_ready = st->sim_ready;
     v->radio_on = st->radio_sw_on;
     /* One derivation with MBIM REGISTER_STATE (the design's host table):

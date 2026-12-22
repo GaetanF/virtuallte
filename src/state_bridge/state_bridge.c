@@ -1505,8 +1505,15 @@ static void bridge_publish_registration(const struct ue_engine_snapshot *snap);
 
 void state_bridge_test_publish_registration(const struct ue_engine_snapshot *snap)
 {
-    if (snap)
-        bridge_publish_registration(snap);
+    struct state_bridge *b = g_default_bridge;
+
+    if (!snap)
+        return;
+    if (b)
+        pthread_mutex_lock(&b->engine_lock);
+    bridge_publish_registration(snap);
+    if (b)
+        pthread_mutex_unlock(&b->engine_lock);
 }
 
 void state_bridge_test_set_t3512(uint64_t ms)
@@ -1530,6 +1537,17 @@ bool state_bridge_test_t3512_pending(void)
     return pending;
 }
 #endif
+
+void state_bridge_get_modem_state(struct modem_state *out)
+{
+    struct state_bridge *b = g_default_bridge;
+
+    if (b)
+        pthread_mutex_lock(&b->engine_lock);
+    *out = g_modem_state;
+    if (b)
+        pthread_mutex_unlock(&b->engine_lock);
+}
 
 int state_bridge_get_snapshot(struct ue_engine_snapshot *out)
 {

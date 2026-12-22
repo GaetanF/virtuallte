@@ -7,6 +7,7 @@
 
 #include "../runtime/ue_instance_config.h"
 #include "../apn_context/apn_context.h"
+#include "../modem_state/modem_state.h"
 #include "../ims_service/ims_call.h"
 #include "../ims_service/ims_sms_tracker.h"
 
@@ -119,7 +120,7 @@ bool state_bridge_test_t3512_pending(void);
 void state_bridge_test_reset_indications(const struct ue_engine_snapshot *basis);
 void state_bridge_test_queue_indications(const struct ue_engine_snapshot *snap);
 /* Publishes the registration fields of a synthetic snapshot to g_modem_state,
- * as the poll does. */
+ * as the poll does (under the bridge's lock). */
 void state_bridge_test_publish_registration(const struct ue_engine_snapshot *snap);
 /* The IMS service's published registration info (zeroed without one). */
 struct ims_service_reg_info;
@@ -169,6 +170,11 @@ size_t state_bridge_context_size(void);
 uint32_t state_bridge_generation(void);
 /* Copy the engine snapshot without driving it or involving MBIM. */
 int state_bridge_get_snapshot(struct ue_engine_snapshot *out);
+/* g_modem_state copied under the lock state_bridge_poll() writes it with: one
+ * publication of the registration, its cause, the operator and the session,
+ * never a mix of two, whichever thread reads. Without a bridge nothing
+ * publishes, and it is copied as it is. Not with the engine lock held. */
+void state_bridge_get_modem_state(struct modem_state *out);
 struct ue_engine_diag;
 /* The engine's diagnostics (back-offs, the UE's own cycle, link) read under
  * the engine lock, times left at the engine clock. */

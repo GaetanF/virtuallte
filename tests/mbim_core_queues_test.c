@@ -360,6 +360,57 @@ static void test_register_state_permanent_reject(void)
     check_register_row("permanent-reject", s, 6, 7);
 }
 
+/* The AT port's view against the publication of the registration by another
+ * thread: every view is one publication, never a mix of two. */
+struct view_race {
+    struct ue_engine_snapshot home, denied;
+    atomic_bool stop;
+};
+
+static void *view_race_writer(void *ud)
+{
+    struct view_race *r = ud;
+
+    while (!atomic_load(&r->stop)) {
+        state_bridge_test_publish_registration(&r->home);
+        state_bridge_test_publish_registration(&r->denied);
+        assert(state_bridge_poll() == 0);
+    }
+    return NULL;
+}
+
+static void test_at_view_is_one_publication(void)
+{
+    static struct view_race r;
+    unsigned home = 0, denied = 0;
+    pthread_t th;
+
+    memset(&r, 0, sizeof(r));
+    r.home = synth_mm(UE_MM_REGISTERED_HOME, UE_MM_SUB_NORMAL_SERVICE);
+    r.denied = synth_mm(UE_MM_DEREGISTERED, UE_MM_SUB_ATTEMPTING_REGISTRATION);
+    r.denied.mm_last_reject_class = UE_REJECT_PERMANENT;
+    r.denied.mm_last_reject_cause_code = 11;
+    /* The rows before this test left their own state. */
+    state_bridge_test_publish_registration(&r.home);
+    assert(pthread_create(&th, NULL, view_race_writer, &r) == 0);
+    for (unsigned n = 0; n < 20000 || ((!home || !denied) && n < 5000000); n++) {
+        struct at_modem_view v;
+
+        memset(&v, 0, sizeof(v));
+        at_port_ops()->view(NULL, &v);
+        assert(v.attached == (v.reg == AT_REG_HOME));
+        assert(v.reject_cause == (v.reg == AT_REG_DENIED ? 11 : 0));
+        home += v.reg == AT_REG_HOME;
+        denied += v.reg == AT_REG_DENIED;
+    }
+    atomic_store(&r.stop, true);
+    assert(pthread_join(th, NULL) == 0);
+    assert(home && denied);
+    printf("  at view: one publication at a time (%u home, %u denied) ok\n",
+           home, denied);
+    assert(state_bridge_poll() == 0);
+}
+
 /* A query and an indication of the same state agree to the byte, the
  * RegistrationFlag included (the query used to answer 0). */
 static void test_query_matches_indication_flag(void)
@@ -4044,6 +4095,7 @@ int main(void)
     test_register_state_deregistered_no_cell_or_plmn_search();
     test_register_state_deregistered_nothing_to_do();
     test_register_state_permanent_reject();
+    test_at_view_is_one_publication();
     test_query_matches_indication_flag();
     test_register_set_while_denied_answers_denied();
     test_state_generation();
