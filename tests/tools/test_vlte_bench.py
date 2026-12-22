@@ -425,8 +425,12 @@ class RegisteredIpsecLiveTest(unittest.TestCase):
         self.assertEqual(meta["usim"]["provisioned"], 2)
         ues = meta["ims_stats"]["ues"]
         self.assertEqual(len(ues), 2)
+        # Fresh USIM states and one SEQ per subscriber for NAS and IMS: no
+        # resynchronisation, one challenge per UE (an IMS counter of its
+        # own would have its first 401 answered by an AUTS, then a second).
+        self.assertEqual(meta["nas_resync"], 0)
         for u in ues:
-            self.assertGreaterEqual(u["challenges"], 1, u)
+            self.assertEqual(u["challenges"], 1, u)
             self.assertGreaterEqual(u["esp_in"], u["ok_sent"], u)
             self.assertGreaterEqual(u["refreshes"], 1, u)
 

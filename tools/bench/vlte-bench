@@ -76,8 +76,8 @@ The USIM states the bench provisions persist and the bench never removes
 them (a registered state removed is its USIM lost, by design). Instance bK
 (K = 0 .. N-1) has IMSI imsi_for(K): 20801 then the MSIN 0123456789 + K on
 10 digits; its state is in the instance's state directory
-($XDG_STATE_HOME/virtuallte/bK when not root and XDG_STATE_HOME is set,
-else /var/lib/virtuallte/bK) and its entry in the host's USIM registry.
+($XDG_STATE_HOME/virtuallte/bK when not root and XDG_STATE_HOME is an
+absolute path, else /var/lib/virtuallte/bK) and its entry in the host's USIM registry.
 `vlte -i bK status` shows it (sim.usim_state) while bK runs; a state no
 longer wanted is retired with the vlte usim verbs (docs/upgrade.md), never
 by deleting files.
@@ -842,8 +842,9 @@ class Fleet:
         while None in done:
             self.check_core()
             if time.monotonic() > deadline:
-                raise RuntimeError("timeout: %d/%d instances registered + "
-                                   "data + IMS" % (n - done.count(None), n))
+                raise RuntimeError("timeout: %d/%d instances registered + data + %s"
+                                   % (n - done.count(None), n,
+                                      "IMS failed closed" if plain else "IMS"))
             pending = [i for i in range(n) if done[i] is None]
             t_pass = time.monotonic()   # the state seen is at least this old
             sent = {}
