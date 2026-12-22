@@ -43,4 +43,5 @@ execute_before_dh_installtmpfiles:
 # fail the build if shlibs no longer names one of them.
 execute_after_dh_shlibdeps:
 	sed -i -E 's/(=|, )libssl3(t64)? (\([^)]*\))/\1libssl3t64 \3 | libssl3 \3/' debian/virtuallte.substvars
-	grep -Eq '^shlibs:Depends=.*libssl3t64 \([^)]*\) \| libssl3 \(' debian/virtuallte.substvars
+	grep -Eq '^shlibs:Depends=.*libssl3t64 \([^)]*\) \| libssl3 \(' debian/virtuallte.substvars \
+	  || { echo "debian/rules: shlibs:Depends names neither libssl3 nor libssl3t64 with a version" >&2; exit 1; }
