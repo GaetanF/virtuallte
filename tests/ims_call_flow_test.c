@@ -113,14 +113,14 @@ static void rtp_get(int *pcma, int *dtmf, int *dtmf_end)
     pthread_mutex_unlock(&g_rtp.lock);
 }
 
-/* stderr (the log) of one call, into `txt`. */
+/* stderr (the log) of one call, into `txt`. The levels stay as they are
+ * (INFO by default): the service threads read them, unlocked. */
 static int cap_fd = -1, cap_saved = -1;
 
-static void log_capture_begin(enum log_domain dom)
+static void log_capture_begin(void)
 {
     char path[] = "/tmp/ims_call_flow_log_XXXXXX";
 
-    log_set_domain_level(dom, LOG_LVL_INFO);
     cap_fd = mkstemp(path);
     assert(cap_fd >= 0);
     unlink(path);
@@ -1449,7 +1449,7 @@ int main(void)
     {
         char txt[4096];
 
-        log_capture_begin(LOG_DOM_IMS);
+        log_capture_begin();
         assert(ims_service_call_dial(svc, "+33611223344", NULL) == -EAGAIN);
         log_capture_end(txt, sizeof(txt));
         assert(strstr(txt, "IMS call dial refused"));
