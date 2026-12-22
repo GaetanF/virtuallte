@@ -36,3 +36,11 @@ override_dh_installsystemd:
 # systemd-tmpfiles creates the directories.
 execute_before_dh_installtmpfiles:
 	dh_installsysusers
+
+# dpkg-shlibdeps names the OpenSSL package of the build host only
+# (libssl3t64 on Ubuntu 24.04 and Debian 13, libssl3 on Debian 12); both
+# ship libcrypto.so.3. Accept either, at the version shlibs computed, and
+# fail the build if shlibs no longer names one of them.
+execute_after_dh_shlibdeps:
+	sed -i -E 's/(=|, )libssl3(t64)? (\([^)]*\))/\1libssl3t64 \3 | libssl3 \3/' debian/virtuallte.substvars
+	grep -Eq '^shlibs:Depends=.*libssl3t64 \([^)]*\) \| libssl3 \(' debian/virtuallte.substvars
