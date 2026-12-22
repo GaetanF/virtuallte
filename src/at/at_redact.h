@@ -31,8 +31,11 @@
  * the user and password of +CGAUTH and +QICSGP; the APDU of +CGLA, the data
  * of +CRSM and +CRLA; the USSD string of +CUSD, whatever it holds (a USSD
  * menu can ask for a PIN); and the secrets of the supplementary-service
- * strings (see at_dial_secret_mmi) of a dial, of a line without its D and of
- * the arguments of any other command (+CKPD). The rest is copied unchanged.
+ * strings (see at_dial_secret_mmi) wherever they stand on the line: a dial, a
+ * line without its D, the arguments of any command (+CKPD). A command that
+ * carries secrets and is malformed (a quote left open, spaces for commas, the
+ * secret glued to the name) has all its arguments masked, since their places
+ * are not known. The rest is copied unchanged; masking too much is accepted.
  */
 size_t at_redact_line(const char *line, char *out, size_t cap);
 
@@ -58,8 +61,9 @@ static inline char at_mmi_next(const char **p)
  * #331#) carries no password and is not one; nor is any other service code
  * (call forwarding **21*<number>#, USSD *100#). Spaces, '-' and parentheses
  * are ignored anywhere (as the dialler does); a leading '+' and the V.250 dial
- * modifiers (',', T, P, W, '!', '@') are skipped, so no prefix a dial path
- * accepts or rejects hides the string.
+ * modifiers (',', T, P, W, '!', '@'), strings that end in '#' before the one
+ * that counts (#31#, *#33#) and extra '*' or '#' are skipped, so no prefix a
+ * dial path accepts or rejects hides the string.
  *
  * The modem does not run these (the virtual SIM has no PIN, barring is not
  * offered by dial): a dial path refuses them rather than dialling a number
@@ -71,50 +75,59 @@ static inline const char *at_dial_secret_mmi(const char *d)
         "04", "042", "05", "052", "03",
         "33", "331", "332", "35", "351", "330", "333", "353",
     };
-    const char *q, *two;
+    const char *q, *next;
     char sc[4], c;
-    size_t n = 0;
+    size_t n;
 
     while (*d && (strchr(" -()+,!@", *d) || strchr("TPW", toupper((unsigned char)*d))))
         d++;
-    q = d;
-    c = at_mmi_next(&q);
-    if (c != '*' && c != '#')
-        return NULL;
-    two = q;
-    switch (at_mmi_next(&two)) {
-    case '*':
-        if (c == '*')
-            q = two;            /* ** registration */
-        break;
-    case '#':
-        q = two;                /* ## erasure, *# interrogation */
-        break;
-    }
-    while (isdigit((unsigned char)(c = at_mmi_next(&q)))) {
-        if (n == sizeof(sc) - 1)
+    for (;;) {
+        q = d;
+        c = at_mmi_next(&q);
+        if (c != '*' && c != '#')
             return NULL;
-        sc[n++] = c;
+        for (next = q; (c = at_mmi_next(&next)) == '*' || c == '#';)
+            q = next;
+        for (n = 0; isdigit((unsigned char)(c = at_mmi_next(&q))); n++)
+            if (n < sizeof(sc) - 1)
+                sc[n] = c;
+        if (c != '#')
+            break;
+        d = q;                  /* a whole string without a secret: go on */
     }
-    sc[n] = '\0';
-    if (c != '*')
+    if (c != '*' || n >= sizeof(sc))
         return NULL;
+    sc[n] = '\0';
     for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++)
         if (!strcmp(sc, codes[i]))
             return q;
     return NULL;
 }
 
+/* The same, for a string that starts anywhere in `s`: for the logs only, a
+ * dial path refuses what at_dial_secret_mmi() finds. */
+static inline const char *at_mmi_secret_in(const char *s)
+{
+    for (const char *p = s; *p; p++) {
+        const char *secrets;
+
+        if ((*p == '*' || *p == '#') && (secrets = at_dial_secret_mmi(p)))
+            return secrets;
+    }
+    return NULL;
+}
+
 /*
  * A dial number as a dial path logs it: copied to `out` (always
  * NUL-terminated, cap >= 1) with the secrets of a supplementary-service
- * string replaced by AT_REDACT_MARK; any other number is copied unchanged.
+ * string, wherever it starts, replaced by AT_REDACT_MARK; any other number is
+ * copied unchanged.
  * AT_REDACT_BUF(strlen(number)) always holds the result; a shorter buffer
  * cuts the tail.
  */
 static inline void at_redact_dial(const char *number, char *out, size_t cap)
 {
-    const char *secrets = at_dial_secret_mmi(number);
+    const char *secrets = at_mmi_secret_in(number);
     size_t n = secrets ? (size_t)(secrets - number) : strlen(number);
 
     if (!cap)

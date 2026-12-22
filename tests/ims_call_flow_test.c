@@ -1462,6 +1462,8 @@ int main(void)
     assert(ims_service_call_dial(svc, "*331*0000#", NULL) == -ENOTSUP);
     assert(ims_service_call_dial(svc, "**33*0000#", NULL) == -ENOTSUP);
     assert(ims_service_call_dial(svc, "+*331*0000#", NULL) == -ENOTSUP);
+    assert(ims_service_call_dial(svc, "#31#*331*0000#", NULL) == -ENOTSUP);
+    assert(ims_service_call_dial(svc, "***04*1234*5678*5678#", NULL) == -ENOTSUP);
     assert(ims_service_call_answer(svc, 99) == -ENOENT);
 
     peer_activate(&peer);

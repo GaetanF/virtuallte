@@ -596,11 +596,15 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
                 "P-Associated-URI (the temporary IMPU is for REGISTER only)");
     if (rc == 0 && call_id)
         *call_id = c.id;
-    if (rc == 0)
-        LOG_INF(IMS, "IMS call dial %s -> queued id=%u", number, c.id);
-    else                    /* a refused number is not logged: its length only */
+    if (rc == 0) {
+        char shown[AT_REDACT_BUF(IMS_CALL_NUMBER_MAX)];
+
+        at_redact_dial(number, shown, sizeof(shown));
+        LOG_INF(IMS, "IMS call dial %s -> queued id=%u", shown, c.id);
+    } else {                /* a refused number is not logged: its length only */
         LOG_INF(IMS, "IMS call dial refused (%zu characters) rc=%d",
                 strlen(number), rc);
+    }
     return rc;
 }
 

@@ -140,7 +140,32 @@ int main(void)
           "AT+CKPD=\"**05****;+CPIN=***");
     check("AT+CKPD=\"*100#\",5", "AT+CKPD=\"*100#\",5");
     check("AT+CCFC=0,3,\"+33612345678\"", "AT+CCFC=0,3,\"+33612345678\"");
-    check("ATD*21*33*0612#;", "ATD*21*33*0612#;");   /* inside a number */
+    /* behind another string, an extra '*', or inside a number */
+    check("ATD#31#*331*0000#;", "ATD#31#*331****");
+    check("ATD*31#**04*1234*5678*5678#;", "ATD*31#**04****");
+    check("ATD*#33#*33*1234#", "ATD*#33#*33****");
+    check("ATD***04*1234*5678*5678#;", "ATD***04****");
+    check("ATD0612*331*0000#;", "ATD0612*331****");
+    check("AT+CKPD=\"1*331*0000#\"", "AT+CKPD=\"1*331****");
+    check("ATE0**04*1234*5678*5678#", "ATE0**04****");
+    check("AT&*331*0000#", "AT&*331****");
+    check("ATD*21*33*0612#;", "ATD*21*33****");      /* too much: accepted */
+    check("ATD#31#*21*0612345678#;", "ATD#31#*21*0612345678#;");
+    /* +CUSD without its <n> */
+    check("AT+CUSD=\"**04*1234*5678*5678#\"", "AT+CUSD=***");
+    check("AT+CUSD=\"1234\"", "AT+CUSD=***");
+    check("AT+CUSD=1,\"1234\",15", "AT+CUSD=1,***,15");
+    /* malformed: the places of the arguments are not known */
+    check("AT+CLCK=\"SC,2,1234", "AT+CLCK=***");
+    check("AT+CPWD=\"SC,1234,5678", "AT+CPWD=***");
+    check("AT+CPWD=SC 1234 5678", "AT+CPWD=***");
+    check("AT+CPWD SC,1234,5678", "AT+CPWD ***,***,***");
+    check("AT+CPIN1234", "AT+CPIN***");
+    check("AT+CPIN12345678,1234", "AT+CPIN***,***");
+    check("AT^CPIN=\"1234\"", "AT^CPIN=***");
+    check("AT$CPIN=1234", "AT$CPIN=***");
+    check("AT%CPWD=\"SC\",1234,5678", "AT%CPWD=\"SC\",***,***");
+    check("AT+CLCK = \"SC\" , 1 , \"1234\"", "AT+CLCK = \"SC\" , 1 , ***");
     check("ATD**0 4*1234*5678*5678#", "ATD**0 4****");
     check("ATD (**05*) 1234-5678", "ATD (**05****");
     check("ATD * * 0 5 * 1111*2-2#;+CPIN=1234", "ATD * * 0 5 ****");
@@ -174,6 +199,8 @@ int main(void)
             { "**04*1234*5678*5678#", "**04****" },
             { "+33612345678", "+33612345678" },
             { "*100#", "*100#" },
+            { "#31#*331*0000#", "#31#*331****" },
+            { "0612*331*0000#", "0612*331****" },
         };
         char out[AT_REDACT_BUF(32)];
 
