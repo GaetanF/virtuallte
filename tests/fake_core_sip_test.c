@@ -1007,6 +1007,10 @@ static void test_fc_dereg_needs_the_set_in_use(void)
 static void test_fc_ims_auts_malformed(void)
 {
     static const char *const bad[] = {
+        /* 60 and 24 digits: 45 and 18 octets, more than an AUTS holds; the
+         * registrar keeps at most 63 characters of the parameter. */
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAAAA",
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "AAAA", "AAAAAAAAAAAAAAAAAA==", "AAAAAAAAAAAAAAAA=AAA", "AAAAAAAAAAAAAAAAAAA",
     };
