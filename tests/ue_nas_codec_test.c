@@ -333,13 +333,15 @@ static void test_tai_list_expand_and_remove(void)
 {
     static const uint8_t plmn_a[3] = { 0x00, 0xf1, 0x10 };
     static const uint8_t plmn_b[3] = { 0x02, 0xf8, 0x10 };
-    uint8_t list[] = {
+    /* NAS_TAI_LIST_MAX, as the context's: a removal rewrites the list as
+     * full TAIs, longer than the compact lists it started from. */
+    uint8_t list[NAS_TAI_LIST_MAX] = {
         0x22, 0x00, 0xf1, 0x10, 0x00, 0x01, 0x00,
         0x41, 0x00, 0xf1, 0x10, 0x00, 0x00, 0x07,
               0x02, 0xf8, 0x10, 0x00, 0x00, 0x09
     };
     struct ue_nas_tai tai[UE_NAS_TAI_MAX];
-    size_t len = sizeof(list);
+    size_t len = 20;
 
     assert(ue_nas_tai_list_expand(list, len, tai) == 5);
     assert(tai[0].tac == 0x100 && tai[2].tac == 0x102 && tai[3].tac == 7 &&
