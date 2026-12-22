@@ -774,7 +774,7 @@ clean-test-logs:
 	rm -rf $(TEST_LOG_ROOT)
 
 clean:
-	rm -f $(TARGET) virtuallte-usim tests/virtuallte-usim-test tests/virtuallte-test $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver \
+	rm -f $(TARGET) virtuallte-usim tests/virtuallte-usim-test tests/virtuallte-test $(OBJ) $(OBJ:.o=.d) $(TEST_BINS) tests/xfrm/esp_xfrm_driver tests/ims_esp_bench \
 		tests/ims_regevent_san_test tests/ims_regevent_corpus_san_test
 	rm -rf tests/*.dSYM
 
@@ -809,6 +809,19 @@ tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_ser
 
 .PHONY: bench-tools
 bench-tools: $(TARGET) tools/bench/fake_core
+
+# ims_esp_bench: the per-packet cost of ims_esp (one EVP context per
+# packet), every suite, against the tests' ESP peer. Built with the
+# daemon's flags (no IMS_ESP_TESTING); `make esp-bench` runs 1e6 packets
+# per direction at 1200 and 100 bytes, in about a minute.
+ESP_BENCH_SRC := tests/ims_esp_bench.c src/ims_service/ims_esp.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_secagree.c src/ims_service/ims_ip.c src/common/vlte_crypto.c src/common/log.c
+
+tests/ims_esp_bench: $(ESP_BENCH_SRC) tests/esp_test_peer.h src/ims_service/ims_esp.h src/ims_service/ims_ipsec_kdf.h src/ims_service/ims_secagree.h src/ims_service/ims_ip.h src/common/vlte_crypto.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(ESP_BENCH_SRC) $(LDLIBS)
+
+.PHONY: esp-bench
+esp-bench: tests/ims_esp_bench
+	tests/ims_esp_bench
 
 # --- ims_esp against Linux XFRM (not part of `make check`) -----------------
 # esp_xfrm_driver bridges ims_esp (and, on the P-CSCF side, the ESP test

@@ -10,6 +10,7 @@
 /tests/virtuallte-usim-test
 /tests/virtuallte-test
 /tests/xfrm/esp_xfrm_driver
+/tests/ims_esp_bench
 **/*.dSYM/
 
 # Local UE config at repo root (packaging/*.conf.example is tracked)
