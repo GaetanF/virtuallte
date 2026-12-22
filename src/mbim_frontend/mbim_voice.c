@@ -138,7 +138,16 @@ uint32_t mbim_voice_handle(const struct mbim_voice_ops *ops, uint32_t cid,
             return MBIM_STATUS_NO_DEVICE_SUPPORT;
         }
         rc = ops->dial ? ops->dial(ops->user, number, &id) : -ENOTSUP;
-        LOG_INF(MBIM, "voice DIAL %s -> rc=%d id=%u", number, rc, id);
+        if (rc == 0) {
+            char shown[AT_REDACT_BUF(sizeof(number))];
+
+            at_redact_dial(number, shown, sizeof(shown));
+            LOG_INF(MBIM, "voice DIAL %s -> rc=0 id=%u", shown, id);
+        } else {
+            /* A refused string may be a malformed secret: length only. */
+            LOG_INF(MBIM, "voice DIAL refused (%zu characters) -> rc=%d",
+                    strlen(number), rc);
+        }
         if (rc != 0)
             return mbim_voice_status(rc);
         /* DIAL answers with the list, which already holds the new call. */

@@ -9,6 +9,8 @@
 #include "sip_test_peer.h"
 
 #include <errno.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <stdatomic.h>
 
 #include "../src/common/log.h"
@@ -109,6 +111,35 @@ static void rtp_get(int *pcma, int *dtmf, int *dtmf_end)
     *dtmf = g_rtp.dtmf;
     *dtmf_end = g_rtp.dtmf_end;
     pthread_mutex_unlock(&g_rtp.lock);
+}
+
+/* stderr (the log) of one call, into `txt`. */
+static int cap_fd = -1, cap_saved = -1;
+
+static void log_capture_begin(enum log_domain dom)
+{
+    char path[] = "/tmp/ims_call_flow_log_XXXXXX";
+
+    log_set_domain_level(dom, LOG_LVL_INFO);
+    cap_fd = mkstemp(path);
+    assert(cap_fd >= 0);
+    unlink(path);
+    fflush(stderr);
+    cap_saved = dup(2);
+    dup2(cap_fd, 2);
+}
+
+static void log_capture_end(char *txt, size_t cap)
+{
+    ssize_t n;
+
+    fflush(stderr);
+    dup2(cap_saved, 2);
+    close(cap_saved);
+    assert(lseek(cap_fd, 0, SEEK_SET) == 0);
+    n = read(cap_fd, txt, cap - 1);
+    txt[n > 0 ? n : 0] = '\0';
+    close(cap_fd);
 }
 
 /* ---- host audio client (Linux: SOCK_SEQPACKET), the Cuttlefish side ---- */
@@ -1413,12 +1444,24 @@ int main(void)
     peer.raw_hook = rtp_hook;
     peer.raw_ud = &g_rtp;
 
-    /* Not registered yet: dialing is refused, numbers are validated. */
-    assert(ims_service_call_dial(svc, "+33611223344", NULL) == -EAGAIN);
+    /* Not registered yet: dialing is refused, numbers are validated. A
+     * refused dial is logged without its number. */
+    {
+        char txt[4096];
+
+        log_capture_begin(LOG_DOM_IMS);
+        assert(ims_service_call_dial(svc, "+33611223344", NULL) == -EAGAIN);
+        log_capture_end(txt, sizeof(txt));
+        assert(strstr(txt, "IMS call dial refused"));
+        assert(!strstr(txt, "33611223344"));
+    }
     assert(ims_service_call_dial(svc, "+33-6", NULL) == -EINVAL);
     /* PIN / PUK / password strings are not calls: refused before any queue or log. */
     assert(ims_service_call_dial(svc, "**05*12345678*1111*1111#", NULL) == -ENOTSUP);
     assert(ims_service_call_dial(svc, "**04*1234*5678*5678#", NULL) == -ENOTSUP);
+    assert(ims_service_call_dial(svc, "*331*0000#", NULL) == -ENOTSUP);
+    assert(ims_service_call_dial(svc, "**33*0000#", NULL) == -ENOTSUP);
+    assert(ims_service_call_dial(svc, "+*331*0000#", NULL) == -ENOTSUP);
     assert(ims_service_call_answer(svc, 99) == -ENOENT);
 
     peer_activate(&peer);

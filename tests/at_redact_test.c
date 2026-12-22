@@ -76,7 +76,71 @@ int main(void)
     check("ATD*33*1234*11#", "ATD*33****");
     check("ATD#330*1234#", "ATD#330****");
     check("ATD*#33#", "ATD*#33#");          /* interrogation: no password */
+    /* every barring code (TS 22.030 Annex B), in every procedure prefix */
+    check("ATD*331*0000#;", "ATD*331****");
+    check("ATD#331*1234#;", "ATD#331****");
+    check("ATD*332*1234#", "ATD*332****");
+    check("ATD#333*1234#", "ATD#333****");
+    check("ATD*351*1234*11#", "ATD*351****");
+    check("ATD*35*1234#", "ATD*35****");
+    check("ATD#353*1234#", "ATD#353****");
+    check("ATD**33*1234#;", "ATD**33****");
+    check("ATD**330*1234#;", "ATD**330****");
+    check("ATD##331*1234#", "ATD##331****");
+    check("ATD*#331*1234#", "ATD*#331****");
+    check("ATD#03*33*1234*5678*5678#", "ATD#03****");
+    check("ATD##03*33*1*2*2#", "ATD##03****");
+    check("ATD *3 31*1234#", "ATD *3 31****");
+    /* behind a '+' or any V.250 dial modifier */
+    check("ATD+*331*0000#;", "ATD+*331****");
+    check("ATDW*331*0000#;", "ATDW*331****");
+    check("ATD!@*331*0000#;", "ATD!@*331****");
+    check("ATDT+**04*1234*5678*5678#", "ATDT+**04****");
+    check("ATD+#33*1234#", "ATD+#33****");
+    /* a dial after a dial on the same line */
+    check("ATD0612;D*331*0000#", "ATD0612;D*331****");
+    check("ATD0612;D+*331*0000#", "ATD0612;D+*331****");
+    /* no password: not secret */
+    check("ATD*331#;", "ATD*331#;");
+    check("ATD#33#;", "ATD#33#;");
+    check("ATD*#331#", "ATD*#331#");
+    check("ATD*334*1234#;", "ATD*334*1234#;");
+    check("ATD*3310*1234#;", "ATD*3310*1234#;");
+    check("ATD**21*+33612345678#;", "ATD***;");  /* '+' inside: refused */
+    check("ATD*#21#;", "ATD*#21#;");
+    check("ATD*100#;", "ATD*100#;");
+    check("ATD*123*1#;", "ATD*123*1#;");
+    check("ATD#31#0612345678;", "ATD#31#0612345678;");
+    check("ATD+*21*0612345678#;", "ATD+*21*0612345678#;");
+    /* a dial string ATD refuses is masked whole: it is never dialled */
+    check("ATDW0612345678;", "ATD***;");
+    check("ATD*+331*0000#;", "ATD***;");
+    check("ATD*W331*0000#", "ATD***");
+    check("ATD0612*+1;+CPIN=1234", "ATD***;+CPIN=***");
+    check("ATD12345678901234567890123456789012345678901234567890123456789012345;",
+          "ATD***;");
+    check("ATD;", "ATD;");
+    check("ATD;+CFUN=1", "ATD;+CFUN=1");
+    /* USSD: the string is masked whatever it holds */
+    check("AT+CUSD=1,\"**04*1111*2222*2222#\",15", "AT+CUSD=1,***,15");
+    check("AT+CUSD=1,\"*100#\"", "AT+CUSD=1,***");
+    check("AT+CUSD=1", "AT+CUSD=1");
+    check("AT+CUSD?", "AT+CUSD?");
+    check("AT+CUSD=2;+CPIN=1234", "AT+CUSD=2;+CPIN=***");
     check("ATD**04*1234*5678*5678#;+CPIN=1234", "ATD**04****");
+    /* the string where no dial can run it: a second dial behind an unknown
+     * modifier or a quote, a line without its D, keys sent as an argument */
+    check("ATD0612;DI*331*0000#", "ATD0612;DI*331****");
+    check("ATD0612;D\"*331*0000#\"", "ATD0612;D\"*331****");
+    check("AT*331*0000#", "AT*331****");
+    check("AT**04*1234*5678*5678#", "AT**04****");
+    check("AT \"#33*1234#\"", "AT \"#33****");
+    check("AT+CKPD=\"*331*0000#\",5", "AT+CKPD=\"*331****");
+    check("AT+CKPD=\"**05*12345678*1111*1111#\";+CPIN=1234",
+          "AT+CKPD=\"**05****;+CPIN=***");
+    check("AT+CKPD=\"*100#\",5", "AT+CKPD=\"*100#\",5");
+    check("AT+CCFC=0,3,\"+33612345678\"", "AT+CCFC=0,3,\"+33612345678\"");
+    check("ATD*21*33*0612#;", "ATD*21*33*0612#;");   /* inside a number */
     check("ATD**0 4*1234*5678*5678#", "ATD**0 4****");
     check("ATD (**05*) 1234-5678", "ATD (**05****");
     check("ATD * * 0 5 * 1111*2-2#;+CPIN=1234", "ATD * * 0 5 ****");
@@ -101,6 +165,32 @@ int main(void)
     check("AT+CGDCONT=1,\"IP\",\"internet\"", "AT+CGDCONT=1,\"IP\",\"internet\"");
     check("AT+CFUN=1,0", "AT+CFUN=1,0");
     check("AT+CPINR=\"SIM PIN\"", "AT+CPINR=\"SIM PIN\"");
+
+    /* a dial number on its own, as the dial paths log it */
+    {
+        static const struct { const char *in, *want; } dials[] = {
+            { "+*331*0000#", "+*331****" },
+            { "W*331*0000#", "W*331****" },
+            { "**04*1234*5678*5678#", "**04****" },
+            { "+33612345678", "+33612345678" },
+            { "*100#", "*100#" },
+        };
+        char out[AT_REDACT_BUF(32)];
+
+        for (size_t i = 0; i < sizeof(dials) / sizeof(dials[0]); i++) {
+            at_redact_dial(dials[i].in, out, sizeof(out));
+            if (strcmp(out, dials[i].want)) {
+                printf("FAIL: dial \"%s\"\n  got  \"%s\"\n  want \"%s\"\n",
+                       dials[i].in, out, dials[i].want);
+                fails++;
+            }
+        }
+        at_redact_dial("+*331*0000#", out, 6);
+        if (strcmp(out, "+*331")) {
+            printf("FAIL: dial short buffer \"%s\"\n", out);
+            fails++;
+        }
+    }
 
     /* a short buffer cuts, never overruns, never exposes a secret */
     {

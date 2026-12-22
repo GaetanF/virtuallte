@@ -548,10 +548,10 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
 
     if (!ims_service_voice_enabled(svc))
         return -ENOTSUP;
+    if (number && at_dial_secret_mmi(number))
+        return -ENOTSUP;    /* PIN/PUK/password string: not a call, never logged */
     if (!ims_call_number_valid(number))
         return -EINVAL;
-    if (at_dial_secret_mmi(number))
-        return -ENOTSUP;    /* PIN/PUK/password string: not a call, never logged */
     memset(&c, 0, sizeof(c));
     c.type = IMS_CALL_CMD_DIAL;
     snprintf(c.number, sizeof(c.number), "%s", number);
@@ -596,8 +596,11 @@ int ims_service_call_dial(struct ims_service *svc, const char *number,
                 "P-Associated-URI (the temporary IMPU is for REGISTER only)");
     if (rc == 0 && call_id)
         *call_id = c.id;
-    LOG_INF(IMS, "IMS call dial %s -> %s id=%u", number, rc ? "refused" : "queued",
-            rc ? 0 : c.id);
+    if (rc == 0)
+        LOG_INF(IMS, "IMS call dial %s -> queued id=%u", number, c.id);
+    else                    /* a refused number is not logged: its length only */
+        LOG_INF(IMS, "IMS call dial refused (%zu characters) rc=%d",
+                strlen(number), rc);
     return rc;
 }
 

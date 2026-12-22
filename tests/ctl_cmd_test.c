@@ -1876,6 +1876,11 @@ static void test_voice_errno_mapping(void)
     EXPECT_HAS(exec(0, "v2", "voice dial 12a"), ERR("v2", "invalid"));
     EXPECT_HAS(exec(0, "v3", "voice dial 1+2"), ERR("v3", "invalid"));
     EXPECT_HAS(exec(0, "v4", "voice dial"), ERR("v4", "invalid"));
+    /* A barring or PIN string is not a call: refused before the op. */
+    m.dial_calls = 0;
+    EXPECT_HAS(exec(0, "v4", "voice dial +*331*0000#"), ERR("v4", "not_supported"));
+    EXPECT_HAS(exec(0, "v4", "voice dial **04*1234*5678*5678#"), ERR("v4", "not_supported"));
+    assert(m.dial_calls == 0);
     EXPECT_EQ(exec(0, "v5", "voice mute off"), OK_EMPTY("v5"));
     assert(!m.mute_arg);
     EXPECT_HAS(exec(0, "v6", "voice mute"), ERR("v6", "invalid"));

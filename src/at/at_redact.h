@@ -29,50 +29,108 @@
  * Redacted: every argument of +CPIN, +CPIN2, +CSIM, +CACM, +CMAR; the
  * password of +CLCK, +CAMM, +CPUC (PIN2); the old and new password of +CPWD;
  * the user and password of +CGAUTH and +QICSGP; the APDU of +CGLA, the data
- * of +CRSM and +CRLA; and the secrets of the supplementary-service strings
- * (see at_dial_secret_mmi). Any other command is copied unchanged.
+ * of +CRSM and +CRLA; the USSD string of +CUSD, whatever it holds (a USSD
+ * menu can ask for a PIN); and the secrets of the supplementary-service
+ * strings (see at_dial_secret_mmi) of a dial, of a line without its D and of
+ * the arguments of any other command (+CKPD). The rest is copied unchanged.
  */
 size_t at_redact_line(const char *line, char *out, size_t cap);
 
+/* The next character of a dial string that is not one the dialler ignores
+ * (spaces, '-', parentheses), consumed; '\0' at the end. */
+static inline char at_mmi_next(const char **p)
+{
+    while (**p && strchr(" -()", **p))
+        (*p)++;
+    return **p ? *(*p)++ : '\0';
+}
+
 /*
- * Supplementary-service control strings that carry a PIN, a PUK or a barring
- * password (TS 22.030): **04* / **042* (change PIN, PIN2), **05* / **052*
- * (unblock PIN, PIN2), **03* / *03* (change a password), and the call-barring
- * (de)activation *33* #33* *330* #330* *35* #35* *353* #353*. Returns the
- * text after the service code, where the secrets start, or NULL when `d` is
- * not such a string. Spaces, '-' and parentheses are ignored anywhere (as the
- * dialler does); leading dial modifiers (',', T, P) are skipped.
+ * Supplementary-service control strings that carry a PIN, a PUK or a
+ * password (TS 22.030 Annex B): a procedure prefix (*, #, **, ##, *#), one
+ * of the service codes below, then '*' and the supplementary information,
+ * whose first field is the secret.
+ *   04 / 042   change PIN / PIN2         05 / 052   unblock PIN / PIN2
+ *   03         change a password
+ *   33 331 332 35 351 330 333 353        call barring (the barring password)
+ * Returns the text after that '*', where the secrets start, or NULL when `d`
+ * is not such a string. A string that ends at the service code (*#33#,
+ * #331#) carries no password and is not one; nor is any other service code
+ * (call forwarding **21*<number>#, USSD *100#). Spaces, '-' and parentheses
+ * are ignored anywhere (as the dialler does); a leading '+' and the V.250 dial
+ * modifiers (',', T, P, W, '!', '@') are skipped, so no prefix a dial path
+ * accepts or rejects hides the string.
  *
- * The modem does not run these (the virtual SIM has no PIN): a dial path
- * refuses them rather than dialling a number made of secrets, which would
- * land in the call logs.
+ * The modem does not run these (the virtual SIM has no PIN, barring is not
+ * offered by dial): a dial path refuses them rather than dialling a number
+ * made of secrets, which would land in the call logs.
  */
 static inline const char *at_dial_secret_mmi(const char *d)
 {
     static const char *const codes[] = {
-        "**04*", "**042*", "**05*", "**052*", "**03*", "*03*",
-        "*33*", "#33*", "*330*", "#330*", "*35*", "#35*", "*353*", "#353*",
+        "04", "042", "05", "052", "03",
+        "33", "331", "332", "35", "351", "330", "333", "353",
     };
-    /* The dialler (cmd_dial) ignores these anywhere in the string. */
-    const char *const skip = " -()";
+    const char *q, *two;
+    char sc[4], c;
+    size_t n = 0;
 
-    while (*d && (strchr(skip, *d) || *d == ',' || toupper((unsigned char)*d) == 'T' ||
-                  toupper((unsigned char)*d) == 'P'))
+    while (*d && (strchr(" -()+,!@", *d) || strchr("TPW", toupper((unsigned char)*d))))
         d++;
-    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
-        const char *q = d, *c = codes[i];
-
-        for (; *c; c++) {
-            while (*q && strchr(skip, *q))
-                q++;
-            if (*q != *c)
-                break;
-            q++;
-        }
-        if (!*c)
-            return q;
+    q = d;
+    c = at_mmi_next(&q);
+    if (c != '*' && c != '#')
+        return NULL;
+    two = q;
+    switch (at_mmi_next(&two)) {
+    case '*':
+        if (c == '*')
+            q = two;            /* ** registration */
+        break;
+    case '#':
+        q = two;                /* ## erasure, *# interrogation */
+        break;
     }
+    while (isdigit((unsigned char)(c = at_mmi_next(&q)))) {
+        if (n == sizeof(sc) - 1)
+            return NULL;
+        sc[n++] = c;
+    }
+    sc[n] = '\0';
+    if (c != '*')
+        return NULL;
+    for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++)
+        if (!strcmp(sc, codes[i]))
+            return q;
     return NULL;
+}
+
+/*
+ * A dial number as a dial path logs it: copied to `out` (always
+ * NUL-terminated, cap >= 1) with the secrets of a supplementary-service
+ * string replaced by AT_REDACT_MARK; any other number is copied unchanged.
+ * AT_REDACT_BUF(strlen(number)) always holds the result; a shorter buffer
+ * cuts the tail.
+ */
+static inline void at_redact_dial(const char *number, char *out, size_t cap)
+{
+    const char *secrets = at_dial_secret_mmi(number);
+    size_t n = secrets ? (size_t)(secrets - number) : strlen(number);
+
+    if (!cap)
+        return;
+    if (n >= cap)
+        n = cap - 1;
+    memcpy(out, number, n);
+    if (secrets) {
+        size_t m = sizeof(AT_REDACT_MARK) - 1;
+
+        if (m > cap - 1 - n)
+            m = cap - 1 - n;
+        memcpy(out + n, AT_REDACT_MARK, m);
+        n += m;
+    }
+    out[n] = '\0';
 }
 
 #endif

@@ -14,6 +14,7 @@
 
 #include "ctl_port.h"
 #include "../at/at_engine.h"
+#include "../at/at_redact.h"
 #include "../at/sms_codec.h"
 #include "../common/host_connect.h"
 #include "../common/log.h"
@@ -1431,6 +1432,11 @@ static void voice_dial(struct ctl_client *c, const char *id, const char *num)
     if (n == 0 || n >= sizeof(((struct at_call *)0)->number) ||
         strspn(num, "+0123456789*#") != n || strchr(num + 1, '+')) {
         reply_invalid(c, id, "usage: voice dial NUMBER");
+        return;
+    }
+    if (at_dial_secret_mmi(num)) {
+        /* A PIN/PUK/password string is not a call, as on ATD. */
+        reply_errno(c, id, -ENOTSUP);
         return;
     }
     rc = g.ops->voice_dial ? g.ops->voice_dial(g.user, num, &call) : -ENOTSUP;

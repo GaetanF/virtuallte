@@ -1629,7 +1629,8 @@ static void test_sms(void)
 /* No PIN, PUK or password reaches the log, on any way a line can run. */
 static void test_secrets_not_logged(void)
 {
-    static const char *const secrets[] = { "1234", "9876", "4321", "11112222", "5555", "7777" };
+    static const char *const secrets[] = { "1234", "9876", "4321", "11112222", "5555", "7777",
+                                           "0000#", "2468", "13579", "8642" };
     char path[] = "/tmp/at_engine_log_XXXXXX";
     char txt[16384];
     enum log_level old = log_get_domain_level(LOG_DOM_ACM);
@@ -1652,6 +1653,11 @@ static void test_secrets_not_logged(void)
     cmd("ATD**0 4*1234*5555*(5555)#;");
     cmd("ATD-**05*9876*7777*7777#;");
     cmd("AT+CPWD=\"SC\",1234,7777");
+    cmd("ATD*331*0000#;");                 /* barring password */
+    cmd("ATD**33*2468#;");
+    cmd("ATD+*331*8642#;");
+    cmd("ATDW*331*8642#;");
+    cmd("AT+CUSD=1,\"**04*13579*2468*2468#\",15");
     cmd("ATE1");
 
     fflush(stderr);
@@ -1673,6 +1679,18 @@ static void test_secrets_not_logged(void)
     for (size_t i = 0; i < sizeof(secrets) / sizeof(secrets[0]); i++)
         assert(!strstr(txt, secrets[i]));
     assert(m.dialled[0] == '\0');          /* the MMI strings were not dialled */
+
+    /* A barring or password string is refused; one without a password,
+     * such as a call-forwarding registration, is dialled. */
+    new_session();
+    expect("AT+CMEE=1", "\r\nOK\r\n");
+    expect("ATD*331*0000#;", "\r\n+CME ERROR: 4\r\n");
+    expect("ATD#353*1234#;", "\r\n+CME ERROR: 4\r\n");
+    expect("ATD**03*33*1234*5678*5678#;", "\r\n+CME ERROR: 4\r\n");
+    expect("ATD+*331*0000#;", "\r\n+CME ERROR: 4\r\n");
+    assert(m.dialled[0] == '\0');
+    expect("ATD**21*0612345678#;", "\r\nOK\r\n");
+    assert(!strcmp(m.dialled, "**21*0612345678#"));
 }
 
 static void test_voice(void)

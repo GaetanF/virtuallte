@@ -12,8 +12,40 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
+
+#include "../src/common/log.h"
+
+/* stderr (the log) of one call, into `txt`. */
+static int cap_fd = -1, cap_saved = -1;
+static char cap_path[] = "/tmp/mbim_voice_log_XXXXXX";
+
+static void log_capture_begin(enum log_domain dom)
+{
+    log_set_domain_level(dom, LOG_LVL_INFO);
+    cap_fd = mkstemp(cap_path);
+    assert(cap_fd >= 0);
+    fflush(stderr);
+    cap_saved = dup(2);
+    dup2(cap_fd, 2);
+}
+
+static void log_capture_end(char *txt, size_t cap)
+{
+    ssize_t n;
+
+    fflush(stderr);
+    dup2(cap_saved, 2);
+    close(cap_saved);
+    assert(lseek(cap_fd, 0, SEEK_SET) == 0);
+    n = read(cap_fd, txt, cap - 1);
+    txt[n > 0 ? n : 0] = '\0';
+    close(cap_fd);
+    unlink(cap_path);
+}
 
 /* DEVICE_SERVICES COMMAND_DONE (tid 7) before the voice service existed. */
 static const unsigned char GOLDEN_DEVICE_SERVICES[] = {
@@ -256,6 +288,36 @@ static void test_commands(void)
     dial_ib("**05*12345678*1111*1111#", ib, &ibl);
     make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);
     assert(run(&g_ops, resp, &rl) == MBIM_STATUS_NO_DEVICE_SUPPORT && !fb.dialled[0]);
+    dial_ib("*331*0000#", ib, &ibl);
+    make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);
+    assert(run(&g_ops, resp, &rl) == MBIM_STATUS_NO_DEVICE_SUPPORT && !fb.dialled[0]);
+    dial_ib("+*331*0000#", ib, &ibl);
+    make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);
+    assert(run(&g_ops, resp, &rl) == MBIM_STATUS_NO_DEVICE_SUPPORT && !fb.dialled[0]);
+    dial_ib("W*331*0000#", ib, &ibl);
+    make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);
+    assert(run(&g_ops, resp, &rl) == MBIM_STATUS_NO_DEVICE_SUPPORT && !fb.dialled[0]);
+    /* A refused dial is logged without its number, an accepted one with it. */
+    {
+        char txt[4096];
+
+        fb.rc = -EINVAL;
+        log_capture_begin(LOG_DOM_MBIM);
+        dial_ib("*+331*0000#", ib, &ibl);
+        make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);
+        assert(run(&g_ops, resp, &rl) == MBIM_STATUS_INVALID_PARAMETERS);
+        dial_ib("*W331*0000#", ib, &ibl);
+        make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);
+        (void)run(&g_ops, resp, &rl);
+        fb.rc = 0;
+        dial_ib("+33611223344", ib, &ibl);
+        make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);
+        assert(run(&g_ops, resp, &rl) == 0);
+        log_capture_end(txt, sizeof(txt));
+        assert(strstr(txt, "rc=-22"));
+        assert(!strstr(txt, "331") && !strstr(txt, "0000"));
+        assert(strstr(txt, "voice DIAL +33611223344 -> rc=0"));
+    }
     /* Empty number, bad offset: INVALID_PARAMETERS. */
     dial_ib("", ib, &ibl);
     make_cmd(UUID_VIRTUALLTE_VOICE, MBIM_VOICE_CID_DIAL, 1, ib, ibl);

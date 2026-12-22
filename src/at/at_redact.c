@@ -29,6 +29,7 @@ static const struct {
     { "CACM",   ALL_FROM(0) },      /* [<passwd>] (PIN2) */
     { "CAMM",   ARG(1) },           /* [<acmmax>[,<passwd>]] */
     { "CMAR",   ALL_FROM(0) },      /* <phone lock code> */
+    { "CUSD",   ARG(1) },           /* [<n>[,<str>[,<dcs>]]] */
 };
 
 struct ob {
@@ -104,6 +105,50 @@ static void put_args(struct ob *o, const char *a, size_t n, uint32_t mask)
     }
 }
 
+/* The dial string `s` (n bytes, up to its ';') is one ATD dials: digits, '*',
+ * '#', a leading '+', at most 64 of them, spaces, '-' and parentheses
+ * ignored (the rule of the engine's cmd_dial). */
+static bool dial_string_ok(const char *s, size_t n)
+{
+    size_t k = 0;
+
+    for (size_t i = 0; i < n; i++) {
+        if (strchr(" -()", s[i]))
+            continue;
+        if (!strchr("+0123456789*#", s[i]) || (s[i] == '+' && k) || ++k > 64)
+            return false;
+    }
+    return true;
+}
+
+/* Where the secrets of a supplementary-service string that starts at p begin,
+ * NULL when none does: p is a '*' or '#' that does not continue a number. */
+static const char *mmi_secret_at(const char *line, const char *p)
+{
+    if (*p != '*' && *p != '#')
+        return NULL;
+    if (p > line && strchr("0123456789*#", p[-1]))
+        return NULL;
+    return at_dial_secret_mmi(p);
+}
+
+/* The k bytes of arguments at p of a command that has no secret argument of
+ * its own, copied up to the secrets of a supplementary-service string sent as
+ * one (keys of +CKPD): the rest is masked. */
+static void put_plain_args(struct ob *o, const char *line, const char *p, size_t k)
+{
+    for (size_t i = 0; i < k; i++) {
+        const char *secrets = mmi_secret_at(line, p + i);
+
+        if (secrets) {
+            put_n(o, p, (size_t)(secrets - p));
+            put_n(o, AT_REDACT_MARK, sizeof(AT_REDACT_MARK) - 1);
+            return;
+        }
+    }
+    put_n(o, p, k);
+}
+
 size_t at_redact_line(const char *line, char *out, size_t cap)
 {
     struct ob o = { out, cap, 0 };
@@ -113,6 +158,24 @@ size_t at_redact_line(const char *line, char *out, size_t cap)
     if (!cap)
         return 0;
     while (*p) {
+        const char *secrets;
+
+        /* A 'D' followed by a supplementary-service secret is masked
+         * wherever it stands: the engine may not run it (a second dial, a
+         * dial after junk), but the line is logged whole. */
+        if (toupper((unsigned char)*p) == 'D' && (secrets = at_dial_secret_mmi(p + 1))) {
+            /* The string is the rest of the line. */
+            put_n(&o, p, (size_t)(secrets - p));
+            put_n(&o, AT_REDACT_MARK, sizeof(AT_REDACT_MARK) - 1);
+            break;
+        }
+        /* The string without its D, or behind something no dial takes. */
+        secrets = mmi_secret_at(line, p);
+        if (secrets) {
+            put_n(&o, p, (size_t)(secrets - p));
+            put_n(&o, AT_REDACT_MARK, sizeof(AT_REDACT_MARK) - 1);
+            break;
+        }
         if (*p == '+') {
             const char *nm;
             size_t n = 0, k;
@@ -129,7 +192,7 @@ size_t at_redact_line(const char *line, char *out, size_t cap)
              * malformed "AT+CPIN 1234" or a space before the '='. */
             k = args_end(p);
             if (!mask) {
-                put_n(&o, p, k);
+                put_plain_args(&o, line, p, k);
             } else {
                 size_t pre = 0;
 
@@ -144,15 +207,15 @@ size_t at_redact_line(const char *line, char *out, size_t cap)
             }
             p += k;
         } else if (dial_ok && toupper((unsigned char)*p) == 'D') {
-            const char *secrets;
+            size_t n;
 
             put(&o, *p++);
-            secrets = at_dial_secret_mmi(p);
-            if (secrets) {
-                /* The string is the rest of the line. */
-                put_n(&o, p, (size_t)(secrets - p));
+            for (n = 0; p[n] && p[n] != ';'; n++)
+                ;
+            /* A string ATD refuses is never dialled: masked whole. */
+            if (!dial_string_ok(p, n)) {
                 put_n(&o, AT_REDACT_MARK, sizeof(AT_REDACT_MARK) - 1);
-                break;
+                p += n;
             }
             /* An ordinary number; keep looking for commands after it. */
             dial_ok = false;
