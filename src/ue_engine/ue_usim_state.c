@@ -74,7 +74,7 @@ struct usim_state {
  * history (registry.meta, entry and state all lost). */
 #define HLOST_WARN "; registry.meta was rebuilt without the identity history of this IMSI " \
     "(its registry entry and USIM state were lost with it): secrets used under this IMSI " \
-    "before would replay: give only genuinely new secrets (a K or OPc never used under it)"
+    "before would replay: give only genuinely new secrets (a new K, never used before)"
 
 /* --------------------------------------------------------------- format */
 
@@ -838,7 +838,7 @@ enum usim_st_err usim_state_open(struct usim_state **out, const struct usim_path
     if (ri >= 0 && c.meta.ids[ri].lease != USIM_LEASE_UNKNOWN) {
         usim_refusal("usim_state: identity: imsi %s: its registry entry holds secrets this "
                 "host retired (registry.meta records their lease): the entry was put back "
-                "from an earlier copy: set new secrets (K or OPc) in the configuration, then "
+                "from an earlier copy: set new secrets (a new K) in the configuration, then "
                 "vlte usim evict %s confirm and vlte usim reprovision --new-secrets (root)",
                 imsi, imsi);
         r = USIM_ST_IDENTITY;
@@ -1192,7 +1192,7 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
         if ((have && vlte_crypto_equal(e.id, id, 16)) ||
             (old_held && vlte_crypto_equal(old.id, id, 16))) {
             usim_refusal("usim_state: identity: imsi %s: the configured K and OPc give the "
-                    "identity the host still holds: new secrets are needed (change K or OPc "
+                    "identity the host still holds: new secrets are needed (a new K "
                     "in the configuration first)", imsi);
             r = USIM_ST_IDENTITY;
             goto out;
@@ -1213,7 +1213,7 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
             usim_refusal("usim_state: identity: imsi %s: the configured K and OPc give secrets "
                     "this host provisioned before, whose accepted sequence numbers it cannot "
                     "bound (their entry was lost, or a command stopped, while they were in "
-                    "use): new secrets are needed (change K or OPc in the configuration); "
+                    "use): new secrets are needed (a new K in the configuration); "
                     "nothing changed%s", imsi,
                     usim_meta_hist_lost(&c.meta, c.name) ? HLOST_WARN : "");
             r = USIM_ST_IDENTITY;
@@ -1259,7 +1259,7 @@ static enum usim_st_err provision(const struct usim_paths *p, const char *imsi,
             if (floor_v >= USIM_SEQ_LIMIT - 1)
                 usim_refusal("usim_state: exhausted: imsi %s: these secrets were used on this "
                         "host up to the last sequence number: new secrets are needed (change "
-                        "K or OPc in the configuration); nothing changed", imsi);
+                        "K in the configuration); nothing changed", imsi);
             else if (have)
                 usim_refusal("usim_state: exhausted: imsi %s: no sequence number is left "
                         "above the bound of its entry (the old secrets'): reprovision refused, "
