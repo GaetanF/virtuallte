@@ -10,7 +10,10 @@
  *     resynchronisation on an AUTS (fake_core_hss.h);
  *   - PDU Session Establishment Accept on any PSI (internet 10.45.0.x;
  *     IMS 10.46.0.x with a P-CSCF in the ePCO);
- *   - SIP: 200 OK to REGISTER (and de-REGISTER) on the IMS PDU.
+ *   - SIP on the IMS PDU: 200 OK to REGISTER (and de-REGISTER); or, with
+ *     --ims-ipsec, IMS AKA and IPsec (fake_core_sip.h): a 401 with a
+ *     Security-Server, the SAs, the 200 on them, refreshes without a
+ *     challenge, re-authentication, de-registration.
  * Nothing else: no paging, no calls, no SMS, no user-plane forwarding.
  *
  * Network faults are scripted through a command FIFO (--cmd-fifo PATH),
@@ -58,7 +61,7 @@
  *
  * usage: fake_core [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]
  *                  [--ims-expires S] [--stats-file PATH] [--initial-seq N]
- *                  [--subscriber IMSI:K:OPC]...
+ *                  [--subscriber IMSI:K:OPC]... [--ims-ipsec | --ims-plain-200]
  *                                                (default 127.0.0.1:4997)
  * Prints one line per UE milestone (unless -q); runs until SIGINT/SIGTERM.
  * --ims-expires S is the IMS registration lifetime granted, 1..600000
@@ -74,6 +77,13 @@
  * (default 1). A synch failure whose AUTS verifies moves the subscriber's
  * counter past the USIM's and is answered with a new challenge; one that
  * does not verify gets an Authentication Reject.
+ * --ims-ipsec makes the IMS registrar the IMS AKA one with IPsec
+ * (fake_core_sip.h): its vectors come from the subscriber's one counter,
+ * the one NAS uses, with a fresh RAND each; an AUTS in a REGISTER
+ * resynchronises that counter (nas_resync does not count it). The stats
+ * file then also counts the 401s (challenges) and the ESP packets opened
+ * (esp_in) and sent (esp_out). --ims-plain-200 is the registrar without
+ * it, the default: a 200 to every REGISTER, plaintext.
  */
 #include "../../src/common/log.h"
 #include "../../src/ims_service/ims_ip.h"
@@ -146,6 +156,9 @@ struct ue {
     uint8_t ims_ip[4];
     bool ims_registered;
     struct fc_sip_stats sip;    /* kept across an RRC setup */
+    /* --ims-ipsec: the IMS registrar and its SAs, kept across an RRC setup
+     * (a radio loss keeps the IMS registration); freed with the slot. */
+    struct fc_sip_ipsec *ims;
     uint64_t last_seen;
     uint8_t ue_ngksi;   /* the ngKSI the UE's initial message named (7: none) */
     /* Kept across an RRC setup: */
@@ -170,6 +183,7 @@ static unsigned g_next_idx;
 static int g_fd = -1;
 static bool g_quiet;
 static uint32_t g_ims_expires = FC_SIP_DEFAULT_EXPIRES;
+static bool g_ims_ipsec;            /* --ims-ipsec */
 /* Synch failures whose AUTS verified (the stats file's nas_resync). */
 static unsigned g_nas_resync;
 static const char *g_stats_path;
@@ -239,6 +253,7 @@ static struct ue *ue_for(const struct sockaddr_in *a)
     }
     if (!free_slot)
         free_slot = lru;
+    fc_sip_ipsec_free(free_slot->ims);
     memset(free_slot, 0, sizeof(*free_slot));
     free_slot->last_seen = g_clock;
     free_slot->used = true;
@@ -641,7 +656,8 @@ static void ul_transport_dnn(const uint8_t *p, size_t len, char *out,
     }
 }
 
-/* Answer a SIP REGISTER with 200 OK (no challenge). */
+/* Answer a SIP REGISTER: 200 OK (no challenge), or with --ims-ipsec the IMS
+ * AKA registrar, which also takes the UE's ESP packets. */
 static void sip_rx(struct ue *u, uint32_t psi, const uint8_t *ip, size_t len)
 {
     struct ims_udp_packet pkt;
@@ -650,22 +666,34 @@ static void sip_rx(struct ue *u, uint32_t psi, const uint8_t *ip, size_t len)
     size_t n;
     int olen;
 
-    if (ims_ip_parse_udp_ipv4(ip, len, &pkt) != 0 || pkt.dst_port != 5060)
-        return;
-    n = fc_sip_registrar_rx(&u->sip, g_ims_expires, u->idx,
-                            (const char *)pkt.payload, pkt.payload_len,
-                            mono_ms(), rsp, sizeof(rsp));
+    if (g_ims_ipsec) {
+        const uint8_t *k, *opc;
+        struct fc_sip_aka aka;
+
+        if (!u->supi[0] || (!u->ims && !(u->ims = fc_sip_ipsec_new(u->idx))))
+            return;
+        sub_keys(u->supi, &k, &opc);
+        aka = (struct fc_sip_aka){ &g_hss, u->supi, k, opc };
+        n = fc_sip_ipsec_rx(u->ims, &u->sip, &aka, g_ims_expires, ip, len, mono_ms(),
+                            out, sizeof(out));
+        olen = (int)n;
+    } else {
+        if (ims_ip_parse_udp_ipv4(ip, len, &pkt) != 0 || pkt.dst_port != 5060)
+            return;
+        n = fc_sip_registrar_rx(&u->sip, g_ims_expires, u->idx,
+                                (const char *)pkt.payload, pkt.payload_len,
+                                mono_ms(), rsp, sizeof(rsp));
+        olen = n ? ims_ip_build_udp_ipv4(out, sizeof(out), pkt.dst_ip, pkt.src_ip,
+                                         5060, pkt.src_port, (const uint8_t *)rsp, n)
+                 : 0;
+    }
     if (u->sip.last_binding) {
         u->ims_registered = !u->sip.last_dereg;
         note(u, u->sip.last_dereg ? "IMS de-registered" : "IMS registered");
     }
-    if (n == 0)
-        return;
-    olen = ims_ip_build_udp_ipv4(out, sizeof(out), pkt.dst_ip, pkt.src_ip,
-                                 5060, pkt.src_port, (const uint8_t *)rsp, n);
     if (olen > 0 &&
         send_pdu(u, UE_RLS_PDU_TYPE_DATA, psi, out, (size_t)olen))
-        fc_sip_ok_sent(&u->sip);
+        fc_sip_reply_sent(&u->sip);
 }
 
 static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
@@ -721,12 +749,14 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         unsigned idx = u->idx, ip_gen = u->ip_gen;
         bool forgotten = u->forgotten, muted = u->muted;
         struct fc_sip_stats sip = u->sip;
+        struct fc_sip_ipsec *ims = u->ims;
         uint64_t sti = u->sti;
         uint8_t ngksi = u->ngksi;
         bool ngksi_given = u->ngksi_given;
 
         memset(u, 0, sizeof(*u));
         u->sip = sip;
+        u->ims = ims;
         u->ngksi = ngksi;
         u->ngksi_given = ngksi_given;
         u->ue_ngksi = 7;            /* none named yet */
@@ -1347,6 +1377,8 @@ int main(int argc, char **argv)
         { "stats-file", required_argument, NULL, 's' },
         { "initial-seq", required_argument, NULL, 'n' },
         { "subscriber", required_argument, NULL, 'u' },
+        { "ims-ipsec", no_argument, NULL, 'I' },
+        { "ims-plain-200", no_argument, NULL, 'P' },
         { NULL, 0, NULL, 0 },
     };
     const char *addr = "127.0.0.1", *fifo = NULL;
@@ -1354,6 +1386,7 @@ int main(int argc, char **argv)
     struct sockaddr_in sa;
     struct sigaction act;
     uint64_t initial_seq = FC_SEQ_DEFAULT;
+    bool plain_200 = false;
 
     while ((opt = getopt_long(argc, argv, "a:p:q", longopts, NULL)) != -1) {
         if (opt == 'a')
@@ -1389,14 +1422,23 @@ int main(int argc, char **argv)
                         "32 hex digits each, each IMSI once, at most %d)\n", FC_SUBS_MAX);
                 return 2;
             }
+        } else if (opt == 'I') {
+            g_ims_ipsec = true;
+        } else if (opt == 'P') {
+            plain_200 = true;
         } else {
             fprintf(stderr,
                     "usage: %s [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]"
                     " [--ims-expires S] [--stats-file PATH]"
-                    " [--initial-seq N] [--subscriber IMSI:K:OPC]...\n",
+                    " [--initial-seq N] [--subscriber IMSI:K:OPC]..."
+                    " [--ims-ipsec | --ims-plain-200]\n",
                     argv[0]);
             return 2;
         }
+    }
+    if (g_ims_ipsec && plain_200) {
+        fprintf(stderr, "fake_core: --ims-ipsec and --ims-plain-200 exclude each other\n");
+        return 2;
     }
     fc_hss_init(&g_hss, initial_seq);
     memset(&sa, 0, sizeof(sa));

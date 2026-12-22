@@ -16,6 +16,9 @@ from fake_ctl import rmtree, short_tmpdir
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE_CORE = os.path.join(HERE, "..", "..", "tools", "bench", "fake_core")
+# fake_core links libcrypto: the Makefile builds it only where libcrypto is.
+NEEDS_CORE = unittest.skipUnless(os.access(FAKE_CORE, os.X_OK),
+                                 "tools/bench/fake_core is not built (it needs libcrypto)")
 
 
 class Core:
@@ -133,6 +136,7 @@ class CryptoTest(unittest.TestCase):
                          "451e8beca43b")
 
 
+@NEEDS_CORE
 class AuthTest(unittest.TestCase):
     """5G-AKA: one SEQ counter per subscriber (SQN = SEQ || IND, IND 0), a
     fresh RAND per challenge, resynchronisation on an AUTS."""
@@ -399,6 +403,7 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(fake_ue.seq_ind(ue.register()), (2, 0))
 
 
+@NEEDS_CORE
 class CommandTest(unittest.TestCase):
     def setUp(self):
         self.core = Core()
@@ -528,6 +533,7 @@ def _cpu(pid):
     return secs
 
 
+@NEEDS_CORE
 class NetworkTest(unittest.TestCase):
     """Commands against a UE that registered."""
 

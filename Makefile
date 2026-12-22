@@ -73,7 +73,7 @@ TESTS := ims_ip_test ue_plmn_test apn_context_test ue_rls_test mbim_ntb_test ue_
 TESTS += mbim_core_queues_test instance_test ctl_port_test ctl_cmd_test mono_wait_test
 TESTS += ue_ran_transport_test ue_engine_ran_test ue_mm_test ue_sm_test nas_dl_builder_test ue_forbidden_test ue_rrc_test
 TESTS += ims_secagree_test ue_sm_backoff_test ue_qos_test ims_levels_test ims_rearm_test ims_regevent_test ims_regevent_corpus_test ims_regevent_nonnull_test ims_regsub_test
-TESTS += fake_core_sip_test fake_core_suci_test fake_core_nas_auth_test
+TESTS += fake_core_suci_test fake_core_nas_auth_test
 TESTS += ue_usim_sqn_test usim_state_bridge_test
 TESTS += ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_flow_test
 TESTS += esp_test_peer_test ims_service_ipsec_test ims_ipsec_enable_test
@@ -178,7 +178,7 @@ endif
 # OpenSSL's EVP for IMS IPsec (HMAC, AES-GCM/CBC). macOS: Homebrew's openssl
 # keg, the one pjproject already links; Linux: libssl-dev.
 HAVE_LIBCRYPTO := $(shell $(PKG_CONFIG_CMD) --exists 'libcrypto >= 3.0' 2>/dev/null && echo 1 || echo 0)
-CRYPTO_TESTS := vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ims_ipsec_test ims_digest_test ue_usim_state_test usim_state_bridge_prod_test
+CRYPTO_TESTS := fake_core_sip_test vlte_crypto_test ims_ipsec_kdf_test ims_esp_test ims_ipsec_test ims_digest_test ue_usim_state_test usim_state_bridge_prod_test
 # Tests listed above that link the crypto facade too: the engine tests
 # through the USIM state module, the registration test through the IMS
 # digest.
@@ -425,10 +425,10 @@ endif
 
 # Golden tests of the Python tools (tools/vlte, vlte-voice, vlte-audio).
 PYTHON3 ?= python3
-# tests/tools/test_fake_core_cmds.py drives the bench's fake core.
-check-tools: tools/bench/fake_core
+# tests/tools/test_fake_core_cmds.py drives the bench's fake core, which
+# needs libcrypto (without it, those tests SKIP).
 ifeq ($(HAVE_LIBCRYPTO),1)
-check-tools: tests/virtuallte-usim-test virtuallte-usim
+check-tools: tools/bench/fake_core tests/virtuallte-usim-test virtuallte-usim
 endif
 check-tools:
 	@rd=$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_LOG_ROOT))} || exit 1; \
@@ -480,7 +480,9 @@ tests/ims_ipsec_test: tests/ims_ipsec_test.c tests/esp_test_peer.h src/ims_servi
 tests/ims_secagree_test: tests/ims_secagree_test.c src/ims_service/ims_secagree.c src/ims_service/ims_secagree.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/fake_core_sip_test: tests/fake_core_sip_test.c tools/bench/fake_core_sip.c tools/bench/fake_core_sip.h
+# fake_core's registrars, against a UE played with the daemon's modules.
+FAKE_CORE_SIP_SRC := tools/bench/fake_core_sip.c tools/bench/fake_core_hss.c tools/bench/fake_core_suci.c src/ims_service/ims_esp.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_secagree.c src/ims_service/ims_digest.c src/ims_service/ims_ip.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/common/log.c
+tests/fake_core_sip_test: tests/fake_core_sip_test.c $(FAKE_CORE_SIP_SRC) tools/bench/fake_core_sip.h tools/bench/fake_core_hss.h tests/esp_test_peer.h src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/fake_core_suci_test: tests/fake_core_suci_test.c tools/bench/fake_core_suci.c tools/bench/fake_core_suci.h src/ue_engine/ue_nas_security.c src/common/log.c
@@ -798,10 +800,12 @@ usb-qual: tools/usb-qual/iso_gate_dev tools/usb-qual/uac_loop_dev $(if $(filter 
 
 # --- Benchmark tools (not part of the product or of `make check`) -----------
 # fake_core: scripted loopback gNB/core/P-CSCF for tools/bench/vlte-bench.
-FAKE_CORE_SRC := tools/bench/fake_core.c tools/bench/fake_core_hss.c tools/bench/fake_core_sip.c tools/bench/fake_core_suci.c src/ue_engine/ue_rls.c src/ue_engine/ue_rrc.c src/ue_engine/ue_nas_security.c src/ims_service/ims_ip.c src/common/log.c
+# Its IMS registrar with IPsec (--ims-ipsec) frames ESP with the tests' ESP
+# peer (tests/esp_test_peer.h) on the crypto facade: libcrypto only.
+FAKE_CORE_SRC := tools/bench/fake_core.c tools/bench/fake_core_hss.c tools/bench/fake_core_sip.c tools/bench/fake_core_suci.c src/ue_engine/ue_rls.c src/ue_engine/ue_rrc.c src/ue_engine/ue_nas_security.c src/ims_service/ims_ip.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_secagree.c src/ims_service/ims_digest.c src/common/vlte_crypto.c src/common/log.c
 
-tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_service/ims_ip.h tools/bench/fake_core_hss.h tools/bench/fake_core_sip.h tools/bench/fake_core_suci.h)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(FAKE_CORE_SRC) -pthread
+tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_service/ims_ip.h src/ims_service/ims_esp.h src/ims_service/ims_ipsec_kdf.h src/ims_service/ims_secagree.h src/ims_service/ims_digest.h src/common/vlte_crypto.h tests/esp_test_peer.h tools/bench/fake_core_hss.h tools/bench/fake_core_sip.h tools/bench/fake_core_suci.h)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(FAKE_CORE_SRC) -pthread $(shell $(PKG_CONFIG_CMD) --libs libcrypto 2>/dev/null)
 
 .PHONY: bench-tools
 bench-tools: $(TARGET) tools/bench/fake_core
