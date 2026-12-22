@@ -14,7 +14,8 @@ lines (missed wake-ups); --backstop-ms sets [debug] backstop_ms.
 IMS refreshes: --ims-expires S makes fake_core grant that registration
 lifetime, so that every UE refreshes within the windows. After the run the
 bench checks, per UE, the refresh count against the refresh policy, the
-spacing of the refreshes, that every REGISTER got its 200, the IMS WARN lines
+spacing of the refreshes, that every REGISTER got its answer (a 200, or with
+registered-ipsec a 401 for the challenge leg), the IMS WARN lines
 of the logs and ims.registered at the end (exit 1 otherwise). Each instance
 has its own IMSI. The report gives the vlte-ims thread CPU, and with
 --historical (the --json of the same run without --ims-expires) the wakes and
@@ -41,6 +42,14 @@ Profiles:
   radio-on     radio on, no gNB answers (cell search)
   registered   radio on against tools/bench/fake_core: registered, internet
                PDU connected, IMS PDU up and IMS registered
+  registered-ipsec
+               registered, with [ims] ipsec = required against fake_core's
+               IMS AKA registrar with IPsec (fake_core --ims-ipsec): every
+               REGISTER and the IMS SIP over ESP. With --ims-plain-200,
+               fake_core's historical registrar instead (a plaintext 200 to
+               every REGISTER): the instances must never register, fail
+               their IPsec for unprotected-ok and back off; the run checks
+               exactly that (exit 1 otherwise)
   audio        mbim-acm-audio profile, radio off (attach it to stream)
 
 --attach imports every instance into this host's vhci_hcd (usbip as root:
@@ -48,8 +57,8 @@ Profiles:
 drivers (cdc_mbim, cdc_acm, snd-usb-audio, ModemManager...) poll
 it: the difference with an unattached run is the host's share.
 
-USIM state (S3-B5): the radio-on and registered profiles need each
-instance's USIM provisioned. Before the daemons start, the bench runs
+USIM state: the radio-on, registered and registered-ipsec profiles need
+each instance's USIM provisioned. Before the daemons start, the bench runs
 `vlte usim provision --new-usim IMSI --state-dir DIR confirm` for each
 instance (its IMSIs and K/OPc are generated for fake_core: the statement is
 true), into the state directory the instance will use, created first; a
@@ -59,13 +68,27 @@ once. Both are root's: `sudo -n` when not root on Linux; on macOS the bench
 never runs sudo and refuses when not root. fake_core restarts its SEQ at 1, below the
 durable state of a USIM registered by an earlier run: that USIM's first
 authentication is then a synchronisation failure, resolved by AUTS; the
-report counts them (nas_resync, from fake_core's stats file).
+report counts them (nas_resync, from fake_core's stats file). fake_core
+keeps one SEQ per subscriber for NAS and IMS: with registered-ipsec the IMS
+challenge follows the resynchronised counter.
+
+The USIM states the bench provisions persist and the bench never removes
+them (a registered state removed is its USIM lost, by design). Instance bK
+(K = 0 .. N-1) has IMSI imsi_for(K): 20801 then the MSIN 0123456789 + K on
+10 digits; its state is in the instance's state directory
+($XDG_STATE_HOME/virtuallte/bK when not root and XDG_STATE_HOME is set,
+else /var/lib/virtuallte/bK) and its entry in the host's USIM registry.
+`vlte -i bK status` shows it (sim.usim_state) while bK runs; a state no
+longer wanted is retired with the vlte usim verbs (docs/upgrade.md), never
+by deleting files.
 
 Examples (from the build tree):
   tools/bench/vlte-bench run --profile radio-on
   tools/bench/vlte-bench run --profile registered --instances 10 --json out.json
   tools/bench/vlte-bench run --profile audio --attach
   tools/bench/vlte-bench run --profile registered --instances 50 --cli-samples 10
+  tools/bench/vlte-bench run --profile registered-ipsec --instances 10 --ims-expires 120
+  tools/bench/vlte-bench run --profile registered-ipsec --ims-plain-200
   tools/bench/vlte-bench measure --pid 1234 --duration 30
 """
 
@@ -93,6 +116,10 @@ PAGE = os.sysconf("SC_PAGE_SIZE")
 SIM = dict(imsi="208010123456789", mnc_length=2,
            key="00112233445566778899aabbccddeeff",
            opc="63bfa50ee6523365ff14c1f45f88737d", mcc="208", mnc="01")
+
+
+# The profiles run against fake_core's registrar.
+REGISTERED = ("registered", "registered-ipsec")
 
 
 def imsi_for(k):
@@ -202,11 +229,14 @@ def refresh_bounds(interval_s, window_s, tol_s=REFRESH_TOL_S):
 
 
 def check_ims(stats, t0_ms, t1_ms, expires_s, cap_s, warn_lines, registered,
-              tol_s=REFRESH_TOL_S):
+              tol_s=REFRESH_TOL_S, ipsec=False):
     """The reasons (empty: all good) why the REGISTERs fake_core saw in
     [t0_ms, t1_ms] do not fit the refresh policy. stats is fake_core's
     stats file; warn_lines the daemons' log lines; registered the
-    status.ims.registered of every instance at the end of the window."""
+    status.ims.registered of every instance at the end of the window.
+    Every REGISTER must have had its answer, a 200 or a 401 (ok_sent +
+    challenges); with ipsec (registered-ipsec), every UE must have been
+    challenged and have sent ESP."""
     fails = []
     interval = refresh_interval(expires_s, cap_s)
     window = (t1_ms - t0_ms) / 1000.0
@@ -242,9 +272,13 @@ def check_ims(stats, t0_ms, t1_ms, expires_s, cap_s, warn_lines, registered,
             if not inside or t1_ms - inside[-1] > interval * 1000 + tol_ms:
                 fails.append("%s: last refresh more than %d s before the "
                              "window end" % (who, interval + tol_s))
-        if u["ok_sent"] != u["registers"]:
-            fails.append("%s: ok_sent %d != registers %d" % (
-                who, u["ok_sent"], u["registers"]))
+        challenges = u.get("challenges", 0)
+        if u["ok_sent"] + challenges != u["registers"]:
+            fails.append("%s: ok_sent %d + challenges %d != registers %d" % (
+                who, u["ok_sent"], challenges, u["registers"]))
+        if ipsec and (challenges < 1 or u.get("esp_in", 0) < 1):
+            fails.append("%s: registered without IPsec (challenges %d, esp_in %d)"
+                         % (who, challenges, u.get("esp_in", 0)))
     for line in warn_lines:
         if WARN_RE.search(line):
             fails.append("WARN: %s" % line)
@@ -255,7 +289,7 @@ def check_ims(stats, t0_ms, t1_ms, expires_s, cap_s, warn_lines, registered,
 
 
 def ims_meta(ims_stats, t0_ms, t1_ms, expires_s, cap_s, warn_lines,
-             registered):
+             registered, ipsec=False):
     """The IMS part of a run's meta: the check, the refreshes inside the
     windows, the measured time and fake_core's raw stats (None when it
     wrote none), kept with the run so that a failure can be read later."""
@@ -264,7 +298,7 @@ def ims_meta(ims_stats, t0_ms, t1_ms, expires_s, cap_s, warn_lines,
         fails = ["fake_core wrote no stats file"]
     else:
         fails = check_ims(ims_stats, t0_ms, t1_ms, expires_s, cap_s,
-                          warn_lines, registered)
+                          warn_lines, registered, ipsec=ipsec)
         m["ims_refreshes"] = sum(
             sum(1 for t in u["refresh_ms"] if t0_ms <= t <= t1_ms)
             for u in ims_stats["ues"])
@@ -272,6 +306,38 @@ def ims_meta(ims_stats, t0_ms, t1_ms, expires_s, cap_s, warn_lines,
     m["ims_check"] = {"ok": not fails, "failures": fails,
                       "interval_s": refresh_interval(expires_s, cap_s)}
     return m
+
+
+def check_never_registered(stats, ims_status):
+    """The reasons (empty: all good) why a registered-ipsec run against the
+    plain registrar (--ims-plain-200) is not the fail-closed one: every
+    instance (ims_status: its `ims status` at the end) unregistered, its
+    IPsec failed for unprotected-ok, its next attempt backed off; fake_core
+    (stats) challenged nobody, and every UE retried with a new Call-ID
+    before backing off."""
+    if stats is None:
+        return ["fake_core wrote no stats file"]
+    fails = []
+    ues = stats.get("ues", [])
+    if len(ues) != len(ims_status):
+        fails.append("fake_core saw %d UEs for %d instances" % (len(ues), len(ims_status)))
+    for i, st in enumerate(ims_status):
+        ip = st.get("ipsec", {})
+        if st.get("registered") is not False:
+            fails.append("instance b%d: ims registered against the plain registrar" % i)
+        if (ip.get("state"), ip.get("reason")) != ("failed", "unprotected-ok"):
+            fails.append("instance b%d: ipsec %s (%s), expected failed (unprotected-ok)"
+                         % (i, ip.get("state"), ip.get("reason")))
+        if not st.get("next_attempt_in_ms", 0) > 0:
+            fails.append("instance b%d: no backoff (no next attempt pending)" % i)
+    for u in ues:
+        who = u.get("imsi", "?")
+        if u.get("challenges", 0):
+            fails.append("%s: %d 401 from the plain registrar" % (who, u["challenges"]))
+        if u["initial"] < 2:
+            fails.append("%s: %d REGISTER, expected a retry with a new Call-ID"
+                         % (who, u["initial"]))
+    return fails
 
 
 def refresh_cost(refresh_run, historical_run):
@@ -535,7 +601,7 @@ gnb_address=127.0.0.1
 gnb_port={gnb}
 [ims]
 enabled={ims}
-[sms]
+{ipsec}[sms]
 enabled=true
 transport=ims
 [voice]
@@ -552,9 +618,25 @@ auto_attach=false
 level={log}
 {debug}""".format(debug="" if backstop_ms is None else
                  "[debug]\nbackstop_ms=%d\n" % backstop_ms,gnb=gnb_port, port=usbip_port, usb=usb_profile, log=loglevel,
-           ims="true" if prof == "registered" else "false",
-           voice="true" if prof == "registered" else "false",
+           ims="true" if prof in REGISTERED else "false",
+           ipsec="ipsec=required\n" if prof == "registered-ipsec" else "",
+           voice="true" if prof in REGISTERED else "false",
            **dict(SIM, imsi=imsi_for(index))))
+
+
+def core_argv(a, gnb_port, stats_path):
+    """fake_core's command line: its historical registrar for registered,
+    the IMS AKA one with IPsec (--ims-ipsec) for registered-ipsec, the
+    historical one by name (--ims-plain-200) for registered-ipsec
+    --ims-plain-200."""
+    argv = [a.fake_core, "-q", "-p", str(gnb_port), "--stats-file", stats_path]
+    if a.core_cmd:
+        argv += ["--cmd-fifo", a.core_cmd]
+    if a.ims_expires:
+        argv += ["--ims-expires", str(a.ims_expires)]
+    if a.profile == "registered-ipsec":
+        argv.append("--ims-plain-200" if a.ims_plain_200 else "--ims-ipsec")
+    return argv
 
 
 def as_root(argv):
@@ -661,6 +743,15 @@ def is_registered(st):
             st.get("ims", {}).get("registered") is True)
 
 
+def is_failed_closed(st, ims):
+    """--ims-plain-200: registered with data, IMS not registered and its
+    IPsec failed (st: `status`, ims: `ims status`)."""
+    return (st.get("registration", {}).get("state") == "registered" and
+            st.get("data", {}).get("state") == "active" and
+            st.get("ims", {}).get("registered") is False and
+            ims.get("ipsec", {}).get("state") == "failed")
+
+
 class Fleet:
     def __init__(self, args):
         self.args = args
@@ -681,14 +772,10 @@ class Fleet:
         a = self.args
         n = a.instances
         gnb_port = free_ports(1, socket.SOCK_DGRAM)[0]
-        if a.profile == "registered":
+        if a.profile in REGISTERED:
             self.stats_path = os.path.join(self.tmp, "fake-core-stats.json")
-            self.core = subprocess.Popen(
-                [a.fake_core, "-q", "-p", str(gnb_port), "--stats-file",
-                 self.stats_path] +
-                (["--cmd-fifo", a.core_cmd] if a.core_cmd else []) +
-                (["--ims-expires", str(a.ims_expires)] if a.ims_expires else []),
-                stdout=subprocess.DEVNULL)
+            self.core = subprocess.Popen(core_argv(a, gnb_port, self.stats_path),
+                                         stdout=subprocess.DEVNULL)
         else:
             # Nobody answers, but the heartbeats are received (no ICMP
             # port unreachable back to the UE).
@@ -700,7 +787,7 @@ class Fleet:
             confs.append(os.path.join(self.tmp, "b%d.conf" % i))
             write_conf(confs[i], a.profile, self.usbip_ports[i], gnb_port,
                        a.log_level, a.backstop_ms, index=i)
-        if a.profile in ("radio-on", "registered"):
+        if a.profile == "radio-on" or a.profile in REGISTERED:
             self.usim = prepare_usims(a.cli, confs)
         self.spawned = []
         for i in range(n):
@@ -722,7 +809,7 @@ class Fleet:
                 self.attached.append(p)
         self.attach_s = time.monotonic() - t_attach
         t0 = time.monotonic()
-        if a.profile in ("radio-on", "registered"):
+        if a.profile == "radio-on" or a.profile in REGISTERED:
             # To every instance before reading any reply: they start
             # together, not one control round trip apart.
             rids = [c.send("radio on") for c in self.ctls]
@@ -731,7 +818,7 @@ class Fleet:
                 if not r.get("ok"):
                     raise RuntimeError("radio on: %s" % r)
         self.registered_s = []
-        if a.profile == "registered":
+        if a.profile in REGISTERED:
             cpu0, err0 = proc_cpu_s(self.core.pid), udp_rcvbuf_errors()
             self.bring_up(t0, 30 + n)
             self.core_cpu_pct = round((proc_cpu_s(self.core.pid) - cpu0) /
@@ -744,7 +831,10 @@ class Fleet:
         accepted, then it is watched until registered + data + IMS. Every
         pass sends its requests to all pending instances before reading
         any reply, so a pass costs about one round trip, not one per
-        instance. Records each instance's time from radio on."""
+        instance. Records each instance's time from radio on. With
+        --ims-plain-200 the state watched for is registered + data with
+        the IMS IPsec failed and IMS not registered (is_failed_closed)."""
+        c2 = self.args.ims_plain_200
         n = len(self.ctls)
         connected, done = [False] * n, [None] * n
         self.spawn_reg = [None] * n
@@ -760,14 +850,16 @@ class Fleet:
             for i in pending:
                 c = self.ctls[i]
                 sent[i] = (None if connected[i] else c.send("data connect"),
-                           c.send("status"))
+                           c.send("status"), c.send("ims status") if c2 else None)
             for i in pending:
                 c = self.ctls[i]
-                dc, st = sent[i]
+                dc, st, ims = sent[i]
                 if dc is not None:
                     connected[i] = bool(c.recv(dc).get("ok"))
                 st = c.recv(st)["result"]
-                if connected[i] and is_registered(st):
+                ims = c.recv(ims).get("result", {}) if c2 else None
+                if connected[i] and (is_failed_closed(st, ims) if c2 else
+                                     is_registered(st)):
                     done[i] = t_pass - t0
                     self.spawn_reg[i] = t_pass - self.spawned[i]
             time.sleep(self.args.poll_ms / 1000)
@@ -779,14 +871,21 @@ class Fleet:
         return True
 
     def check_alive(self):
-        """After the windows: every daemon still runs and, for registered,
-        is still registered (else the numbers describe another state)."""
+        """After the windows: every daemon still runs and, for the
+        registered profiles, is still registered (with --ims-plain-200:
+        still not IMS registered), else the numbers describe another
+        state."""
         for p in self.procs:
             if p.poll() is not None:
                 raise RuntimeError("daemon %d exited (%s)" % (p.pid,
                                                              p.returncode))
         self.check_core()
-        if self.args.profile == "registered":
+        if self.args.ims_plain_200:
+            for i, c in enumerate(self.ctls):
+                if c.req("status")["result"].get("ims", {}).get("registered") is not False:
+                    raise RuntimeError("instance b%d registered IMS against the "
+                                       "plain registrar" % i)
+        elif self.args.profile in REGISTERED:
             for i, c in enumerate(self.ctls):
                 if not registered(c):
                     raise RuntimeError("instance b%d left the registered "
@@ -991,7 +1090,11 @@ def print_report(meta, s):
             c["cpu_ms_per_refresh"], c["refreshes"]))
     for reason in meta.get("ims_check", {}).get("failures", []):
         print("IMS CHECK FAILED: %s" % reason)
-    if meta.get("ims_check", {}).get("ok"):
+    if meta.get("ims_check", {}).get("plain_200"):
+        if meta["ims_check"]["ok"]:
+            print("%-26s ok (never registered, unprotected-ok, backed off)"
+                  % "IMS plain-200 check")
+    elif meta.get("ims_check", {}).get("ok"):
         print("%-26s ok (expires %s s, interval %s s)" % (
             "IMS refresh check", meta["ims_expires"],
             meta["ims_check"]["interval_s"]))
@@ -1033,7 +1136,7 @@ def cmd_run(a):
     meta["backstop_ms"] = 1000 if a.backstop_ms is None else a.backstop_ms
     meta["ims_expires"] = a.ims_expires
     meta["ims_cap_s"] = None     # the bench never sets [ims] max_refresh_interval_s
-    t0_ms = t1_ms = ims_registered = None
+    t0_ms = t1_ms = ims_registered = ims_status = None
     meta["daemon"] = daemon_version(a.daemon)
     try:
         fleet.start()
@@ -1064,6 +1167,9 @@ def cmd_run(a):
             ims_registered = [
                 c.recv(r)["result"].get("ims", {}).get("registered") is True
                 for c, r in zip(fleet.ctls, rids)]
+        if a.ims_plain_200:
+            rids = [c.send("ims status") for c in fleet.ctls]
+            ims_status = [c.recv(r).get("result", {}) for c, r in zip(fleet.ctls, rids)]
         fleet.check_alive()
         # Latency after the windows: the probes are wake-ups themselves. A
         # random gap, so the probes do not phase-lock with a periodic tick.
@@ -1096,7 +1202,7 @@ def cmd_run(a):
     if a.ims_expires:
         meta.update(ims_meta(fleet.ims_stats, t0_ms, t1_ms, a.ims_expires,
                              meta["ims_cap_s"], fleet.warn_lines,
-                             ims_registered))
+                             ims_registered, ipsec=a.profile == "registered-ipsec"))
         ims_failed = not meta["ims_check"]["ok"]
         if a.historical:
             with open(a.historical) as f:
@@ -1106,6 +1212,12 @@ def cmd_run(a):
                     {"meta": meta, "summary": s}, hist)
             except (ValueError, KeyError) as e:
                 print("vlte-bench: no refresh cost: %s" % e, file=sys.stderr)
+    if a.ims_plain_200:
+        fails = check_never_registered(fleet.ims_stats, ims_status)
+        meta["ims_stats"] = fleet.ims_stats
+        meta["ims_status"] = ims_status
+        meta["ims_check"] = {"ok": not fails, "failures": fails, "plain_200": True}
+        ims_failed = bool(fails)
     print_report(meta, s)
     if a.json:
         with open(a.json, "w") as f:
@@ -1144,7 +1256,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="start instances in a profile and measure")
     r.add_argument("--profile", required=True,
-                   choices=["radio-off", "radio-on", "registered", "audio"])
+                   choices=["radio-off", "radio-on", "registered", "registered-ipsec",
+                            "audio"])
     r.add_argument("--instances", type=int, default=1)
     r.add_argument("--warmup", type=float, default=10)
     r.add_argument("--duration", type=float, default=30)
@@ -1157,7 +1270,7 @@ def main():
     r.add_argument("--core-cmd", metavar="FIFO",
                    help="command FIFO of fake_core (its --cmd-fifo), to "
                         "script network faults during the run; registered "
-                        "profile only")
+                        "profiles only")
     r.add_argument("--rtt-samples", type=int, default=50,
                    help="control-socket status requests per probed "
                         "instance (4 probed, spread over the fleet)")
@@ -1172,10 +1285,15 @@ def main():
                         "the daemon's, 1000; 0 = off)")
     r.add_argument("--ims-expires", type=int, metavar="S",
                    help="IMS registration lifetime fake_core grants, 1..600000 "
-                        "seconds (registered profile): the UEs refresh within "
+                        "seconds (registered profiles): the UEs refresh within "
                         "the windows, and the run checks the refresh count and "
                         "spacing, the REGISTER outcomes and the registered "
                         "flags (exit 1 on a failure)")
+    r.add_argument("--ims-plain-200", action="store_true",
+                   help="registered-ipsec against fake_core's plain registrar (a "
+                        "plaintext 200 to every REGISTER): the run checks that no "
+                        "instance registers, that each fails its IPsec for "
+                        "unprotected-ok and backs off (exit 1 otherwise)")
     r.add_argument("--historical", metavar="JSON",
                    help="--json of a run at the same instances and backstop "
                         "without --ims-expires: adds the cost per IMS refresh")
@@ -1193,8 +1311,13 @@ def main():
     if a.cmd == "run" and a.ims_expires is not None:
         if not 1 <= a.ims_expires <= 600000:
             ap.error("--ims-expires: 1..600000")
-        if a.profile != "registered":
-            ap.error("--ims-expires needs --profile registered")
+        if a.profile not in REGISTERED:
+            ap.error("--ims-expires needs --profile registered or registered-ipsec")
+    if a.cmd == "run" and a.ims_plain_200:
+        if a.profile != "registered-ipsec":
+            ap.error("--ims-plain-200 needs --profile registered-ipsec")
+        if a.ims_expires is not None:
+            ap.error("--ims-plain-200 never registers: no --ims-expires")
     if a.cmd == "run" and a.historical and a.ims_expires is None:
         ap.error("--historical needs --ims-expires (the refresh run)")
     if a.cmd == "run" and a.attach:

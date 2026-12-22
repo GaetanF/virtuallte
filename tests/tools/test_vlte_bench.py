@@ -140,13 +140,15 @@ class WindowTest(unittest.TestCase):
 
 
 def ue(imsi="208010123456789", refresh_s=(), registers=None, ok_sent=None,
-       base=1000.0):
-    """One fake_core UE entry; refresh_s are seconds on the bench clock."""
+       base=1000.0, challenges=0, esp_in=0, esp_out=0):
+    """One fake_core UE entry; refresh_s are seconds on the bench clock.
+    With challenges, that many more REGISTERs (the legs answering them)."""
     r = [int(t * 1000) for t in refresh_s]
-    n = 1 + len(r) if registers is None else registers
+    n = 1 + len(r) + challenges if registers is None else registers
     return {"imsi": imsi, "registers": n, "initial": 1,
             "refreshes": len(r), "deregisters": 0,
-            "ok_sent": n if ok_sent is None else ok_sent,
+            "ok_sent": n - challenges if ok_sent is None else ok_sent,
+            "challenges": challenges, "esp_in": esp_in, "esp_out": esp_out,
             "first_ms": int(base * 1000), "last_ms": r[-1] if r else
             int(base * 1000), "refresh_ms": r}
 
@@ -156,9 +158,9 @@ def ims_stats(*ues, expires=120):
 
 
 def check(stats, t0=1000.0, t1=1600.0, expires=120, cap=None, warn=(),
-          registered=(True,)):
+          registered=(True,), ipsec=False):
     return bench.check_ims(stats, int(t0 * 1000), int(t1 * 1000), expires,
-                           cap, list(warn), list(registered))
+                           cap, list(warn), list(registered), ipsec=ipsec)
 
 
 class RefreshPolicyTest(unittest.TestCase):
@@ -220,6 +222,27 @@ class CheckImsTest(unittest.TestCase):
         s = ims_stats(ue(), expires=600000)
         self.assertEqual(check(s, expires=600000), [])
 
+    def test_challenges_are_answers(self):
+        """With IMS AKA, a REGISTER gets a 200 or a 401: the 401s count as
+        answers, and the legs answering them are no refreshes."""
+        u = ue(refresh_s=self.GOOD, challenges=1, esp_in=11, esp_out=11)
+        self.assertEqual(check(ims_stats(u), ipsec=True), [])
+        self.assertEqual(check(ims_stats(u)), [])
+
+    def test_flags_unanswered_with_challenges(self):
+        u = ue(refresh_s=self.GOOD, challenges=1, esp_in=11, esp_out=11)
+        u["registers"] += 1                 # one REGISTER got a 403
+        out = check(ims_stats(u), ipsec=True)
+        self.assertTrue(any("ok_sent" in m for m in out), out)
+
+    def test_ipsec_run_flags_unprotected_registration(self):
+        """A registered-ipsec run whose UE got no 401 or no ESP registered
+        some other way: flagged."""
+        for u in (ue(refresh_s=self.GOOD, esp_in=11, esp_out=11),
+                  ue(refresh_s=self.GOOD, challenges=1)):
+            out = check(ims_stats(u), ipsec=True)
+            self.assertTrue(any("IPsec" in m for m in out), out)
+
     def test_truncated_log_is_reported(self):
         u = ue(refresh_s=self.GOOD)
         u["refreshes"] = 70
@@ -265,6 +288,171 @@ class ArgsTest(unittest.TestCase):
                            "/nonexistent.json")
         self.assertEqual(r.returncode, 2)
         self.assertIn("--historical needs --ims-expires", r.stderr)
+
+
+class RegisteredIpsecProfileTest(unittest.TestCase):
+    def conf(self, prof):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "b.conf")
+            bench.write_conf(path, prof, 1000, 2000, "warn", index=1)
+            with open(path) as f:
+                return f.read()
+
+    def test_bench_profile_registered_ipsec_conf(self):
+        text = self.conf("registered-ipsec")
+        ims = re.search(r"^\[ims\]\n((?:[^\[].*\n)*)", text, re.M).group(1)
+        self.assertIn("enabled=true\n", ims)
+        self.assertIn("ipsec=required\n", ims)
+        self.assertIn("[voice]\nenabled=true", text)
+        self.assertIn("imsi=%s\n" % bench.imsi_for(1), text)
+        # The historical profile is unchanged: no ipsec key at all.
+        self.assertNotIn("ipsec", self.conf("registered"))
+
+    def test_core_argv_per_registrar(self):
+        def argv(prof, plain=False, expires=None):
+            a = types.SimpleNamespace(profile=prof, fake_core="fc", core_cmd=None,
+                                      ims_expires=expires, ims_plain_200=plain)
+            return bench.core_argv(a, 4997, "/s.json")
+        self.assertEqual(argv("registered"),
+                         ["fc", "-q", "-p", "4997", "--stats-file", "/s.json"])
+        self.assertEqual(argv("registered-ipsec", expires=20)[-3:],
+                         ["--ims-expires", "20", "--ims-ipsec"])
+        self.assertIn("--ims-plain-200", argv("registered-ipsec", plain=True))
+        self.assertNotIn("--ims-ipsec", argv("registered-ipsec", plain=True))
+
+    def test_plain_200_needs_registered_ipsec(self):
+        r = ArgsTest.run_bench(self, "--profile", "registered", "--ims-plain-200")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--ims-plain-200 needs --profile registered-ipsec", r.stderr)
+        r = ArgsTest.run_bench(self, "--profile", "registered-ipsec", "--ims-plain-200",
+                               "--ims-expires", "20")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--ims-plain-200 never registers", r.stderr)
+
+
+def ims_status(registered=False, state="failed", reason="unprotected-ok",
+               next_ms=37817):
+    st = {"enabled": True, "pdu_active": True, "registered": registered,
+          "ipsec": {"mode": "required", "state": state, "reason": reason,
+                    "n_sets": 0}}
+    if next_ms is not None:
+        st["next_attempt_in_ms"] = next_ms
+    return st
+
+
+class NeverRegisteredCheckTest(unittest.TestCase):
+    """The C2 run: required against the plain registrar."""
+
+    def c2ue(self, registers=2):
+        return dict(ue(registers=registers, ok_sent=registers), initial=registers)
+
+    def test_clean_c2_passes(self):
+        self.assertEqual(bench.check_never_registered(
+            ims_stats(self.c2ue(), self.c2ue(3)), [ims_status(), ims_status()]), [])
+
+    def test_flags_registered(self):
+        out = bench.check_never_registered(ims_stats(self.c2ue()),
+                                           [ims_status(registered=True)])
+        self.assertTrue(any("registered" in m for m in out), out)
+
+    def test_flags_other_reason_or_state(self):
+        for st in (ims_status(reason="no-server"), ims_status(state="established")):
+            out = bench.check_never_registered(ims_stats(self.c2ue()), [st])
+            self.assertTrue(any("unprotected-ok" in m for m in out), out)
+
+    def test_flags_no_backoff(self):
+        out = bench.check_never_registered(ims_stats(self.c2ue()),
+                                           [ims_status(next_ms=None)])
+        self.assertTrue(any("backoff" in m for m in out), out)
+
+    def test_flags_challenge_or_single_register(self):
+        u = self.c2ue()
+        u["challenges"] = 1
+        out = bench.check_never_registered(ims_stats(u), [ims_status()])
+        self.assertTrue(any("401" in m for m in out), out)
+        out = bench.check_never_registered(ims_stats(self.c2ue(1)), [ims_status()])
+        self.assertTrue(any("new Call-ID" in m for m in out), out)
+
+
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+LIVE_BINS = [os.path.join(ROOT, p) for p in ("tests/virtuallte-test", "tests/virtuallte-usim-test",
+                                             "tools/bench/fake_core", "tools/vlte")]
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the bench reads /proc (Linux)")
+@unittest.skipUnless(all(os.access(p, os.X_OK) for p in LIVE_BINS),
+                     "needs tests/virtuallte-test, tests/virtuallte-usim-test and "
+                     "tools/bench/fake_core built")
+class RegisteredIpsecLiveTest(unittest.TestCase):
+    """Real daemons against fake_core, as the bench runs them, on USIM states
+    in a scratch registry: the test admin (VLTE_USIM_ADMIN, the USIM path
+    seam of the test daemon) and the bench's root calls run as the user
+    (as_root patched), so nothing outside the scratch directory is written."""
+
+    def run_live(self, *extra):
+        d = tempfile.mkdtemp(prefix="vlte-bench-live-")
+        self.addCleanup(shutil.rmtree, d, True)
+        for sub in ("usim", "xdg"):
+            os.mkdir(os.path.join(d, sub), 0o700)
+        out = os.path.join(d, "run.json")
+        argv = ["vlte-bench", "run", "--profile", "registered-ipsec", "--instances", "2",
+                "--warmup", "1", "--repeat", "1", "--rtt-samples", "2", "--cli-samples", "1",
+                "--daemon", LIVE_BINS[0], "--fake-core", LIVE_BINS[2], "--cli", LIVE_BINS[3],
+                "--json", out] + list(extra)
+        env = {"VLTE_USIM_ADMIN": LIVE_BINS[1], "VLTE_USIM_TEST_ROOT": os.path.join(d, "usim"),
+               "XDG_STATE_HOME": os.path.join(d, "xdg"), "TMPDIR": d}
+        import contextlib
+        import io
+        buf = io.StringIO()
+        old_term = signal_getsig()
+        try:
+            with mock.patch.object(bench.sys, "argv", argv), \
+                    mock.patch.object(bench, "as_root", lambda a: list(a)), \
+                    mock.patch.dict(os.environ, env), \
+                    mock.patch.object(bench.tempfile, "tempdir", d), \
+                    contextlib.redirect_stdout(buf):
+                rc = bench.main()
+        finally:
+            signal_restore(old_term)
+        with open(out) as f:
+            meta = json.load(f)["meta"]
+        return rc, meta, buf.getvalue()
+
+    def test_bench_registered_ipsec_registers(self):
+        rc, meta, report = self.run_live("--duration", "25", "--ims-expires", "20")
+        self.assertEqual(meta["ims_check"]["failures"], [], report)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(meta["usim"]["provisioned"], 2)
+        ues = meta["ims_stats"]["ues"]
+        self.assertEqual(len(ues), 2)
+        for u in ues:
+            self.assertGreaterEqual(u["challenges"], 1, u)
+            self.assertGreaterEqual(u["esp_in"], u["ok_sent"], u)
+            self.assertGreaterEqual(u["refreshes"], 1, u)
+
+    def test_bench_required_against_plain_registrar_never_registers(self):
+        rc, meta, report = self.run_live("--duration", "3", "--ims-plain-200")
+        self.assertEqual(meta["ims_check"]["failures"], [], report)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(len(meta["ims_status"]), 2)
+        for st in meta["ims_status"]:
+            self.assertIs(st["registered"], False)
+            self.assertEqual((st["ipsec"]["state"], st["ipsec"]["reason"]),
+                             ("failed", "unprotected-ok"))
+            self.assertGreater(st["next_attempt_in_ms"], 0)
+        for u in meta["ims_stats"]["ues"]:
+            self.assertEqual(u["challenges"], 0)
+            self.assertGreaterEqual(u["initial"], 2)
+
+
+def signal_getsig():
+    import signal
+    return signal.getsignal(signal.SIGTERM)
+
+
+def signal_restore(h):
+    import signal
+    signal.signal(signal.SIGTERM, h)
 
 
 class WarnRegexTest(unittest.TestCase):
@@ -354,7 +542,8 @@ class ProductionPathsTest(unittest.TestCase):
 
     def test_bench_uses_production_paths(self):
         with tempfile.TemporaryDirectory() as d:
-            for prof in ("radio-off", "radio-on", "registered", "audio"):
+            for prof in ("radio-off", "radio-on", "registered", "registered-ipsec",
+                         "audio"):
                 path = os.path.join(d, prof + ".conf")
                 bench.write_conf(path, prof, 1000, 2000, "warn", index=1)
                 with open(path) as f:
