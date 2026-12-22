@@ -341,36 +341,36 @@ def ims_status(registered=False, state="failed", reason="unprotected-ok",
 
 
 class NeverRegisteredCheckTest(unittest.TestCase):
-    """The C2 run: required against the plain registrar."""
+    """--ims-plain-200: required against the plain registrar."""
 
-    def c2ue(self, registers=2):
+    def plain_ue(self, registers=2):
         return dict(ue(registers=registers, ok_sent=registers), initial=registers)
 
-    def test_clean_c2_passes(self):
+    def test_clean_plain_200_run_passes(self):
         self.assertEqual(bench.check_never_registered(
-            ims_stats(self.c2ue(), self.c2ue(3)), [ims_status(), ims_status()]), [])
+            ims_stats(self.plain_ue(), self.plain_ue(3)), [ims_status(), ims_status()]), [])
 
     def test_flags_registered(self):
-        out = bench.check_never_registered(ims_stats(self.c2ue()),
+        out = bench.check_never_registered(ims_stats(self.plain_ue()),
                                            [ims_status(registered=True)])
         self.assertTrue(any("registered" in m for m in out), out)
 
     def test_flags_other_reason_or_state(self):
         for st in (ims_status(reason="no-server"), ims_status(state="established")):
-            out = bench.check_never_registered(ims_stats(self.c2ue()), [st])
+            out = bench.check_never_registered(ims_stats(self.plain_ue()), [st])
             self.assertTrue(any("unprotected-ok" in m for m in out), out)
 
     def test_flags_no_backoff(self):
-        out = bench.check_never_registered(ims_stats(self.c2ue()),
+        out = bench.check_never_registered(ims_stats(self.plain_ue()),
                                            [ims_status(next_ms=None)])
         self.assertTrue(any("backoff" in m for m in out), out)
 
     def test_flags_challenge_or_single_register(self):
-        u = self.c2ue()
+        u = self.plain_ue()
         u["challenges"] = 1
         out = bench.check_never_registered(ims_stats(u), [ims_status()])
         self.assertTrue(any("401" in m for m in out), out)
-        out = bench.check_never_registered(ims_stats(self.c2ue(1)), [ims_status()])
+        out = bench.check_never_registered(ims_stats(self.plain_ue(1)), [ims_status()])
         self.assertTrue(any("new Call-ID" in m for m in out), out)
 
 

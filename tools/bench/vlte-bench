@@ -834,7 +834,7 @@ class Fleet:
         instance. Records each instance's time from radio on. With
         --ims-plain-200 the state watched for is registered + data with
         the IMS IPsec failed and IMS not registered (is_failed_closed)."""
-        c2 = self.args.ims_plain_200
+        plain = self.args.ims_plain_200
         n = len(self.ctls)
         connected, done = [False] * n, [None] * n
         self.spawn_reg = [None] * n
@@ -850,15 +850,15 @@ class Fleet:
             for i in pending:
                 c = self.ctls[i]
                 sent[i] = (None if connected[i] else c.send("data connect"),
-                           c.send("status"), c.send("ims status") if c2 else None)
+                           c.send("status"), c.send("ims status") if plain else None)
             for i in pending:
                 c = self.ctls[i]
                 dc, st, ims = sent[i]
                 if dc is not None:
                     connected[i] = bool(c.recv(dc).get("ok"))
                 st = c.recv(st)["result"]
-                ims = c.recv(ims).get("result", {}) if c2 else None
-                if connected[i] and (is_failed_closed(st, ims) if c2 else
+                ims = c.recv(ims).get("result", {}) if plain else None
+                if connected[i] and (is_failed_closed(st, ims) if plain else
                                      is_registered(st)):
                     done[i] = t_pass - t0
                     self.spawn_reg[i] = t_pass - self.spawned[i]
