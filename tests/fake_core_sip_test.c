@@ -555,6 +555,30 @@ static uint64_t ue_seq(const struct reg_rig *r)
     return v >> 5;
 }
 
+/* A port parameter (";port-c=", ";port-s=") of a Security-Server value. */
+static unsigned sec_port(const char *server, const char *name)
+{
+    char key[16];
+    const char *p;
+
+    snprintf(key, sizeof(key), ";%s=", name);
+    p = strstr(server, key);
+    return p ? (unsigned)atoi(p + strlen(key)) : 0;
+}
+
+/* The Authorization a, its response given trailing junk. */
+static void junk_after_response(char *a, size_t cap)
+{
+    char *p = strstr(a, "\", algorithm=");
+    char tail[1024];
+
+    CHECK(p != NULL);
+    if (!p)
+        return;
+    snprintf(tail, sizeof(tail), "%s", p);
+    snprintf(p, cap - (size_t)(p - a), "00%s", tail);
+}
+
 /* Initial registration over IPsec on offer 0: plaintext REGISTER, 401,
  * protected REGISTER on the new set, 200. */
 static bool ue_registers(struct reg_rig *r)
@@ -679,6 +703,24 @@ static void test_fc_protected_register_ok(void)
         CHECK(status_of(w.text) == 403 && w.st.ok_sent == 0);
         rig_free(&w);
     }
+    /* The right response with trailing junk: refused. */
+    {
+        struct reg_rig w;
+
+        rig_init(&w, 1);
+        w.ue.cseq = 1;
+        ue_register(&w, 0, NULL, "", 3600, req, sizeof(req));
+        to_registrar(&w, -1, req);
+        CHECK(ue_take_401(&w, 0));
+        w.ue.cur = 0;
+        w.ue.cseq++;
+        ue_auth(&w, NULL, auth, sizeof(auth));
+        junk_after_response(auth, sizeof(auth));
+        ue_register(&w, 0, w.ue.server, auth, 3600, req, sizeof(req));
+        to_registrar(&w, 0, req);
+        CHECK(status_of(w.text) == 403 && w.st.ok_sent == 0);
+        rig_free(&w);
+    }
     /* A wrong Security-Verify on the set: refused. */
     {
         struct reg_rig w;
@@ -703,7 +745,7 @@ static void test_fc_protected_register_ok(void)
 static void test_fc_refresh_on_sa(void)
 {
     struct reg_rig r;
-    char req[4096], auth[1024];
+    char req[4096], auth[1024], first[512];
     uint64_t seq;
 
     rig_init(&r, 1);
@@ -734,11 +776,18 @@ static void test_fc_refresh_on_sa(void)
     /* A re-authentication: a REGISTER on the set without its nonce is
      * challenged there, the new set beside the old, the 200 on the new. */
     r.ue.cseq++;
+    snprintf(first, sizeof(first), "%s", r.ue.server);
     ue_register(&r, 1, r.ue.server, "", 3600, req, sizeof(req));
     to_registrar(&r, 0, req);
     CHECK(status_of(r.text) == 401 && r.esp_set == 0);
     CHECK(ue_take_401(&r, 1) && r.ue.fresh && ue_seq(&r) == seq);
     CHECK(fc_sip_ipsec_sets(r.x) == 2);
+    /* The P-CSCF's protected server port stays, its client port changes
+     * (TS 33.203 §7.4.0, 33203.txt:1551). */
+    CHECK(sec_port(first, "port-s") != 0 &&
+          sec_port(r.ue.server, "port-s") == sec_port(first, "port-s"));
+    CHECK(sec_port(r.ue.server, "port-c") != 0 &&
+          sec_port(r.ue.server, "port-c") != sec_port(first, "port-c"));
     r.ue.cur = 1;
     r.ue.cseq++;
     ue_auth(&r, NULL, auth, sizeof(auth));
@@ -878,6 +927,140 @@ static void test_fc_ims_rand_random(void)
     rig_free(&r);
 }
 
+/* A refresh on the set in use with a wrong Security-Verify: refused, the
+ * registration kept (the next good refresh gets its 200). */
+static void test_fc_refresh_verify_checked(void)
+{
+    struct reg_rig r;
+    char req[4096], auth[1024];
+
+    rig_init(&r, 1);
+    CHECK(ue_registers(&r));
+    r.ue.cseq++;
+    ue_auth(&r, NULL, auth, sizeof(auth));
+    ue_register(&r, 0, "ipsec-3gpp;alg=null;ealg=aes-gcm-us", auth, 3600, req,
+                sizeof(req));
+    to_registrar(&r, 0, req);
+    CHECK(status_of(r.text) == 403 && r.esp_set == 0 && r.st.ok_sent == 1);
+    r.ue.cseq++;
+    ue_register(&r, 0, r.ue.server, auth, 3600, req, sizeof(req));
+    to_registrar(&r, 0, req);
+    CHECK(status_of(r.text) == 200 && r.esp_set == 0);
+    rig_free(&r);
+}
+
+/* A de-REGISTER needs the set in use and the credentials a refresh needs
+ * (TS 24.229 §5.1.1.5.1, 24229a.txt:5453: registrations are
+ * "re-authenticated during subsequent reregistrations, deregistrations"):
+ * in plaintext it is challenged, never answered 200, the sets kept
+ * (TS 33.203 §7.4.0, 33203.txt:1553: an unprotected REGISTER is
+ * authenticated by AKA); on the set in use with a wrong response it is not
+ * answered 200; on the temporary set it is refused, those SAs not being
+ * for "non-authentication traffic" before the 200 (§7.4.2a,
+ * 33203.txt:1594). */
+static void test_fc_dereg_needs_the_set_in_use(void)
+{
+    struct reg_rig r;
+    char req[4096], auth[1024];
+
+    rig_init(&r, 1);
+    CHECK(ue_registers(&r));
+    r.ue.cseq++;
+    ue_auth(&r, NULL, auth, sizeof(auth));
+    ue_register(&r, 0, r.ue.server, auth, 0, req, sizeof(req));
+    to_registrar(&r, -1, req);
+    CHECK(status_of(r.text) != 200 && r.esp_set == -1);
+    CHECK(!r.st.last_dereg && fc_sip_ipsec_sets(r.x) >= 1);
+    /* On the set in use, a wrong response. */
+    r.ue.res[0] ^= 1;
+    ue_auth(&r, NULL, auth, sizeof(auth));
+    r.ue.res[0] ^= 1;
+    r.ue.cseq++;
+    ue_register(&r, 0, r.ue.server, auth, 0, req, sizeof(req));
+    to_registrar(&r, 0, req);
+    CHECK(status_of(r.text) != 200 && !r.st.last_dereg && fc_sip_ipsec_sets(r.x) >= 1);
+    /* On the set in use, the right response, a wrong Security-Verify. */
+    ue_auth(&r, NULL, auth, sizeof(auth));
+    r.ue.cseq++;
+    ue_register(&r, 0, "ipsec-3gpp;alg=null;ealg=aes-gcm-us", auth, 0, req, sizeof(req));
+    to_registrar(&r, 0, req);
+    CHECK(status_of(r.text) == 403 && !r.st.last_dereg && fc_sip_ipsec_sets(r.x) >= 1);
+    rig_free(&r);
+
+    /* On the temporary set: refused. */
+    rig_init(&r, 1);
+    r.ue.cseq = 1;
+    ue_register(&r, 0, NULL, "", 3600, req, sizeof(req));
+    to_registrar(&r, -1, req);
+    CHECK(ue_take_401(&r, 0) && r.ue.fresh);
+    r.ue.cur = 0;
+    r.ue.cseq++;
+    ue_auth(&r, NULL, auth, sizeof(auth));
+    ue_register(&r, 0, r.ue.server, auth, 0, req, sizeof(req));
+    to_registrar(&r, 0, req);
+    CHECK(status_of(r.text) == 403 && !r.st.last_dereg && fc_sip_ipsec_sets(r.x) == 1);
+    rig_free(&r);
+}
+
+/* An auts= that is no AUTS (too long, too short, padded wrong): a 403,
+ * the counter as it was, and nothing written past the AUTS. */
+static void test_fc_ims_auts_malformed(void)
+{
+    static const char *const bad[] = {
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAA", "AAAAAAAAAAAAAAAAAA==", "AAAAAAAAAAAAAAAA=AAA", "AAAAAAAAAAAAAAAAAAA",
+    };
+    struct reg_rig r;
+    char req[4096], auth[1024];
+
+    rig_init(&r, 1);
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        uint64_t seq;
+
+        r.ue.cseq++;
+        ue_register(&r, 0, NULL, "", 3600, req, sizeof(req));
+        to_registrar(&r, -1, req);
+        CHECK(ue_take_401(&r, 0));
+        seq = fc_hss_seq_he(&r.hss, SUPI);
+        snprintf(auth, sizeof(auth),
+                 "Digest username=\"" USER "@" DOMAIN "\", realm=\"%s\", nonce=\"%s\", "
+                 "uri=\"sip:" DOMAIN "\", response=\"\", algorithm=AKAv1-MD5, auts=\"%s\"",
+                 r.ue.realm, r.ue.nonce, bad[i]);
+        r.ue.cseq++;
+        ue_register(&r, 0, NULL, auth, 3600, req, sizeof(req));
+        to_registrar(&r, -1, req);
+        CHECK(status_of(r.text) == 403);
+        CHECK(fc_hss_seq_he(&r.hss, SUPI) == seq);
+    }
+    rig_free(&r);
+}
+
+/* An AUTS on the temporary set is refused: the UE sends it on a set it
+ * already had, or in plaintext, and creates no temporary set (TS 24.229
+ * §5.1.1.5.3, 24229a.txt:5498-5500); a 401 there would go out under the
+ * keys of a set the UE does not hold. */
+static void test_fc_ims_auts_on_temporary_set_refused(void)
+{
+    struct reg_rig r;
+    char req[4096], auth[1024];
+    uint8_t sqn_ms[6] = { 0, 0, 0, 0, 0x0c, 0x80 }, auts[14];
+
+    rig_init(&r, 1);
+    r.ue.cseq = 1;
+    ue_register(&r, 0, NULL, "", 3600, req, sizeof(req));
+    to_registrar(&r, -1, req);
+    CHECK(ue_take_401(&r, 0) && r.ue.fresh);
+    CHECK(usim_auts(K, OPC, r.ue.rand, sqn_ms, auts) == 0);
+    r.ue.cur = 0;
+    r.ue.cseq++;
+    ue_auth(&r, auts, auth, sizeof(auth));
+    ue_register(&r, 0, r.ue.server, auth, 3600, req, sizeof(req));
+    to_registrar(&r, 0, req);
+    CHECK(status_of(r.text) == 403 && r.st.challenges == 1);
+    CHECK(fc_hss_seq_he(&r.hss, SUPI) == 2);
+    rig_free(&r);
+}
+
 int main(void)
 {
     test_from_user_unsafe_for_json_not_kept();
@@ -894,6 +1077,10 @@ int main(void)
     test_fc_nas_then_ims_share_counter();
     test_fc_ims_auts_resyncs();
     test_fc_ims_rand_random();
+    test_fc_refresh_verify_checked();
+    test_fc_dereg_needs_the_set_in_use();
+    test_fc_ims_auts_malformed();
+    test_fc_ims_auts_on_temporary_set_refused();
     if (failures) {
         fprintf(stderr, "fake_core_sip_test: %d failure(s)\n", failures);
         return 1;

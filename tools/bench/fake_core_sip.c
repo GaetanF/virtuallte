@@ -298,9 +298,13 @@ int fc_sip_stats_write(FILE *f, const char *imsi, const struct fc_sip_stats *st)
 /* IMS AKA with IPsec                                                        */
 /* ------------------------------------------------------------------------ */
 
-/* The P-CSCF's protected ports of the set in slot k: port_pc, port_ps. */
+/* The P-CSCF's protected ports: port_pc of the set in slot k, and the one
+ * port_ps of every set. A re-authentication's new set keeps port_ps and
+ * changes port_pc (TS 33.203 §7.4.0, 33203.txt:1551: "the protected server
+ * ports ... (port_ps) shall remain unchanged, while the protected client
+ * ports ... (port_pc) shall change"). */
 #define FC_PORT_PC(k) ((uint16_t)(6100 + 2 * (k)))
-#define FC_PORT_PS(k) ((uint16_t)(6101 + 2 * (k)))
+#define FC_PORT_PS ((uint16_t)6101)
 
 /* The challenge that installed the set of a slot. */
 struct fc_ipsec_auth {
@@ -535,18 +539,22 @@ static int new_challenge(struct fc_sip_ipsec *x, const struct fc_sip_aka *aka,
     if (fc_hss_rand(rand) != 0 || fc_hss_take_sqn(aka->hss, aka->supi, sqn) != 0 ||
         ue_milenage_compute(aka->opc, aka->k, rand, sqn, amf, &m) != 0)
         goto out;
+    for (int i = 0; i < ESP_PEER_SETS && k < 0; i++)
+        if (!x->esp.set[i].used)
+            k = i;
+    if (k < 0)
+        goto out;
     do {
         spi_pc = x->next_spi++;
         spi_ps = x->next_spi++;
         if (x->next_spi < 0x10000000u)
             x->next_spi = 0x10000000u;
-    } while (!ims_sec_pair_valid(ue, spi_pc, spi_ps, FC_PORT_PC(0), FC_PORT_PS(0)));
-    for (int i = 0; i < ESP_PEER_SETS && k < 0; i++)
-        if (!x->esp.set[i].used)
-            k = i;
-    if (k < 0 || esp_peer_install(&x->esp, IMS_SEC_SUITE_AES_GCM_US, m.ck, m.ik, ue,
-                                  spi_pc, spi_ps, FC_PORT_PC(k), FC_PORT_PS(k)) != k)
+    } while (!ims_sec_pair_valid(ue, spi_pc, spi_ps, FC_PORT_PC(k), FC_PORT_PS));
+    if (esp_peer_install(&x->esp, IMS_SEC_SUITE_AES_GCM_US, m.ck, m.ik, ue, spi_pc, spi_ps,
+                         FC_PORT_PC(k), FC_PORT_PS) != k) {
+        k = -1;
         goto out;
+    }
     memcpy(raw, rand, 16);
     for (int i = 0; i < 6; i++)
         raw[16 + i] = sqn[i] ^ m.ak[i];
@@ -561,7 +569,7 @@ static int new_challenge(struct fc_sip_ipsec *x, const struct fc_sip_aka *aka,
     memcpy(x->a[k].xres, m.res, 8);
     snprintf(x->a[k].server, sizeof(x->a[k].server),
              "ipsec-3gpp;q=0.1;alg=null;ealg=aes-gcm-us;spi-c=%u;spi-s=%u;"
-             "port-c=%u;port-s=%u", spi_pc, spi_ps, FC_PORT_PC(k), FC_PORT_PS(k));
+             "port-c=%u;port-s=%u", spi_pc, spi_ps, FC_PORT_PC(k), FC_PORT_PS);
     request_host(req, realm, sizeof(realm));
     if (snprintf(hdrs, cap,
                  "WWW-Authenticate: Digest realm=\"%s\", nonce=\"%s\", "
@@ -729,7 +737,10 @@ size_t fc_sip_ipsec_rx(struct fc_sip_ipsec *x, struct fc_sip_stats *st,
         char nonce[128];
 
         digest_param(auth, "nonce", nonce, sizeof(nonce));
-        if (x->pending < 0 || strcmp(nonce, x->a[x->pending].nonce) ||
+        /* Never on the temporary set: the UE answers a challenge it
+         * cannot take on a set it already had, or in plaintext, and
+         * creates no temporary set (24229a.txt:5498-5500). */
+        if (x->pending < 0 || set == x->pending || strcmp(nonce, x->a[x->pending].nonce) ||
             b64_decode_exact(auts64, auts, sizeof(auts)) != 0 ||
             fc_hss_resync(aka->hss, aka->supi, aka->k, aka->opc,
                           x->a[x->pending].rand, auts) != FC_AUTH_FAILURE_RESYNCED) {
@@ -742,12 +753,18 @@ size_t fc_sip_ipsec_rx(struct fc_sip_ipsec *x, struct fc_sip_stats *st,
             code = 401;
         }
         vlte_crypto_cleanse(auts, sizeof(auts));
-    } else if (set >= 0 && dereg) {
-        code = 200;
-        drop_all = true;
     } else if (set >= 0 && (set == x->pending || set == x->cur) &&
                answers(x, set, auth)) {
-        if (verifies(x, set, req)) {
+        if (dereg && set != x->cur) {
+            /* The temporary set carries the authentication only, until
+             * its 200 (33203.txt:1594). */
+            code = 403;
+        } else if (dereg && verifies(x, set, req)) {
+            code = 200;
+            drop_all = true;
+        } else if (dereg) {
+            code = 403;
+        } else if (verifies(x, set, req)) {
             code = 200;
             if (set == x->pending) {
                 x->cur = set;

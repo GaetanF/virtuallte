@@ -88,16 +88,22 @@ int fc_sip_stats_write(FILE *f, const char *imsi,
  *   - The REGISTER that answers it on the new set, with that nonce, a
  *     response that verifies against XRES and the Security-Verify equal to
  *     the Security-Server, gets the 200 on that set: from port_pc to the
- *     UE's port_us (TS 33.203 §7.1, UDP).
+ *     UE's port_us (TS 33.203 §7.1, UDP). The response is computed on the
+ *     username, realm and uri the REGISTER gives: they, and its algorithm,
+ *     are not compared with the challenge's.
  *   - A refresh on a registered set, with that set's nonce, gets the 200
  *     without a challenge. One without it (another nonce, none) is
  *     challenged again on its set: a re-authentication, whose new set is
  *     installed beside the old one (two at most: the P-CSCF keeps the set
- *     in use and the new one).
+ *     in use and the new one), with the same port_ps and another port_pc
+ *     (TS 33.203 §7.4.0).
  *   - An Authorization with auts= (RFC 3310 §3.4) answering the challenge
  *     outstanding: fc_hss_resync() checks it; resynchronised, a new 401
- *     (a new vector from SEQ_MS + 1); MAC-S wrong, 403.
- *   - A de-REGISTER on a set gets its 200 on that set, then every set goes.
+ *     (a new vector from SEQ_MS + 1); MAC-S wrong, the AUTS malformed, or
+ *     the request on the temporary set (24.229 has none there), 403.
+ *   - A de-REGISTER on the set in use, with the credentials a refresh
+ *     needs, gets its 200 on that set, then every set goes. In plaintext
+ *     it is challenged; on the temporary set, or not verifying, a 403.
  *   - A retransmission (same Call-ID, CSeq not above) gets the answer it
  *     had, again: the same 401 (no new vector, SQN or SPI) or 200.
  *   - Anything else that is a REGISTER gets a 403; other requests, and
