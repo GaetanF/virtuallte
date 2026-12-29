@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+# The units are templates, neither enabled nor started by the package, so
+# debhelper adds no daemon-reload: without it, an instance restarted after an
+# upgrade would still run the previous package's unit (without its new
+# ExecStartPre= or StateDirectory=). Nothing is restarted here.
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload || true
+fi
+
+#DEBHELPER#
+
+exit 0
