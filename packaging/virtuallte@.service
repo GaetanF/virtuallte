@@ -15,6 +15,15 @@ After=virtuallte-gadget@%i.service
 Type=simple
 # Group of the control and audio sockets (0660); see virtuallte.sysusers.
 Group=virtuallte
+# The USIM state before the daemon (docs/upgrade.md, "The first start"): on
+# a host with no local trace of an earlier registry, writes registry.meta;
+# when root declared this instance's USIM new (vlte usim declare-new),
+# provisions it, once. It recovers, migrates and reprovisions nothing, and
+# an instance whose USIM state exists is left as it is. "+": outside the
+# sandbox below, to write the host witness and remove a used declaration
+# under /etc/virtuallte; "-": a refusal never keeps the daemon from
+# starting, it reports the refused USIM state (vlte status, sim.usim_state).
+ExecStartPre=-+/usr/sbin/virtuallte-usim --config /etc/virtuallte/%i.conf --instance %i prestart
 ExecStart=/usr/sbin/virtuallte --config /etc/virtuallte/%i.conf --instance %i
 Restart=on-failure
 RestartSec=3
