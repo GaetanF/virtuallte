@@ -219,7 +219,14 @@ RUN_TESTS = CC="$(CC)" CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" TSAN=$(TSAN) tool
 # `check`), or in a new one when the suite is made on its own.
 RUN_IN = $(RUN_TESTS) --in "$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_LOG_ROOT))}"
 
-.PHONY: all clean clean-test-logs install check test check-tools check-daemon check-instances
+.PHONY: all clean clean-test-logs install check test check-tools check-daemon check-instances pjproject
+
+# The pinned pjproject release (download, SHA-256 check, static build) into
+# third_party/pjproject, where the next make finds it. Explicit, never a
+# prerequisite of `all`: a plain make does not reach the network. For Linux
+# (macOS: brew install pjproject).
+pjproject:
+	tools/build-pjproject.sh
 
 # Guard runs before $(TARGET) so a missing PJSIP reports the reason instead of
 # a wall of "pjsip/pjsip_module.h: No such file" errors.
@@ -228,7 +235,7 @@ ifeq ($(HAVE_PJSIP),0)
 require-pjsip:
 	@echo "make: *** pkg-config libpjproject not found." >&2
 	@echo "      The IMS SIP engine (src/ims_service/ims_sip_engine.c) requires PJSIP;" >&2
-	@echo "      Linux: run tools/build-pjproject.sh (pinned, checksum-verified)." >&2
+	@echo "      Linux: run 'make pjproject' (pinned, checksum-verified), then make." >&2
 	@echo "      macOS: brew install pjproject." >&2
 	@exit 1
 endif
