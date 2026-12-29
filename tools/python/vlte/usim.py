@@ -4,7 +4,9 @@ Through the instance's control socket (the daemon's own state, as its uid,
 behind the daemon's peer check):
   status, aka-reset [REALM], and while the instance runs, recover confirm.
 On the host, by virtuallte-usim (never setuid; root where it says so):
-  setup-host, provision --new-usim|--lab-zero-sqn IMSI confirm (root: it
+  setup-host, declare-new IMSI confirm (root, when the instance is created:
+  the unit provisions that USIM as new at its first start, once),
+  provision --new-usim|--lab-zero-sqn IMSI confirm (root: it
   records the USIM in registry.meta first, review I-2), reprovision
   --new-secrets confirm, recover confirm (instance stopped), recover
   --rebuild-registry confirm, transfer INSTANCE confirm, evict IMSI confirm,
@@ -30,6 +32,7 @@ IMSI_RE = re.compile(r"[0-9]{5,15}\Z")
 
 USAGE = """usage: vlte usim status
        vlte usim aka-reset [REALM]
+       vlte usim declare-new IMSI confirm                     (root, before the first start)
        vlte usim provision --new-usim IMSI confirm            (root)
        vlte usim provision --lab-zero-sqn IMSI confirm        (root, lab only)
        vlte usim recover confirm
@@ -206,6 +209,18 @@ def v_provision(args, words):
     return run_admin(["provision", how, imsi, "confirm"], [(name, conf)], args.state_dir)
 
 
+def v_declare_new(args, words):
+    """Root's statement that the instance's K/OPc never authenticated
+    anywhere, made when the instance is created: the unit's pre-start step
+    uses it once (docs/upgrade.md). Nothing of the USIM is written here."""
+    _need_confirm(words, 3)
+    imsi = words[1]
+    if not IMSI_RE.match(imsi):
+        raise UsimError(2, "declare-new: one IMSI (digits), never a list or a pattern")
+    name, conf = _instance_conf(args, imsi)
+    return run_admin(["declare-new", imsi, "confirm"], [(name, conf)])
+
+
 def v_recover(args, words):
     if len(words) >= 2 and words[1] == "--rebuild-registry":
         _need_confirm(words, 3)
@@ -284,6 +299,7 @@ VERBS = {
     "status": v_status,
     "aka-reset": v_aka_reset,
     "provision": v_provision,
+    "declare-new": v_declare_new,
     "recover": v_recover,
     "reprovision": v_reprovision,
     "transfer": v_transfer,

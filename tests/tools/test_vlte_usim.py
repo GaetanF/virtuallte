@@ -142,6 +142,15 @@ class UsimHost(unittest.TestCase):
     def state_dir(self, name):
         return os.path.join(self.state, "virtuallte", name)
 
+    def forget_host(self):
+        """A scratch host started again from nothing inside one test: the
+        witness goes with its registry (on a real host its presence without
+        registry.meta refuses setup-host: test_vlte_usim_auto.py)."""
+        try:
+            os.unlink(os.path.join(self.conf, "usim-host.witness"))
+        except FileNotFoundError:
+            pass
+
     def setup_host(self):
         self.vlte("usim", "setup-host", ok=True)
 
@@ -416,6 +425,7 @@ class UsimHost(unittest.TestCase):
                               "exec >&-\nsleep 30 &\necho $! > %s\nwait\n" % pid2)
         rmtree(os.path.join(self.reg, "registry"))
         rmtree(os.path.join(self.reg, "locks"))
+        self.forget_host()
         proc, took = self.probe_migrate(self.systemctl_env(stay))
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("systemctl gave no answer", proc.stderr)
@@ -433,11 +443,13 @@ class UsimHost(unittest.TestCase):
         os.chmod(noexec, 0o644)
         rmtree(os.path.join(self.reg, "registry"))
         rmtree(os.path.join(self.reg, "locks"))
+        self.forget_host()
         proc, _ = self.probe_migrate(self.systemctl_env(noexec))
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("cannot be run", proc.stderr)
         rmtree(os.path.join(self.reg, "registry"))
         rmtree(os.path.join(self.reg, "locks"))
+        self.forget_host()
         proc, _ = self.probe_migrate(self.systemctl_env(os.path.join(self.root, "none")))
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -461,6 +473,7 @@ class UsimHost(unittest.TestCase):
                                "\nexec sleep 30\n" % pidfile)
         rmtree(os.path.join(self.reg, "registry"))
         rmtree(os.path.join(self.reg, "locks"))
+        self.forget_host()
         proc, took = self.probe_migrate(self.systemctl_env(blank))
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertIn("units past systemctl's first 4 KiB (not read)", proc.stderr)
@@ -476,6 +489,7 @@ class UsimHost(unittest.TestCase):
         self.assertIn("systemd is not running", proc.stderr)
         rmtree(os.path.join(self.reg, "registry"))
         rmtree(os.path.join(self.reg, "locks"))
+        self.forget_host()
         proc, _ = self.probe_migrate(self.systemctl_env(empty))
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -1335,6 +1349,373 @@ class UsimHost(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertNotIn("fresh", out)
 
+    # ---- the first start without a verb (owner rulings 2026-12-29) ----------
+
+    def prestart(self, name, env=None):
+        """The unit's ExecStartPre for instance name."""
+        return self.admin("--config", os.path.join(self.conf, name + ".conf"),
+                          "--instance", name, "prestart", env=env)
+
+    def witness(self):
+        return os.path.join(self.conf, "usim-host.witness")
+
+    def declaration(self, name):
+        return os.path.join(self.conf, name + ".usim-new")
+
+    def meta(self):
+        return os.path.join(self.reg, "registry", "registry.meta")
+
+    def declare(self, imsi, ok=True):
+        return self.vlte("usim", "declare-new", imsi, "confirm", ok=ok)
+
+    def shared_dirs(self):
+        """The two shared directories, empty, as the package's tmpfiles.d
+        entry makes them (and makes them again at boot)."""
+        for sub in ("registry", "locks"):
+            path = os.path.join(self.reg, sub)
+            os.makedirs(path)
+            os.chown(path, -1, os.getegid())
+            os.chmod(path, 0o3770)
+
+    def lose_registry(self):
+        rmtree(os.path.join(self.reg, "registry"))
+        rmtree(os.path.join(self.reg, "locks"))
+        self.shared_dirs()
+
+    def test_prestart_initialises_a_host_without_trace_and_seeds_no_usim(self):
+        proc = self.prestart("ue1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("host initialised", proc.stdout)
+        self.assertIn("no local trace", proc.stdout)
+        self.assertTrue(os.path.exists(self.meta()))
+        st = os.lstat(self.witness())
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o644)
+        # Without a declaration no USIM is provisioned, and none authenticates.
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.state_files("ue1"), [])
+        self.assertEqual(self.aka("ue1", 1)[0], 1)
+        # A second start changes nothing.
+        before = self.tree()
+        proc = self.prestart("ue1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("host initialised", proc.stdout)
+        self.assertEqual(self.tree(), before)
+
+    def test_prestart_root_only_and_no_sim(self):
+        proc = self.prestart("ue1", env=self.not_root())
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(os.path.exists(self.meta()))
+        with open(os.path.join(self.conf, "ue9.conf"), "w") as fh:
+            fh.write("[sim]\nsim_present=false\n")
+        proc = self.prestart("ue9")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no SIM", proc.stdout)
+        self.assertFalse(os.path.exists(self.meta()))
+        self.assertFalse(os.path.exists(self.witness()))
+
+    def test_declared_usim_is_provisioned_at_the_first_start_once(self):
+        """The nominal path: configure and declare, start, use. The
+        declaration is made before the state directory exists."""
+        rmtree(self.state_dir("ue1"))
+        self.shared_dirs()
+        proc = self.declare(IMSI1)
+        self.assertIn("declared", proc.stdout)
+        st = os.lstat(self.declaration("ue1"))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+        self.assertEqual(st.st_nlink, 1)
+        with open(self.declaration("ue1")) as fh:
+            text = fh.read()
+        # Never a key, never the IMSI in clear.
+        for secret in (K1, OPC, IMSI1):
+            self.assertNotIn(secret, text)
+        self.assertIn("already declared", self.declare(IMSI1).stdout)
+        self.assertEqual(self.entries(), [])
+        os.makedirs(self.state_dir("ue1"), mode=0o700)   # systemd's StateDirectory=
+        proc = self.prestart("ue1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("provisioned (new-declared", proc.stdout)
+        self.assertFalse(os.path.exists(self.declaration("ue1")))
+        self.assertEqual(self.entries(), [os.path.basename(self.entry_of(IMSI1))])
+        self.assertEqual(self.aka("ue1", 5), (0, "fresh: accepted"))
+        # Every later start: the state is kept, never seeded again.
+        before = self.tree()
+        proc = self.prestart("ue1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("nothing to do", proc.stdout)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.aka("ue1", 5)[0], 1)       # the replay is refused
+        # ue2, not declared, is not provisioned by its start.
+        self.assertEqual(self.prestart("ue2").returncode, 0)
+        self.assertEqual(len(self.entries()), 1)
+        # A provisioned USIM takes no declaration.
+        proc = self.declare(IMSI1, ok=False)
+        self.assertIn("registered", proc.stderr)
+        self.assertFalse(os.path.exists(self.declaration("ue1")))
+
+    def test_declare_new_is_roots_and_one_imsi(self):
+        proc = self.vlte("usim", "declare-new", IMSI1, "confirm", env=self.not_root(), ok=False)
+        self.assertFalse(os.path.exists(self.declaration("ue1")))
+        self.vlte("usim", "declare-new", IMSI1, ok=False)
+        self.vlte("usim", "declare-new", "00101*", "confirm", ok=False)
+        self.vlte("usim", "-i", "ue2", "declare-new", IMSI1, "confirm", ok=False)
+        self.assertEqual([n for n in os.listdir(self.conf) if n.endswith(".usim-new")], [])
+        del proc
+
+    def test_declaration_is_bound_to_the_identity(self):
+        """K changed between the declaration and the first start: refused."""
+        self.declare(IMSI1)
+        self.write_conf("ue1", IMSI1, K3)
+        proc = self.prestart("ue1")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("identity", proc.stderr)
+        self.assertEqual(self.entries(), [])
+        self.assertTrue(os.path.exists(self.declaration("ue1")))
+        # Nor does it serve another declaration silently.
+        proc = self.declare(IMSI1, ok=False)
+        self.assertIn("remove it", proc.stderr)
+        # The same file under another instance's name: another IMSI.
+        os.rename(self.declaration("ue1"), self.declaration("ue2"))
+        self.assertEqual(self.prestart("ue2").returncode, 1)
+        self.assertEqual(self.entries(), [])
+
+    def test_declaration_that_is_not_roots_0600_file_is_refused(self):
+        self.declare(IMSI1)
+        os.chmod(self.declaration("ue1"), 0o644)
+        self.assertEqual(self.prestart("ue1").returncode, 1)
+        os.chmod(self.declaration("ue1"), 0o600)
+        os.link(self.declaration("ue1"), self.declaration("ue1") + ".copy")
+        self.assertEqual(self.prestart("ue1").returncode, 1)
+        os.unlink(self.declaration("ue1") + ".copy")
+        target = self.declaration("ue1") + ".real"
+        os.rename(self.declaration("ue1"), target)
+        os.symlink(target, self.declaration("ue1"))
+        self.assertEqual(self.prestart("ue1").returncode, 1)
+        self.assertEqual(self.entries(), [])
+        os.unlink(self.declaration("ue1"))
+        os.rename(target, self.declaration("ue1"))
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_a_declaration_gives_one_start_from_zero_whatever_is_lost(self):
+        """The registry, the locks, the state and the witness all lost, the
+        configuration kept (a reinstalled host): the used declaration is
+        gone, so the USIM does not start from zero again on its own."""
+        self.declare(IMSI1)
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertEqual(self.aka("ue1", 5), (0, "fresh: accepted"))
+        self.lose_registry()
+        for fname in os.listdir(self.state_dir("ue1")):
+            os.unlink(os.path.join(self.state_dir("ue1"), fname))
+        self.forget_host()
+        proc = self.prestart("ue1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("nothing provisioned", proc.stdout)
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.aka("ue1", 5)[0], 1)
+
+    def test_witness_without_registry_refuses_every_initialisation(self):
+        self.declare(IMSI1)
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.lose_registry()
+        for fname in os.listdir(self.state_dir("ue1")):
+            os.unlink(os.path.join(self.state_dir("ue1"), fname))
+        before = self.tree()
+        proc = self.prestart("ue1")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("registry was lost", proc.stderr)
+        proc = self.vlte("usim", "setup-host", ok=False)
+        self.assertIn("registry was lost", proc.stderr)
+        proc = self.declare(IMSI1, ok=False)
+        self.assertIn("registry was lost", proc.stderr)
+        proc = self.vlte("usim", "recover", "--rebuild-registry", "confirm", ok=False)
+        self.assertIn("registry was lost", proc.stderr)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(os.path.exists(self.meta()))
+        self.assertEqual(self.aka("ue1", 6)[0], 1)
+        # Anything under that name counts as the witness.
+        os.unlink(self.witness())
+        os.symlink("/nonexistent", self.witness())
+        self.assertEqual(self.prestart("ue1").returncode, 1)
+        self.assertFalse(os.path.exists(self.meta()))
+        # Root's explicit statement that the loss is known.
+        os.unlink(self.witness())
+        self.vlte("usim", "setup-host", ok=True)
+        self.assertTrue(os.path.isfile(self.witness()))
+
+    def test_prestart_never_initialises_over_a_trace(self):
+        """No registry.meta and no witness (a host set up by an earlier
+        build), but a USIM state or an entry is left: not a new host."""
+        self.declare(IMSI2)
+        self.assertEqual(self.prestart("ue2").returncode, 0)
+        # An entry without registry.meta.
+        os.unlink(self.meta())
+        self.forget_host()
+        proc = self.prestart("ue1")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("rebuild-registry", proc.stderr)
+        self.assertFalse(os.path.exists(self.meta()))
+        self.assertFalse(os.path.exists(self.witness()))
+        # Another instance's USIM state without any registry.
+        self.lose_registry()
+        self.assertTrue(self.state_files("ue2"))
+        proc = self.prestart("ue1")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("USIM state exists", proc.stderr)
+        self.assertFalse(os.path.exists(self.meta()))
+        self.assertFalse(os.path.exists(self.witness()))
+
+    def test_witness_is_written_on_a_host_set_up_before_it_existed(self):
+        self.setup_host()
+        self.forget_host()                               # as an earlier build left it
+        self.vlte("usim", "provision", "--new-usim", IMSI1, "confirm", ok=True)
+        self.assertTrue(os.path.isfile(self.witness()))
+        self.forget_host()
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertTrue(os.path.isfile(self.witness()))
+        # ... and by the rebuild.
+        os.unlink(self.meta())
+        self.forget_host()
+        self.vlte("usim", "recover", "--rebuild-registry", "confirm", ok=True)
+        self.assertTrue(os.path.isfile(self.witness()))
+
+    def test_prestart_never_recovers_reprovisions_or_migrates(self):
+        """Every refusal of the state stays: a lost state, changed secrets
+        and a USIM known to the host are left to their verbs, declared or
+        not."""
+        self.declare(IMSI1)
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertEqual(self.aka("ue1", 5), (0, "fresh: accepted"))
+        # State lost, entry valid: no recover.
+        for fname in self.state_files("ue1"):
+            os.unlink(os.path.join(self.state_dir("ue1"), fname))
+        before = self.tree()
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.aka("ue1", 6)[0], 1)
+        # Entry lost too: known to registry.meta, a declaration is refused
+        # and one put there by hand is void.
+        os.unlink(self.entry_of(IMSI1))
+        self.declare(IMSI1, ok=False)
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertEqual(self.entries(), [])
+        # New secrets under a provisioned IMSI: no reprovision.
+        self.declare(IMSI2)
+        self.assertEqual(self.prestart("ue2").returncode, 0)
+        self.write_conf("ue2", IMSI2, K3)
+        self.declare(IMSI2, ok=False)
+        before = self.tree()
+        self.prestart("ue2")
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.aka("ue2", 1)[0], 1)
+
+    def test_an_old_usim_without_declaration_goes_through_migrate(self):
+        """The upgrade from a build without the USIM state: the first start
+        initialises the host and provisions nothing; migrate does."""
+        for name in ("ue1", "ue2"):
+            self.assertEqual(self.prestart(name).returncode, 0)
+        self.assertEqual(self.entries(), [])
+        self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
+        proc = self.vlte(*self.migrate_words(), ok=True)
+        self.assertIn("migration done", proc.stdout)
+        self.assertEqual(len(self.entries()), 2)
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertEqual(self.aka("ue1", 1)[0], 1)       # below the migrated SQN
+
+    def stop_at(self, name, point):
+        proc = self.prestart(name, env={"VLTE_USIM_TEST_AUTO_STOP": point})
+        self.assertEqual(proc.returncode, 77, proc.stdout + proc.stderr)
+
+    def test_initialisation_cut_before_the_witness(self):
+        self.declare(IMSI1)
+        self.stop_at("ue1", "meta")
+        self.assertTrue(os.path.exists(self.meta()))
+        self.assertFalse(os.path.exists(self.witness()))
+        self.assertEqual(self.entries(), [])             # no USIM before the witness
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertTrue(os.path.isfile(self.witness()))
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_start_cut_after_the_witness(self):
+        self.declare(IMSI1)
+        self.stop_at("ue1", "witness")
+        self.assertEqual(self.entries(), [])
+        self.assertTrue(os.path.exists(self.declaration("ue1")))
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_start_cut_once_the_declaration_is_used(self):
+        """The declaration goes first: cut there, nothing of the USIM was
+        written, and it is declared again; never seeded twice."""
+        self.declare(IMSI1)
+        self.stop_at("ue1", "consumed")
+        self.assertFalse(os.path.exists(self.declaration("ue1")))
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.state_files("ue1"), [])
+        proc = self.prestart("ue1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.aka("ue1", 1)[0], 1)
+        self.declare(IMSI1)
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertEqual(self.aka("ue1", 1), (0, "fresh: accepted"))
+
+    def test_provisioning_cut_after_its_record_keeps_the_existing_rule(self):
+        """Cut between the record in registry.meta and the entry: as for
+        provision --new-usim, these secrets are refused for good."""
+        self.declare(IMSI1)
+        self.stop_at("ue1", "entry")
+        self.assertFalse(os.path.exists(self.declaration("ue1")))
+        self.assertEqual(self.entries(), [])
+        self.assertEqual(self.prestart("ue1").returncode, 0)
+        self.assertEqual(self.entries(), [])
+        proc = self.declare(IMSI1, ok=False)
+        self.assertIn("record", proc.stderr)
+        self.refused_unchanged("usim", "provision", "--new-usim", IMSI1, "confirm", code=1)
+        self.assertEqual(self.aka("ue1", 1)[0], 1)
+
+    def test_instances_started_together(self):
+        """Eight instances whose units start at once on a host without
+        trace: one initialisation, every declared USIM provisioned once."""
+        names = ["ue1", "ue2"]
+        for idx in range(3, 9):
+            name, imsi = "ue%d" % idx, "00101000000000%d" % idx
+            self.write_conf(name, imsi, "%032x" % (0x1000 + idx))
+            os.makedirs(self.state_dir(name), mode=0o700)
+            names.append(name)
+        imsis = [IMSI1, IMSI2] + ["00101000000000%d" % idx for idx in range(3, 9)]
+        self.shared_dirs()
+        for imsi in imsis[:-1]:                          # the last one is not declared
+            self.declare(imsi)
+        procs = [subprocess.Popen([ADMIN, "--config", os.path.join(self.conf, n + ".conf"),
+                                   "--instance", n, "prestart"], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True) for n in names]
+        outs = [p.communicate(timeout=120) + (p.returncode,) for p in procs]
+        for out, err, code in outs:
+            self.assertEqual(code, 0, out + err)
+        self.assertEqual(sum("host initialised" in out for out, _, _ in outs), 1)
+        self.assertEqual(sum("provisioned (new-declared" in out for out, _, _ in outs), 7)
+        self.assertEqual(len(self.entries()), 7)
+        self.assertTrue(os.path.isfile(self.witness()))
+        self.assertEqual([n for n in os.listdir(self.conf) if ".usim-new" in n], [])
+        for name in names[:-1]:
+            self.assertEqual(self.aka(name, 1), (0, "fresh: accepted"), name)
+        self.assertEqual(self.aka(names[-1], 1)[0], 1)
+
+    def test_one_instance_started_twice_at_once_is_seeded_once(self):
+        self.declare(IMSI1)
+        procs = [subprocess.Popen([ADMIN, "--config", os.path.join(self.conf, "ue1.conf"),
+                                   "--instance", "ue1", "prestart"], env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True) for _ in range(6)]
+        outs = [p.communicate(timeout=120) + (p.returncode,) for p in procs]
+        self.assertEqual(sum("provisioned (new-declared" in out for out, _, _ in outs), 1,
+                         outs)
+        self.assertEqual(len(self.entries()), 1)
+        self.assertEqual(self.aka("ue1", 1), (0, "fresh: accepted"))
+        self.assertEqual(self.aka("ue1", 1)[0], 1)
+
 
 class ProductionAdmin(unittest.TestCase):
     def test_production_admin_has_no_test_seam(self):
@@ -1349,7 +1730,8 @@ class ProductionAdmin(unittest.TestCase):
                      b"VLTE_USIM_TEST_CONF_DIR", b"VLTE_USIM_TEST_UNITS",
                      b"VLTE_USIM_TEST_PROC", b"VLTE_USIM_TEST_SEED_FAIL",
                      b"VLTE_USIM_TEST_SYSTEMCTL", b"VLTE_USIM_TEST_SYSTEMD_RUN",
-                     b"VLTE_USIM_TEST_PROBE_MS", b"test-aka"):
+                     b"VLTE_USIM_TEST_PROBE_MS", b"test-aka",
+                     b"VLTE_USIM_TEST_AUTO_STOP"):
             self.assertNotIn(seam, data)
         with open(ADMIN, "rb") as fh:
             self.assertIn(b"VLTE_USIM_TEST_ROOT", fh.read())

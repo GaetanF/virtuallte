@@ -6,6 +6,8 @@
  *
  *   virtuallte-usim [--config FILE --instance NAME [--state-dir DIR]]... VERB
  *     setup-host                                       root
+ *     prestart                                         root: the unit's ExecStartPre
+ *     declare-new IMSI confirm                         root, before the first start
  *     provision --new-usim IMSI confirm                root (review I-2)
  *     provision --lab-zero-sqn IMSI confirm            root, lab only
  *     reprovision --new-secrets confirm                root
@@ -78,7 +80,8 @@ static int usage(void)
 {
     fprintf(stderr,
             "usage: virtuallte-usim [--config FILE --instance NAME [--state-dir DIR]]... VERB\n"
-            "  setup-host | provision --new-usim|--lab-zero-sqn IMSI confirm |\n"
+            "  setup-host | prestart | declare-new IMSI confirm |\n"
+            "  provision --new-usim|--lab-zero-sqn IMSI confirm |\n"
             "  reprovision --new-secrets confirm | recover confirm |\n"
             "  recover --rebuild-registry confirm | transfer confirm | evict IMSI confirm |\n"
             "  migrate --sqn-file FILE [--exclude IMSI]... [--semantics-verified-by NOTE]\n"
@@ -1152,6 +1155,505 @@ static int test_aka(struct inst *in, const char *seq_s)
 }
 #endif
 
+/* ------------------------------------------- the first start, without a verb */
+
+/* Owner rulings 2026-12-29. Two files of root's, beside the configurations
+ * (never in the registry directory, which the group can write, nor in a
+ * state directory, which does not exist before the first start):
+ *
+ *   usim-host.witness   written once registry.meta exists, and before any
+ *       USIM is recorded in it. It outlives the registry directory: found
+ *       without registry.meta, it says that a registry was lost, and
+ *       nothing initialises this host again on its own. An indicator, not
+ *       a registry: it holds no USIM. Without it, the host only has "no
+ *       local trace" of an earlier registry, which proves nothing about a
+ *       reinstalled or restored host (docs/upgrade.md, not covered).
+ *   NAME.usim-new       root's statement, made when instance NAME is
+ *       created, that its K/OPc never authenticated anywhere: the statement
+ *       of provision --new-usim, made before the first start. It names the
+ *       IMSI's hash and a digest of the identity, never a key. prestart
+ *       removes it durably before it provisions, so one statement gives at
+ *       most one start from zero: stopped in between, the USIM is declared
+ *       again, never seeded twice.
+ *
+ * prestart (the unit's ExecStartPre, root) is `setup-host` and `provision
+ * --new-usim` under those two conditions, with every refusal of theirs; it
+ * recovers, migrates and reprovisions nothing. */
+
+#define WITNESS_NAME "usim-host.witness"
+#define WITNESS_TEXT "virtuallte-usim-host 1\n"
+#define DECL_SUFFIX  ".usim-new"
+#define DECL_MAGIC   "virtuallte-usim-new 1"
+#define STATE_BASE   "/var/lib/virtuallte"  /* instance.c's default base */
+
+/* Where the witness and the declarations live: the configurations' own
+ * directory (the test build: the injected one, else its scratch root). */
+static const char *host_dir(void)
+{
+#ifdef USIM_STATE_TESTING
+    const char *d = getenv("VLTE_USIM_TEST_CONF_DIR");
+    if (!d || d[0] != '/')
+        return getenv("VLTE_USIM_TEST_ROOT");
+#endif
+    return conf_dir();
+}
+
+#ifdef USIM_STATE_TESTING
+/* Test build only: VLTE_USIM_TEST_AUTO_STOP=POINT ends the process there, as
+ * a power cut would (exit 77). */
+static void auto_stop(const char *point)
+{
+    const char *s = getenv("VLTE_USIM_TEST_AUTO_STOP");
+    if (s && !strcmp(s, point))
+        _exit(77);
+}
+#else
+#define auto_stop(point) ((void)0)
+#endif
+
+static uid_t root_uid(void)
+{
+#ifdef USIM_STATE_TESTING
+    return g_p.meta_uid;
+#else
+    return 0;
+#endif
+}
+
+/* A small file of root's in host_dir(), durably: a unique temporary, synced,
+ * then link() (excl: fails with EEXIST) or rename(), then the directory
+ * synced. 0 or -errno. */
+static int host_file_write(const char *name, const char *text, mode_t mode, bool excl)
+{
+    char tmp[160];
+    int dfd, fd, rc = 0;
+
+    if (mkdir(host_dir(), 0755) != 0 && errno != EEXIST)
+        return -errno;
+    dfd = open(host_dir(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0)
+        return -errno;
+    if (usim_tmp_name(name, tmp, sizeof(tmp)) != 0) {
+        close(dfd);
+        return -EIO;
+    }
+    fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (fd < 0) {
+        rc = -errno;
+        close(dfd);
+        return rc;
+    }
+    if (fchmod(fd, mode) != 0 || usim_write_all(fd, (const uint8_t *)text, strlen(text)) != 0 ||
+        usim_sync_file(fd, 0, NULL) != 0)
+        rc = errno ? -errno : -EIO;
+    close(fd);
+    if (rc == 0) {
+        if (excl ? linkat(dfd, tmp, dfd, name, 0) : renameat(dfd, tmp, dfd, name))
+            rc = -errno;
+        else if (!excl)
+            tmp[0] = '\0';
+    }
+    if (tmp[0])
+        unlinkat(dfd, tmp, 0);
+    if (rc == 0 && usim_sync_dir(dfd, 0, NULL) != 0)
+        rc = errno ? -errno : -EIO;
+    close(dfd);
+    return rc;
+}
+
+/* Removes a name of host_dir() durably (never follows a link). 0 when it is
+ * gone and the directory synced. */
+static int host_file_remove(const char *name)
+{
+    int dfd = open(host_dir(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), rc = 0;
+
+    if (dfd < 0)
+        return -errno;
+    if (unlinkat(dfd, name, 0) != 0 && errno != ENOENT)
+        rc = -errno;
+    if (rc == 0 && usim_sync_dir(dfd, 0, NULL) != 0)
+        rc = errno ? -errno : -EIO;
+    close(dfd);
+    return rc;
+}
+
+static void witness_path(char *out, size_t cap)
+{
+    snprintf(out, cap, "%s/%s", host_dir(), WITNESS_NAME);
+}
+
+/* Any name there counts, whatever it is, and so does a directory that
+ * cannot be read: only "no such file" says there is no witness. */
+static bool witness_present(void)
+{
+    char path[1100];
+    struct stat st;
+
+    witness_path(path, sizeof(path));
+    return lstat(path, &st) == 0 || (errno != ENOENT && errno != ENOTDIR);
+}
+
+static int witness_write(void)
+{
+    char path[1100];
+    int rc = host_file_write(WITNESS_NAME, WITNESS_TEXT, 0644, false);
+
+    if (rc != 0) {
+        witness_path(path, sizeof(path));
+        fprintf(stderr, "error: io: the host witness %s could not be written (%s): no USIM "
+                "is recorded on this host without it; nothing else changed\n", path,
+                strerror(-rc));
+    }
+    return rc;
+}
+
+static enum usim_st_err meta_state_quiet(char *why, size_t cap)
+{
+    bool md = false;
+
+    why[0] = '\0';
+    usim_refusal_capture(why, cap);
+    enum usim_st_err r = usim_registry_meta_state(&g_p, &md);
+    usim_refusal_capture(NULL, 0);
+    return r;
+}
+
+/* Every root verb, before it acts: a host whose registry.meta is sound has
+ * its witness (a host set up by an earlier build gets it here). */
+static int witness_adopt(void)
+{
+    char why[2048];
+
+    if (meta_state_quiet(why, sizeof(why)) != USIM_ST_OK || witness_present())
+        return 0;
+    return witness_write();
+}
+
+static void witness_refusal(const char *verb)
+{
+    char path[1100];
+
+    witness_path(path, sizeof(path));
+    fprintf(stderr, "error: registry: %s refused: this host was set up before (%s) and "
+            "registry.meta is gone: its registry was lost, with what it recorded of every "
+            "USIM. Nothing initialises it again on its own. docs/upgrade.md, \"A host whose "
+            "registry was lost\": vlte usim recover --rebuild-registry confirm (root) when an "
+            "entry or a USIM state is left; when nothing is, remove %s as root (your statement "
+            "that the loss is known), then vlte usim setup-host\n", verb, path, path);
+}
+
+/* A usim-<h>.state (or its temporary) in dir. */
+static bool dir_has_state(const char *dir, char *found, size_t cap)
+{
+    DIR *d = opendir(dir);
+    struct dirent *de;
+    bool hit = false;
+
+    if (!d)
+        return false;
+    while (!hit && (de = readdir(d))) {
+        if (!strncmp(de->d_name, "usim-", 5) && strstr(de->d_name, ".state")) {
+            snprintf(found, cap, "%s/%s", dir, de->d_name);
+            hit = true;
+        }
+    }
+    closedir(d);
+    return hit;
+}
+
+/* A USIM state in base's sub-directories (the instances' state directories
+ * of the default layout). */
+static bool base_has_state(const char *base, char *found, size_t cap)
+{
+    DIR *d = opendir(base);
+    struct dirent *de;
+    bool hit = false;
+
+    if (!d)
+        return false;
+    while (!hit && (de = readdir(d))) {
+        char sub[2048];
+        struct stat st;
+
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+            continue;
+        if (snprintf(sub, sizeof(sub), "%s/%s", base, de->d_name) >= (int)sizeof(sub))
+            continue;
+        if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode))
+            hit = dir_has_state(sub, found, cap);
+    }
+    closedir(d);
+    return hit;
+}
+
+/* The local traces of a USIM state that prestart can see without
+ * registry.meta: in the instance's state directory, in the directories
+ * beside it and under the default base. */
+static bool state_traces(const struct inst *in, char *found, size_t cap)
+{
+    char parent[1024];
+    char *slash;
+
+    if (dir_has_state(in->state_dir, found, cap))
+        return true;
+    snprintf(parent, sizeof(parent), "%s", in->state_dir);
+    slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        if (base_has_state(parent, found, cap))
+            return true;
+    }
+#ifndef USIM_STATE_TESTING
+    if (base_has_state(STATE_BASE, found, cap))
+        return true;
+#endif
+    return false;
+}
+
+static void hex16(const uint8_t b[16], char out[33])
+{
+    for (int i = 0; i < 16; i++)
+        snprintf(out + 2 * i, 3, "%02x", b[i]);
+}
+
+static void decl_name(const struct inst *in, char *out, size_t cap)
+{
+    snprintf(out, cap, "%s%s", in->name, DECL_SUFFIX);
+}
+
+enum decl { DECL_NONE, DECL_MINE, DECL_OTHER, DECL_BAD };
+
+/* The declaration of instance in: MINE when it is root's (a regular 0600
+ * file with one link) and names this IMSI and this identity; OTHER when it
+ * is a sound one of other secrets or of another IMSI (the configuration
+ * changed since); BAD for anything else under that name. */
+static enum decl decl_read(const struct inst *in)
+{
+    char name[96], want[160], hn[33], hd[33];
+    uint8_t vd[16], *buf = NULL;
+    size_t len = 0;
+    struct stat st;
+    enum decl out = DECL_BAD;
+    int dfd = open(host_dir(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+    if (dfd < 0)
+        return errno == ENOENT ? DECL_NONE : DECL_BAD;
+    decl_name(in, name, sizeof(name));
+    if (usim_read_at(dfd, name, &buf, &len, 255, &st) != 0) {
+        out = errno == ENOENT ? DECL_NONE : DECL_BAD;
+        close(dfd);
+        return out;
+    }
+    close(dfd);
+    usim_state_name(in->cfg.sim.imsi, hn);
+    usim_identity_digest(in->id, vd);
+    hex16(vd, hd);
+    snprintf(want, sizeof(want), DECL_MAGIC "\nusim %s\nidentity %s\n", hn, hd);
+    if (st.st_uid == root_uid() && (st.st_mode & 07777) == 0600 && st.st_nlink == 1 &&
+        len <= 255 && len > strlen(DECL_MAGIC) && !memcmp(buf, DECL_MAGIC "\n",
+                                                           strlen(DECL_MAGIC) + 1))
+        out = len >= strlen(want) && !memcmp(buf, want, strlen(want)) ? DECL_MINE : DECL_OTHER;
+    free(buf);
+    return out;
+}
+
+/* declare-new IMSI confirm (root): the statement, before the first start.
+ * Nothing of the USIM is written; refused when this host already knows it. */
+static int declare_new(struct inst *in)
+{
+    char why[2048], name[96], text[256], hn[33], hd[33], path[1200];
+    uint8_t vd[16];
+    const char *imsi = in->cfg.sim.imsi;
+    enum usim_st_err r = meta_state_quiet(why, sizeof(why));
+    int fate = 0, rc;
+
+    decl_name(in, name, sizeof(name));
+    snprintf(path, sizeof(path), "%s/%s", host_dir(), name);
+    if (r == USIM_ST_MIGRATION_PENDING) {
+        if (witness_present()) {
+            witness_refusal("declare-new");
+            return 1;
+        }
+    } else if (r != USIM_ST_OK) {
+        return done(r, why[0] ? why : "registry.meta is invalid: vlte usim recover "
+                    "--rebuild-registry confirm (root)", "");
+    } else {
+        usim_refusal_capture(why, sizeof(why));
+        r = usim_registry_entry_check(&g_p, imsi, in->id, NULL);
+        usim_refusal_capture(NULL, 0);
+        if (r == USIM_ST_OK) {
+            fprintf(stderr, "error: registered: imsi %s is provisioned on this host: nothing "
+                    "to declare\n", imsi);
+            return 1;
+        }
+        if (usim_registry_meta_fate(&g_p, imsi, &fate) != USIM_ST_OK || fate != 0) {
+            fprintf(stderr, "error: registered: this host has a record of imsi %s (migrated, "
+                    "blocked, or provisioned here): it is not a new USIM. vlte usim "
+                    "reprovision --new-secrets confirm (root), with a new K\n", imsi);
+            return 1;
+        }
+    }
+    switch (decl_read(in)) {
+    case DECL_MINE:
+        printf("already declared: instance %s (%s)\n", in->name, path);
+        return 0;
+    case DECL_NONE:
+        break;
+    default:
+        fprintf(stderr, "error: registered: %s exists and is not the declaration of these "
+                "secrets (the configuration changed since, or it is not root's 0600 file): "
+                "remove it as root, then declare again\n", path);
+        return 1;
+    }
+    usim_state_name(imsi, hn);
+    usim_identity_digest(in->id, vd);
+    hex16(vd, hd);
+    snprintf(text, sizeof(text), DECL_MAGIC "\nusim %s\nidentity %s\ndeclared-at %lld\n", hn,
+             hd, (long long)time(NULL));
+    rc = host_file_write(name, text, 0600, true);
+    if (rc != 0) {
+        fprintf(stderr, "error: io: %s: %s; nothing declared\n", path, strerror(-rc));
+        return 1;
+    }
+    printf("declared: instance %s's USIM is provisioned as new at its next start by the "
+           "unit (%s, used once). It is your statement that its K/OPc never authenticated "
+           "anywhere; to withdraw it before that start, remove the file\n", in->name, path);
+    return 0;
+}
+
+/* Instances started together wait for each other on the registry lock,
+ * which the module itself gives up after one second ("locked: retry"):
+ * prestart retries, within this bound. */
+#define AUTO_LOCK_MS 30000
+
+static bool auto_retry(enum usim_st_err r, long long deadline)
+{
+    if (r != USIM_ST_LOCKED || now_ms() >= deadline)
+        return false;
+    sleep_ms(100);
+    return true;
+}
+
+/* prestart (root, the unit's ExecStartPre; the state directory exists). */
+static int prestart(struct inst *in)
+{
+    long long deadline = now_ms() + AUTO_LOCK_MS;
+    char why[2048], found[2048] = "", name[96], path[1200];
+    const char *imsi = in->cfg.sim.imsi;
+    struct usim_paths p = g_p;
+    struct usim_prov pv = { .how = USIM_PROV_NEW_DECLARED };
+    enum usim_st_err r = meta_state_quiet(why, sizeof(why));
+    int fate = 0;
+
+    decl_name(in, name, sizeof(name));
+    snprintf(path, sizeof(path), "%s/%s", host_dir(), name);
+    if (r == USIM_ST_MIGRATION_PENDING) {
+        /* No registry.meta. The host is initialised only without any local
+         * trace of an earlier one: no witness, no USIM state, and (in
+         * setup-host itself, under the registry lock) no entry and no
+         * unknown name. */
+        if (witness_present()) {
+            witness_refusal("the automatic initialisation is");
+            return 1;
+        }
+        if (state_traces(in, found, sizeof(found))) {
+            fprintf(stderr, "error: registry: the automatic initialisation is refused: a "
+                    "USIM state exists (%s) without registry.meta: vlte usim recover "
+                    "--rebuild-registry confirm (root)\n", found);
+            return 1;
+        }
+        do {
+            usim_refusal_capture(why, sizeof(why));
+            r = usim_registry_setup_host(&g_p);
+            usim_refusal_capture(NULL, 0);
+        } while (auto_retry(r, deadline));
+        if (r == USIM_ST_REGISTERED) {
+            /* Another instance, started at the same time, wrote it. */
+            r = meta_state_quiet(why, sizeof(why));
+        } else if (r == USIM_ST_OK) {
+            printf("host initialised: registry.meta written, no USIM seeded (no local trace "
+                   "of an earlier registry or USIM state)\n");
+        }
+        auto_stop("meta");
+    }
+    if (r != USIM_ST_OK)
+        return done(r, why, "");
+    if (!witness_present() && witness_write() != 0)
+        return 1;
+    auto_stop("witness");
+
+    usim_refusal_capture(why, sizeof(why));
+    r = usim_registry_entry_check(&g_p, imsi, in->id, NULL);
+    usim_refusal_capture(NULL, 0);
+    enum decl d = decl_read(in);
+    if (r == USIM_ST_OK) {
+        if (d != DECL_NONE && host_file_remove(name) == 0)
+            printf("declaration %s removed: this USIM is provisioned\n", path);
+        printf("usim: provisioned, nothing to do\n");
+        return 0;
+    }
+    if (d == DECL_NONE) {
+        /* Not this step's to resolve: the daemon reports the state and the
+         * verb that resolves it. */
+        printf("usim: no entry of this USIM and no declaration: nothing provisioned\n");
+        return 0;
+    }
+    if (d != DECL_MINE) {
+        fprintf(stderr, "error: identity: %s is not the declaration of the configured "
+                "secrets (they changed since it was made, or it is not root's 0600 file): "
+                "nothing provisioned; remove it, then vlte usim declare-new IMSI confirm "
+                "(root)\n", path);
+        return 1;
+    }
+    if (usim_registry_meta_fate(&g_p, imsi, &fate) != USIM_ST_OK) {
+        fprintf(stderr, "error: registry: registry.meta could not be read again; nothing "
+                "changed\n");
+        return 1;
+    }
+    if (fate != 0) {
+        /* Used, or void from the start: this host records the USIM. */
+        host_file_remove(name);
+        fprintf(stderr, "error: registered: this host has a record of imsi %s: its "
+                "declaration is void and was removed; see vlte status (sim.usim_state) for "
+                "the verb that resolves it\n", imsi);
+        return 1;
+    }
+    p.state_dir = in->state_dir;
+    do {
+        usim_refusal_capture(why, sizeof(why));
+        r = usim_state_provision_check(&p, imsi, in->id, &pv);
+        usim_refusal_capture(NULL, 0);
+    } while (auto_retry(r, deadline));
+    if (r != USIM_ST_OK)
+        return done(r, why[0] ? why : "the provisioning would be refused; the declaration "
+                    "is kept", "");
+    /* The statement is used up before the first write of the USIM. */
+    int rc = host_file_remove(name);
+    if (rc != 0) {
+        fprintf(stderr, "error: io: %s could not be removed (%s): nothing provisioned\n",
+                path, strerror(-rc));
+        return 1;
+    }
+    auto_stop("consumed");
+#ifdef USIM_STATE_TESTING
+    {
+        const char *s = getenv("VLTE_USIM_TEST_AUTO_STOP");
+        if (s && !strcmp(s, "entry"))
+            usim_test_fail(UT_ENTRY_TMP, 1, true);
+    }
+#endif
+    do {
+        usim_refusal_capture(why, sizeof(why));
+        r = usim_state_provision(&p, imsi, in->id, &pv);
+        usim_refusal_capture(NULL, 0);
+    } while (auto_retry(r, deadline));
+    if (r != USIM_ST_OK)
+        fprintf(stderr, "error: the declaration of instance %s was used and its USIM is not "
+                "provisioned: vlte status (sim.usim_state) names what resolves it; when it "
+                "reads never_provisioned, nothing was recorded: declare it again\n", in->name);
+    return done(r, why, "provisioned (new-declared, from the instance's declaration)");
+}
+
 static int confirmed(int argc, char **argv, int want)
 {
     if (argc != want || strcmp(argv[argc - 1], "confirm")) {
@@ -1177,10 +1679,30 @@ static int verb(int argc, char **argv)
         if (macos_group() != 0)
             return 1;
 #endif
+        /* The witness without registry.meta: a registry was lost here. */
+        if (meta_state_quiet(why, sizeof(why)) == USIM_ST_MIGRATION_PENDING &&
+            witness_present()) {
+            witness_refusal("setup-host");
+            return 1;
+        }
         usim_refusal_capture(why, sizeof(why));
         r = usim_registry_setup_host(&g_p);
         usim_refusal_capture(NULL, 0);
+        if (r == USIM_ST_OK && witness_write() != 0)
+            return 1;
         return done(r, why, "setup-host: registry.meta written, no USIM seeded");
+    }
+    if (!strcmp(v, "prestart")) {
+        if (argc != 1 || g_n != 1)
+            return usage();
+        return prestart(&g_inst[0]);
+    }
+    if (!strcmp(v, "declare-new")) {
+        if (!confirmed(argc, argv, 3))
+            return 2;
+        if (!(in = one(argv[1])))
+            return 2;
+        return declare_new(in);
     }
     if (!strcmp(v, "provision")) {
         if (!confirmed(argc, argv, 4))
@@ -1225,6 +1747,11 @@ static int verb(int argc, char **argv)
             usim_refusal_capture(why, sizeof(why));
             r = usim_registry_rebuild(&g_p, cfg, g_n, &rep);
             usim_refusal_capture(NULL, 0);
+            if (r == USIM_ST_OK && !witness_present() && witness_write() != 0)
+                return 1;
+            if (r == USIM_ST_MIGRATION_PENDING && witness_present())
+                witness_refusal("recover --rebuild-registry has nothing to rebuild from and "
+                                "setup-host is");
             if (r == USIM_ST_OK)
                 printf("registry rebuilt: %u proven, %u exhausted, %u without a valid entry "
                        "(reprovision --new-secrets), %u other entries left\n",
@@ -1367,14 +1894,24 @@ int main(int argc, char **argv)
                 "give no --config\n", conf_dir());
         return 2;
     }
+    bool pre = !strcmp(v, "prestart"), declare = !strcmp(v, "declare-new");
     for (size_t k = 0; k < g_n; k++) {
         if (!g_inst[k].name)
             return usage();
         /* The rebuild never needs a state directory (review I-5): it reads
-         * the registry only, and a state file where one is found. */
-        if ((rc = load(&g_inst[k], user_verb && !is_root(), is_root() && !rebuild,
-                       false)) != 0)
+         * the registry only, and a state file where one is found. A
+         * declaration is made before the first start: no directory yet. */
+        rc = load(&g_inst[k], user_verb && !is_root(), is_root() && !rebuild && !declare, pre);
+        if (rc == -1 && g_n == 1) {
+            printf("usim: instance %s has no SIM: nothing to do\n", g_inst[k].name);
+            return 0;
+        }
+        if (rc != 0)
             return rc;
     }
+    /* setup-host and prestart write the witness themselves, once
+     * registry.meta is there. */
+    if (is_root() && strcmp(v, "setup-host") && !pre && witness_adopt() != 0)
+        return 1;
     return verb(argc - i, argv + i);
 }
