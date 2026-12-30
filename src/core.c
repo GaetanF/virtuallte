@@ -2536,14 +2536,14 @@ const struct usb_function_ops *core_usb_function_ops(void)
 }
 
 /*
- * Wake of the EP0 loop for the control socket (A1, A5 coordination point)
- * and every producer of tick work (AT input, engine snapshot, IMS, ...):
+ * Wake of the EP0 loop for the control socket and every producer of tick work
+ * (AT input, engine snapshot, IMS, ...):
  * usb_dev_wake_ep0(), callable from any thread, the EP0 thread included,
- * without blocking, and latched: a wake raised during the tick (the A1
- * self-re-wake after CTL_DRAIN_PER_TICK, ctl_client_done) makes the loop
- * tick again at once. It must NOT be usb_dev_interrupt(): that is the
- * backends' stop primitive and aborts every endpoint transfer in flight
- * with EINTR (truncated AT replies, lost downlink NTBs on usbip).
+ * without blocking, and latched: a wake raised during the tick (the
+ * self-re-wake after CTL_DRAIN_PER_TICK, ctl_client_done) makes the loop tick
+ * again at once. It must NOT be usb_dev_interrupt(): that is the backends'
+ * stop primitive and aborts every endpoint transfer in flight with EINTR
+ * (truncated AT replies, lost downlink NTBs on usbip).
  */
 void core_wake_ep0(void *arg)
 {

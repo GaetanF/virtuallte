@@ -115,8 +115,8 @@ static void test_spi_unique_across_sets(void)
 }
 
 /* No SPI of any existing SA is drawn, outbound ones included: the
- * P-CSCF's spi_pc and spi_ps (TS 33.203 §7.1, 33203.txt:1318, a guard
- * against reflection attacks). */
+ * P-CSCF's spi_pc and spi_ps (TS 33.203 §7.1, a guard against reflection
+ * attacks). */
 static void test_spi_avoids_peer_spis(void)
 {
     static const struct ims_sec_local live[1] = { { 1000, 1001, 5110, 5150 } };
@@ -671,8 +671,8 @@ static void test_retransmitted_challenge_no_reinstall_counters_kept(void)
     printf("test_retransmitted_challenge_no_reinstall_counters_kept: ok\n");
 }
 
-/* One registration procedure at a time (33203.txt:1561): a new 401 while
- * a temporary set exists replaces it. */
+/* One registration procedure at a time (TS 33.203 §7.4.1a): a new 401 while a
+ * temporary set exists replaces it. */
 static void test_new_challenge_replaces_temporary(void)
 {
     struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
@@ -816,7 +816,8 @@ static void test_registered_lifetime_max_rule(void)
     ims_ipsec_destroy(ip);
 
     /* Re-authentication with 900 s left on the old set, expires 600: the
-     * new set gets the old one's 900 s (24229a.txt:5484, 33203.txt:1575). */
+     * new set gets the old one's 900 s (TS 24.229 §5.1.1.5.1, TS 33.203
+     * §7.4.1a). */
     ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
     register_set(ip, GCM, 1, CK1, IK1, 3600, NOW0);
     {
@@ -1601,7 +1602,7 @@ static void test_cur_expiry_wipes(void)
 }
 
 /* The new offer of a re-authentication draws none of the SPIs in use,
- * outbound included (33203.txt:1318): the RNG first returns the old set's
+ * outbound included (TS 33.203 §7.1): the RNG first returns the old set's
  * spi_pc, then its spi_ps. */
 static void test_reaka_offer_avoids_live_spis(void)
 {
@@ -1629,9 +1630,9 @@ static void test_reaka_offer_avoids_live_spis(void)
     printf("test_reaka_offer_avoids_live_spis: ok\n");
 }
 
-/* A new offer never repeats the pending one (24229a.txt:5499: new spi_uc,
- * spi_us and port_uc), whether it was never installed or its temporary set
- * was dropped: the RNG replays the first offer's draws. */
+/* A new offer never repeats the pending one (TS 24.229 §5.1.1.5.3: new spi_uc,
+ * spi_us and port_uc), whether it was never installed or its temporary set was
+ * dropped: the RNG replays the first offer's draws. */
 static void test_new_offer_avoids_pending_offer(void)
 {
     for (int path = 0; path < 2; path++) {
@@ -1697,8 +1698,8 @@ static void test_reaka_offer_avoids_both_sets(void)
 
 /* With cur and a temporary set held, a new offer (a REGISTER answered by a
  * MAC-invalid 401 before the caller dropped the temporary set) draws
- * neither of the temporary set's P-CSCF SPIs (33203.txt:1318): the RNG
- * returns its spi_pc, then its spi_ps. */
+ * neither of the temporary set's P-CSCF SPIs (TS 33.203 §7.1): the RNG returns
+ * its spi_pc, then its spi_ps. */
 static void test_offer_avoids_temporary_set_spis(void)
 {
     struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_STANDARD);
@@ -1823,7 +1824,7 @@ static void test_refused_challenge_keeps_every_set(void)
 }
 
 /* The P-CSCF's spi_pc or spi_ps equal to an SPI of cur or old, inbound or
- * outbound (33203.txt:1318: the P-CSCF picks SPIs no existing SA uses):
+ * outbound (TS 33.203 §7.1: the P-CSCF picks SPIs no existing SA uses):
  * refused with R_SPI_CLASH, every set kept; a 401 with fresh SPIs then
  * passes. With cur alone, with cur and old, with cur and a temporary set
  * (cur's SPIs only: the temporary set goes with the new 401, see
@@ -1881,11 +1882,10 @@ static void test_server_spi_of_held_set_refused(void)
 }
 
 /* A second 401 (new RAND) whose spi_pc/spi_ps are the first 401's: the
- * earlier authentication ends with it (33203.txt:1561), its temporary set
- * is deleted before the new one is installed, so its SPIs are no existing
- * SA (:1318). Accepted, the temporary set replaced; at initial
- * registration and at a re-authentication, on the same offer and on a new
- * one. */
+ * earlier authentication ends with it (TS 33.203 §7.4.1a), its temporary set
+ * is deleted before the new one is installed, so its SPIs are no existing SA
+ * (§7.1). Accepted, the temporary set replaced; at initial registration and at
+ * a re-authentication, on the same offer and on a new one. */
 static void test_rechallenge_may_reuse_temporary_spis(void)
 {
     char srv[256];
@@ -2367,7 +2367,7 @@ static void test_names_complete(void)
 
 
 /* ------------------------------------------------------------------------ */
-/* the Wireshark export (A24)                                                */
+/* the Wireshark export                                                */
 /* ------------------------------------------------------------------------ */
 
 static void hexs(const uint8_t *b, size_t n, char *out)
@@ -2394,10 +2394,10 @@ static int lines_of(char *buf, char *line[8])
 
 /* Wireshark 4.6.10's labels (the esp_sa UAT), and each key from the
  * vectors: aes-gcm-us CK_ESP || the SA's salt and no authentication
- * key (RFC 4106 §8.1); the CBC suites CK_ESP and IK_ESP (33203.txt:1850,
- * :1852, :1882); the SAs in slot order, each with its own SPI and the
- * addresses of its direction; every line within IMS_IPSEC_EXPORT_LINE_MAX
- * with the longest addresses. */
+ * key (RFC 4106 §8.1); the CBC suites CK_ESP and IK_ESP (TS 33.203 annex I);
+ * the SAs in slot order, each with its own SPI and the addresses of its
+ * direction; every line within IMS_IPSEC_EXPORT_LINE_MAX with the longest
+ * addresses. */
 static void test_export_wireshark_suites(void)
 {
     static const struct {
@@ -2462,7 +2462,7 @@ static void test_export_wireshark_suites(void)
                 abort();
             }
         }
-        /* SHA-1-96: IK_IM followed by 32 zero bits (33203.txt:1850). */
+        /* SHA-1-96: IK_IM followed by 32 zero bits (TS 33.203 annex I). */
         if (k[t].esp == IMS_ESP_SUITE_HMAC_SHA1_AES_CBC)
             assert(keys.ik_len == 20 && !strcmp(ik + 32, "00000000"));
         /* The longest lines: the widest addresses. */

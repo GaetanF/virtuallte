@@ -74,8 +74,8 @@ struct ims_svc_ipsec {
 
     /* --- worker-thread only --- */
     struct ims_ipsec *ip;          /* NULL unless required */
-    /* The inner capture (A23): the SIP in clear as it enters ESP and as
-     * it leaves it, opened and written by the worker. NULL: none. */
+    /* The inner capture: the SIP in clear as it enters ESP and as it leaves it,
+     * opened and written by the worker. NULL: none. */
     struct pcap_writer *inner_pcap;
     uint16_t port_us;              /* what the engine was last given */
     bool sweep_due;                /* a set may have gone: stop its transactions */
@@ -102,7 +102,7 @@ struct ims_svc_ipsec {
      * the set the REGISTER answer being handled came on, a 401 ignored as
      * a retransmission (the attempt then waits for the set's expiry), and
      * integrity check failures seen on the temporary set when the REGISTER
- * answering the challenge went unanswered. */
+     * answering the challenge went unanswered. */
     ims_ipsec_set_id auth_set;
     ims_ipsec_set_id rsp_set;
     /* The set in use at the worker's last IPsec pass (0: none). */
@@ -114,8 +114,8 @@ struct ims_svc_ipsec {
     bool auth_in_flight;
     /* The Security-Verify of the authentication in progress (its 401's
      * Security-Server, mirrored), and that of the last successful one,
-     * which the REGISTERs sent on its set carry (TS 24.229 §5.1.1.4.2,
-     * 24229a.txt:5403; §5.1.1.6.2, :5649). "" : none. */
+     * which the REGISTERs sent on its set carry (TS 24.229 §5.1.1.4.2;
+     * §5.1.1.6.2). "" : none. */
     char auth_verify[IMS_SECAGREE_HDR_MAX];
     char last_verify[IMS_SECAGREE_HDR_MAX];
 
@@ -387,7 +387,7 @@ int ims_voice_queue_media(struct ims_service *svc, uint16_t dst_port,
  * binding (ims_reg_loss_of_request), the loss is recorded, and the next
  * worker cycle invalidates the registration if `binding` is still the
  * current one.
-  * Returns true when that end lost the binding.
+ * Returns true when that end lost the binding.
  */
 bool ims_service_request_ended(struct ims_service *svc, uint32_t binding,
                                const struct ims_sip_result *res,
@@ -437,11 +437,11 @@ void ims_svc_ipsec_follow_registration(struct ims_service *svc);
  * Before a REGISTER is built: its security agreement (ipsec = required).
  * An initial REGISTER, or one answering an invalid challenge, carries a
  * new offer (fresh spi_uc, spi_us and port_uc, port_us kept: TS 24.229
- * §5.1.1.2.2, §5.1.1.5.3, 24229a.txt:5179, :5499); the one answering a
- * challenge on its temporary set repeats the challenged offer and carries
- * the Security-Verify (:5481). The Contact is on port_us. Without IPsec,
- * nothing: the historical REGISTER. -1 when no offer could be made: the
- * REGISTER is not sent (a local failure, tried again later).
+ * §5.1.1.2.2, §5.1.1.5.3); the one answering a challenge on its temporary set
+ * repeats the challenged offer and carries the Security-Verify (§5.1.1.5.1).
+ * The Contact is on port_us. Without IPsec, nothing: the historical REGISTER.
+ * -1 when no offer could be made: the REGISTER is not sent (a local failure,
+ * tried again later).
  */
 int ims_svc_ipsec_before_register(struct ims_service *svc);
 /* Before the registration judges a 401 to a REGISTER: its Security-Server
@@ -466,10 +466,9 @@ void ims_svc_register_sec_failed(struct ims_service *svc, int status,
  * The registration judged its 401 valid (IMS_REG_EV_SEND with the keys):
  * the temporary set installed from the 401's Security-Server and the keys
  * (wiped at once), the REGISTER answering it marked for that set with the
- * Security-Verify (TS 24.229 §5.1.1.5.1, 24229a.txt:5468-5481). An invalid
- * one (MAC, SQN): no temporary set, an earlier one deleted
- * (24229a.txt:5493-5499). -1: the set could not be installed (sec_reason
- * says why): the security agreement failed.
+ * Security-Verify (TS 24.229 §5.1.1.5.1). An invalid one (MAC, SQN): no
+ * temporary set, an earlier one deleted (§5.1.1.5.3). -1: the set could not be
+ * installed (sec_reason says why): the security agreement failed.
  */
 int ims_svc_ipsec_challenged(struct ims_service *svc);
 /*
@@ -481,10 +480,10 @@ bool ims_svc_ipsec_register_answer(struct ims_service *svc,
                                    const struct ims_sip_result *res);
 /*
  * After it (ev its event, status the answer's): on the 200 over the
- * temporary set, the set established (TS 33.203 §7.4, 33203.txt:1573); on
- * any other end of the REGISTER that answered the challenge, the temporary
- * set deleted (33203.txt:1577); a 401 ignored as a retransmission waits
- * for the set's expiry (24229a.txt:5489).
+ * temporary set, the set established (TS 33.203 §7.4); on any other end of the
+ * REGISTER that answered the challenge, the temporary set deleted (§7.4.1a); a
+ * 401 ignored as a retransmission waits for the set's expiry (TS 24.229
+ * §5.1.1.5.1).
  */
 void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event ev,
                                      int status);
@@ -493,10 +492,10 @@ void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event
  * (-EACCES). Under svc->lock (the published snapshot). */
 bool ims_svc_ipsec_unusable_locked(const struct ims_service *svc);
 /* A 2xx to the REGISTER answering the challenge that did not come on its
- * temporary set (33203.txt:1563: a message on the incorrect SA is
- * discarded): counted, never a registration; the caller ends the
- * attempt as a failed security agreement. Below the engine already
- * discards it; this holds without that. */
+ * temporary set (TS 33.203 §7.4.1a: a message on the incorrect SA is
+ * discarded): counted, never a registration; the caller ends the attempt as a
+ * failed security agreement. Below the engine already discards it; this holds
+ * without that. */
 bool ims_svc_ipsec_wrong_set_2xx(struct ims_service *svc, const struct ims_sip_result *res);
 /* Worker: the cur set expired while registered (an initial registration
  * is due), or the temporary set while an ignored 401 waited for it. */

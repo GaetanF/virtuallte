@@ -17,7 +17,7 @@
 /* The UE's unprotected SIP port. */
 #define IMS_SIP_UE_PLAIN_PORT 5062
 
-/* Default [ims] ipsec_port_range (design §5.2). */
+/* Default [ims] ipsec_port_range. */
 #define IMS_IPSEC_PORT_LO_DEFAULT 5100u
 #define IMS_IPSEC_PORT_HI_DEFAULT 5199u
 /* One port_us, plus one port_uc for each of the old, the new and the

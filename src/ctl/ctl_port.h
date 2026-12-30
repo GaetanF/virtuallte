@@ -54,7 +54,7 @@ typedef void (*ctl_exec_fn)(struct ctl_client *c, const char *id,
 
 /* Asks the EP0 thread to run ctl_port_tick() soon. Called from the I/O
  * thread after queueing requests, and from the EP0 thread itself when
- * work remains (A1). Must be thread-safe and non-blocking. */
+ * work remains. Must be thread-safe and non-blocking. */
 typedef void (*ctl_wake_fn)(void *arg);
 
 /* unlink(path) -- the caller must hold the instance lock --, then bind,

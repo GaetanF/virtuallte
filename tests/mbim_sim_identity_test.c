@@ -264,8 +264,8 @@ static void test_packet_service_set_refusals(void)
 }
 
 /* The radio is off: the attach cannot be done, and the answer says so at
- * once (errata 10.5.10.8, MBIM_STATUS_RADIO_POWER_OFF = 20, Table 9-15
- * mbim10-errata1.txt:3014). Nothing is recorded as the host's wish. */
+ * once (errata 10.5.10.8, MBIM_STATUS_RADIO_POWER_OFF = 20, Table 9-15).
+ * Nothing is recorded as the host's wish. */
 static void test_packet_service_set_attach_radio_off(void)
 {
     struct modem_state st;

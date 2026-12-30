@@ -57,7 +57,7 @@ void ue_forbidden_on_registered(struct ue_forbidden *f, const uint8_t plmn[3],
                                 uint32_t tac);
 
 /* T3247 expired: the entries stored for a reject that was not integrity
- * protected leave both lists (24501.txt:4397); the others stay. */
+ * protected leave both lists (TS 24.501 §5.3.20.2); the others stay. */
 void ue_forbidden_remove_nonint(struct ue_forbidden *f);
 
 /* The rnd of ue_forbidden_add_ta, from the system entropy source (each

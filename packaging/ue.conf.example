@@ -110,7 +110,7 @@ enabled=false
 # host). profile: mbim-acm (default; "mbim" is an alias) or mbim-acm-audio
 # (the same device plus a USB Audio Class 1 sound card, 8 kHz mono, carrying
 # the call audio; needs isochronous transfers, so backend=usbip). vid/pid
-# default to the historical 2c7c:0800.
+# default to 2c7c:0800.
 [usb]
 backend=raw-gadget
 profile=mbim-acm

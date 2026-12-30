@@ -1,6 +1,6 @@
 /*
- * Linux side of the isochronous qualification (libusb over vhci_hcd).
- * Test tool only. Talks to tools/usb-qual/iso_gate_dev through `usbip attach`.
+ * Linux side of the isochronous test (libusb over vhci_hcd). Test tool only.
+ * Talks to tools/usb-qual/iso_gate_dev through `usbip attach`.
  *
  *   iso_gate_client run [seconds]   stream, cancel, alt 1->0->1, verify
  *   iso_gate_client until-gone      stream until the device disappears

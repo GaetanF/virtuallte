@@ -356,7 +356,7 @@ static uint64_t set_expiry(const struct ipsec_set *s)
 }
 
 /* Moves set i's expiry to at when that is later: a lifetime is never
- * shortened (33203.txt:1581). */
+ * shortened (TS 33.203 §7.4.1a). */
 static void extend(struct ims_ipsec *ip, int i, uint64_t at)
 {
     uint64_t before;
@@ -379,7 +379,7 @@ static uint64_t reg_expiry(uint32_t expires_s, uint64_t now_ms)
 }
 
 /* Old goes once a message came on the new set and none of its
- * transactions is pending (24229a.txt:5487, 33203.txt:1575). */
+ * transactions is pending (TS 24.229 §5.1.1.5.1, TS 33.203 §7.4.1a). */
 static void maybe_retire_old(struct ims_ipsec *ip)
 {
     if (ip->old >= 0 && ip->new_rx && ip->s[ip->old].pending == 0)
@@ -455,12 +455,12 @@ int ims_ipsec_offer(struct ims_ipsec *ip, char *sc, size_t cap)
     if (!ip || !sc || cap == 0)
         return -1;
     /* The pending offer, or the one a failed offer withdrew: the new one
-     * takes new spi_uc, spi_us and port_uc (24229a.txt:5499), installed or
-     * not. */
+     * takes new spi_uc, spi_us and port_uc (TS 24.229 §5.1.1.5.3), installed
+     * or not. */
     if (ip->offered || ip->offer_stale)
         live[n++] = ip->offer;
     /* Every set held, its local values and the P-CSCF's SPIs: inbound and
-     * outbound (33203.txt:1318). */
+     * outbound (TS 33.203 §7.1). */
     for (int i = 0; i < 2; i++) {
         if (!ip->s[i].used)
             continue;
@@ -573,8 +573,8 @@ static enum ims_ipsec_reason judge(struct ims_ipsec *ip,
     if (ims_secagree_verify_value(&list, verify, cap) < 0)
         return refuse(ip, IMS_IPSEC_R_BAD_SERVER);
     /* 7. The P-CSCF's SPIs used by no SA of cur or old, inbound or outbound
-     * (33203.txt:1318). Not the temporary set's: this 401 ends that
-     * authentication (33203.txt:1561) and step 8 deletes it first. */
+     * (TS 33.203 §7.1). Not the temporary set's: this 401 ends that
+     * authentication (§7.4.1a) and step 8 deletes it first. */
     for (i = 0; i < 2; i++) {
         const struct ipsec_set *h = &ip->s[i];
 
@@ -635,7 +635,7 @@ enum ims_ipsec_reason ims_ipsec_on_challenge(struct ims_ipsec *ip,
     if (r != IMS_IPSEC_R_NONE)
         return r;
     /* 8. An earlier temporary set: one registration procedure at a time
-     * (33203.txt:1561). A retiring old set: at most two sets are held. */
+     * (TS 33.203 §7.4.1a). A retiring old set: at most two sets are held. */
     drop_set(ip, ip->next);
     drop_set(ip, ip->old);
     i = ip->s[0].used ? 1 : 0;
@@ -708,13 +708,13 @@ void ims_ipsec_on_registered(struct ims_ipsec *ip, uint32_t expires_s, uint64_t 
         return;
     }
     /* The longest of the previous set's lifetime and the registration's
-     * plus 30 s (24229a.txt:5484, 33203.txt:1575). */
+     * plus 30 s (TS 24.229 §5.1.1.5.1, TS 33.203 §7.4.1a). */
     at = reg_expiry(expires_s, now_ms);
     if (ip->cur >= 0 && set_expiry(&ip->s[ip->cur]) > at &&
         set_expiry(&ip->s[ip->cur]) != UINT64_MAX)
         at = set_expiry(&ip->s[ip->cur]);
     extend(ip, ip->next, at);
-    /* New requests on the new set at once (24229a.txt:5485). */
+    /* New requests on the new set at once (TS 24.229 §5.1.1.5.1). */
     if (ip->cur >= 0) {
         ip->old = ip->cur;
         ip->new_rx = false;
@@ -834,8 +834,8 @@ int ims_ipsec_protect(struct ims_ipsec *ip, const struct ims_ipsec_tx *tx,
     }
     if (len > sizeof(ip->scratch))
         return IMS_ESP_E_TOO_BIG;
-    /* Requests and responses alike from port_uc to port_ps (33203.txt:1357,
-     * :1369); the UDP checksum follows the ports. */
+    /* Requests and responses alike from port_uc to port_ps (TS 33.203 §7.1); the
+     * UDP checksum follows the ports. */
     memcpy(ip->scratch, ip_udp, len);
     udp = ip->scratch + hl;
     sp = rd16(udp);
@@ -954,10 +954,10 @@ void ims_ipsec_tick(struct ims_ipsec *ip, uint64_t now_ms)
     for (int i = 0; i < 2; i++) {
         if (!ip->s[i].used || now_ms < set_expiry(&ip->s[i]))
             continue;
-        /* The UE deletes any SA whose lifetime is exceeded (33203.txt:1583). */
+        /* The UE deletes any SA whose lifetime is exceeded (TS 33.203 §7.4.1a). */
         ims_esp_tick(&ip->s[i].esp, now_ms);
         if (i == ip->next)
-            ip->reason = IMS_IPSEC_R_TEMP_EXPIRED;     /* 24229a.txt:5489 */
+            ip->reason = IMS_IPSEC_R_TEMP_EXPIRED;     /* TS 24.229 §5.1.1.5.1 */
         else if (i == ip->cur)
             cur_gone = true;
         drop_set(ip, i);

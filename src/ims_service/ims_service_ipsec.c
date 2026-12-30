@@ -3,23 +3,23 @@
  * policy on what leaves and what is taken, the ESP of each SIP datagram,
  * the sets' expiry and the transactions of the sets that go.
  *
- * TS 33.203 §7.1 (33203.txt:1379): with the security associations, the
- * only unprotected SIP is the REGISTER of the initial registration and its
- * responses; everything else is protected. Here, with ipsec = required:
+ * TS 33.203 §7.1: with the security associations, the only unprotected SIP is
+ * the REGISTER of the initial registration and its responses; everything else
+ * is protected. Here, with ipsec = required:
  *  - out: a datagram carrying a set's tag (ims_sip_engine_set_security) is
  *    protected on that set (the authentication REGISTER on the one its
  *    challenge created), and never sent in plaintext when that fails; one
  *    without a tag leaves only if it is a REGISTER request, not answering
  *    a challenge, while no set is installed (the bootstrap);
  *  - in: ESP is opened and handed to the engine with its set's tag (on the
- *    temporary set only the REGISTER's responses, 33203.txt:1563);
- *    plaintext is taken only as the non-2xx response to the bootstrap
- *    REGISTER while its offer is pending, or to the authentication
- *    REGISTER while there is no cur (SM1 was unprotected, so are its
- *    failure messages: 33203.txt:1577, :1383-1387). A plaintext 2xx to the
- *    pending bootstrap REGISTER would be a registration without security
- *    associations: never delivered, the registration fails for IPsec
- *    (R_UNPROTECTED_OK); one that matches no pending REGISTER is dropped.
+ *    temporary set only the REGISTER's responses, TS 33.203 §7.4.1a);
+ *    plaintext is taken only as the non-2xx response to the bootstrap REGISTER
+ *    while its offer is pending, or to the authentication REGISTER while there
+ *    is no cur (SM1 was unprotected, so are its failure messages: §7.4.1a,
+ *    §7.1). A plaintext 2xx to the pending bootstrap REGISTER would be a
+ *    registration without security associations: never delivered, the
+ *    registration fails for IPsec (R_UNPROTECTED_OK); one that matches no
+ *    pending REGISTER is dropped.
  * With ipsec = disabled there is no ims_ipsec and everything is as it
  * was: plaintext out, SIP in, ESP dropped and counted.
  *
@@ -61,7 +61,7 @@ static ims_ipsec_set_id set_in_role(const struct ims_ipsec *ip, uint8_t role)
 }
 
 /* A new transaction goes on cur, the authentication REGISTER on the set
- * its challenge created (33203.txt:1563-1571); none: plaintext. */
+ * its challenge created (TS 33.203 §7.4.1a); none: plaintext. */
 static ims_sip_set_tag ops_pick(void *user, bool auth_register)
 {
     struct ims_service *svc = user;
@@ -88,7 +88,7 @@ static bool ops_alive(void *user, ims_sip_set_tag tag)
 }
 
 /* A 2xx to the authentication REGISTER on a set other than its own: the
- * engine discarded it (33203.txt:1563). */
+ * engine discarded it (TS 33.203 §7.4.1a). */
 static void ops_wrong_set(void *user, ims_sip_set_tag got)
 {
     struct ims_service *svc = user;
@@ -270,8 +270,8 @@ int ims_svc_ipsec_worker_start(struct ims_service *svc)
     cfg.policy = svc->ips.policy;
     cfg.port_lo = svc->ips.port_lo;
     cfg.port_hi = svc->ips.port_hi;
-    /* The temporary set lives reg-await-auth (24229a.txt:14132), the
-     * stack's own Timer F doubled (ims_sip_engine_reg_await_auth_ms). */
+    /* The temporary set lives reg-await-auth (TS 24.229 §7.8), the stack's own
+     * Timer F doubled (ims_sip_engine_reg_await_auth_ms). */
     cfg.reg_await_auth_ms = ims_sip_engine_reg_await_auth_ms(svc->engine);
     if (ims_ipsec_create(&svc->ips.ip, &cfg) != 0) {
         LOG_ERR(IMS, "IMS IPsec: no security association state (ports %u-%u)",
@@ -362,11 +362,11 @@ int ims_svc_ipsec_before_register(struct ims_service *svc)
         reg->auth_register = false;
     svc->ips.auth_in_flight = reg->auth_register;
     if (!reg->auth_register) {
-        /* Every REGISTER offers anew: the initial one (24229a.txt:5179),
-         * a refresh (§5.1.1.4.2, :5402) and a de-REGISTER (§5.1.1.6.2,
-         * :5648): new spi_uc, spi_us and port_uc, port_us kept. A refresh
-         * and a de-REGISTER also carry the Security-Verify of the last
-         * successful authentication (:5403, :5649); the initial one none. */
+        /* Every REGISTER offers anew: the initial one (TS 24.229 §5.1.1.2.2), a
+         * refresh (§5.1.1.4.2) and a de-REGISTER (§5.1.1.6.2): new spi_uc,
+         * spi_us and port_uc, port_us kept. A refresh and a de-REGISTER also
+         * carry the Security-Verify of the last successful authentication
+         * (§5.1.1.4.2, §5.1.1.6.2); the initial one none. */
         if (reg->state == IMS_REG_REGISTERING)
             reg->sec_verify[0] = '\0';
         else
@@ -424,7 +424,7 @@ void ims_svc_ipsec_sec_failed(struct ims_service *svc, enum ims_ipsec_reason r)
             svc->reg.state == IMS_REG_REGISTERING ? ": new REGISTER, new Call-ID"
                                                   : "");
     /* Whatever was set up for the failed attempt goes; the set in use
-     * stays (33203.txt:1577). */
+     * stays (TS 33.203 §7.4.1a). */
     if (set_in_role(x->ip, IMS_IPSEC_ROLE_CUR) || svc->reg.state == IMS_REG_REGISTERING)
         ims_ipsec_on_reauth_failed(x->ip);
     else
@@ -488,7 +488,7 @@ int ims_svc_ipsec_challenged(struct ims_service *svc)
     release_auth_txn(svc);
     if (ims_reg_take_aka_keys(reg, ck, ik, rand) != 0) {
         /* Answered as invalid (MAC, SQN): no temporary set, an earlier
-         * one deleted (24229a.txt:5493-5499); the answer offers anew. */
+         * one deleted (TS 24.229 §5.1.1.5.3); the answer offers anew. */
         if (set_in_role(x->ip, IMS_IPSEC_ROLE_NEXT)) {
             ims_ipsec_on_reauth_failed(x->ip);
             ims_svc_ipsec_after(svc);
@@ -570,7 +570,7 @@ void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event
     if (ev == IMS_REG_EV_REGISTERED) {
         if (x->auth_set && x->rsp_set == x->auth_set) {
             /* The 200 over the temporary set: it becomes cur, its lifetime
-             * the registration's (24229a.txt:5484-5485). */
+             * the registration's (TS 24.229 §5.1.1.5.1). */
             release_auth_txn(svc);
             ims_ipsec_on_registered(x->ip, svc->reg.granted_expires, ims_service_now_ms());
             ims_ipsec_get_status(x->ip, &st);
@@ -595,11 +595,11 @@ void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event
     if (!x->auth_set || (ev == IMS_REG_EV_SEND && status == 401))
         return;
     /* The same registration goes again on the challenge it answered (a
-     * 423, 24229a.txt:5123-5124, :5348-5349 for a refresh): on the
-     * temporary set still, with the same Security-Client and
-     * Security-Verify, never in plaintext nor on the old set (SM7 and all
-     * that follows protected, 33203.txt:1477; the authentication's
-     * messages on the new SA, :1569; 24229a.txt:5473). */
+     * 423, TS 24.229 §5.1.1.2.1, §5.1.1.4.1 for a refresh): on the temporary
+     * set still, with the same Security-Client and Security-Verify, never in
+     * plaintext nor on the old set (SM7 and all that follows protected, TS
+     * 33.203 §7.2; the authentication's messages on the new SA; TS 24.229
+     * §5.1.1.5.1). */
     if (ev == IMS_REG_EV_SEND &&
         (svc->reg.state == IMS_REG_REGISTERING || svc->reg.state == IMS_REG_REFRESHING) &&
         svc->reg.have_challenge && svc->reg.challenge_accepted &&
@@ -612,10 +612,10 @@ void ims_svc_ipsec_register_answered(struct ims_service *svc, enum ims_reg_event
         return;
     }
     /* Any other end of the REGISTER that answered the challenge: the
-     * temporary set is deleted, cur kept (33203.txt:1577; 24229a.txt:
-     * 5489-5490). The registration handled the answer itself. Unanswered
-     * while protected packets failed their integrity check on the set:
-     * that is the reason, kept past the flow's wipe. */
+     * temporary set is deleted, cur kept (TS 33.203 §7.4.1a; TS 24.229
+     * §5.1.1.5.1). The registration handled the answer itself. Unanswered
+     * while protected packets failed their integrity check on the set: that is
+     * the reason, kept past the flow's wipe. */
     if (status == 0 && auth_set_icv(x))
         x->icv_on_register = true;
     release_auth_txn(svc);
@@ -649,12 +649,12 @@ void ims_svc_ipsec_follow_registration(struct ims_service *svc)
      * remove, and a failure already recorded stays readable.
      * The flow's other failures keep the set in use, and the calls on it:
      * a request other than a REGISTER lost or answered 503 (the contact
-     * considered not bound, 24229a.txt:5958, :5972, which is not a
-     * de-registration of the IMPUs, 33203.txt:1583, nor associations seen
-     * "no longer active" after several protected messages, 24229a.txt:5025),
-     * a REGISTER answered 305 or 503 with a long Retry-After (whether the
-     * dialogs stop is the UE's choice, 24229a.txt:5381). The next initial
-     * REGISTER goes on that set (24229a.txt:5021); a change of P-CSCF
+     * considered not bound, TS 24.229 §5.1.2A.1.6, which is not a
+     * de-registration of the IMPUs, TS 33.203 §7.4.1a, nor associations seen
+     * "no longer active" after several protected messages, TS 24.229
+     * §5.1.1.2.1), a REGISTER answered 305 or 503 with a long Retry-After
+     * (whether the dialogs stop is the UE's choice, §5.1.1.4.1). The next
+     * initial REGISTER goes on that set (§5.1.1.2.1); a change of P-CSCF
      * removes it at the transport's rebind. */
     if (ims_ipsec_installed(svc->ips.ip) > 0 || svc->ips.icv_on_register) {
         /* The REGISTER answering the challenge went unanswered while
@@ -724,7 +724,7 @@ int ims_svc_ipsec_tx(struct ims_service *svc, const uint8_t *packet, size_t len,
     }
     /* The authentication REGISTER goes on the temporary set its
      * transaction started on, while that set is still the temporary one:
-     * never on a newer one made meanwhile (33203.txt:1563). */
+     * never on a newer one made meanwhile (TS 33.203 §7.4.1a). */
     if (meta->auth_register &&
         meta->tag != set_in_role(svc->ips.ip, IMS_IPSEC_ROLE_NEXT)) {
         svc->ips.c.tx_refused_no_sa++;
@@ -836,11 +836,11 @@ static void rx_plain(struct ims_service *svc, const struct ims_ip_item *it)
         return;
     }
     /* A failure response to the authentication REGISTER of an unprotected
-     * SM1 (no cur): unprotected too (33203.txt:1577), a response to an
-     * unprotected REGISTER's registration (33203.txt:1383-1387). Not the
-     * user authentication failure (403), protected with the new set
-     * (33203.txt:1577), nor a new challenge (401), sent on the set its
-     * REGISTER came on (24229a.txt:7034): never in plaintext. */
+     * SM1 (no cur): unprotected too (TS 33.203 §7.4.1a), a response to an
+     * unprotected REGISTER's registration. Not the user authentication failure
+     * (403), protected with the new set (§7.4.1a), nor a new challenge (401),
+     * sent on the set its REGISTER came on (TS 24.229 §5.2.2.2): never in
+     * plaintext. */
     if (k == IMS_SIP_KIND_REGISTER_RSP_OTHER && pending && auth && tag != 0 &&
         !auth_failure_status(&udp) &&
         tag == set_in_role(svc->ips.ip, IMS_IPSEC_ROLE_NEXT) &&
@@ -915,7 +915,7 @@ bool ims_svc_ipsec_has_work_locked(const struct ims_service *svc)
 }
 
 /* ------------------------------------------------------------------------ */
-/* the Wireshark export (A24)                                                */
+/* the Wireshark export                                                */
 /* ------------------------------------------------------------------------ */
 
 /* On the worker: the request's buffer filled outside the lock (its caller
@@ -1078,7 +1078,7 @@ int ims_service_test_ipsec(struct ims_service *svc, ims_service_ipsec_test_fn fn
 }
 #endif
 
-/* The sets' expiry (33203.txt:1583), and what the registration does then. */
+/* The sets' expiry (TS 33.203 §7.4.1a), and what the registration does then. */
 static void ims_svc_ipsec_tick(struct ims_service *svc, uint64_t now)
 {
     struct ims_svc_ipsec *x = &svc->ips;
@@ -1090,7 +1090,7 @@ static void ims_svc_ipsec_tick(struct ims_service *svc, uint64_t now)
         bool waited = x->await_expiry;
 
         /* No 200 within the temporary set's lifetime: the registration
-         * failed, the set deleted, the old one kept (24229a.txt:5489). */
+         * failed, the set deleted, the old one kept (TS 24.229 §5.1.1.5.1). */
         x->auth_set = 0;
         x->await_expiry = false;
         if (waited)

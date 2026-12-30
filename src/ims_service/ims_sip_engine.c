@@ -5,8 +5,7 @@
  * IPv4/UDP datagrams to ims_ip_build_udp_ipv4() on the way out, and inbound
  * datagrams parsed by ims_ip_parse_udp_ipv4() are injected with
  * pjsip_tpmgr_receive_packet(). The external resolver always answers with the
- * P-CSCF, so no DNS is ever attempted. This is the transport validated by the
- * L0 PoC (poc/pjsip/poc.c).
+ * P-CSCF, so no DNS is ever attempted.
  *
  * pjsip's transaction layer is a process-wide singleton, so at most one
  * engine exists at a time (g_engine).
@@ -289,11 +288,11 @@ static void sec_release_auth(struct ims_sip_engine *eng, const pjsip_transaction
 /*
  * Ahead of the transaction layer: the 2xx to an authentication REGISTER is
  * taken only on the set that REGISTER went on, the new inbound SA of SM12
- * (33203.txt:1573); on another set it is a message on the incorrect SA,
- * discarded (33203.txt:1563). A failure response may come on the old set
- * (SM1 protected) or the new one (the user authentication failure),
- * 33203.txt:1577; any other response on any set (24229a.txt:7045). A
- * plaintext one is the user's to rule on.
+ * (TS 33.203 §7.4.1a); on another set it is a message on the incorrect SA,
+ * discarded. A failure response may come on the old set (SM1 protected) or the
+ * new one (the user authentication failure), §7.4.1a; any other response on
+ * any set (TS 24.229 §5.2.2.2). A plaintext one is judged by the user of the
+ * engine.
  */
 static pj_bool_t sec_on_rx_response(pjsip_rx_data *rdata)
 {
@@ -501,7 +500,7 @@ static pj_status_t tp_send_msg(pjsip_transport *transport,
     }
     if (rc == 0 && tdata->msg && tdata->msg->type == PJSIP_REQUEST_MSG)
         tdata->mod_data[eng->mod.id] = (void *)TDATA_LEFT;
-    /* Synchronous: never invoke the completion callback (PoC finding). */
+    /* Synchronous: never invoke the completion callback. */
     if (rc >= 0)
         return PJ_SUCCESS;
     if (first) {

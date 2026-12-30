@@ -5,21 +5,19 @@
  * A test-side reader of the uplink RRC messages that carry the UE's
  * identity: RRCSetupRequest (UL-CCCH) and RRCSetupComplete (UL-DCCH).
  * Header-only, test code only, written from the ASN.1 of TS 38.331 j40
- * (38331.txt) and the UPER rules (X.691), with its own bit reader: it does
+ * (TS 38.331) and the UPER rules (X.691), with its own bit reader: it does
  * not use the product codec.
  *
- * UL-CCCH-Message (38331.txt:13755-13763): CHOICE c1 (1 bit, 0),
- * c1 of 4 alternatives (2 bits, rrcSetupRequest = 0), then
- * RRCSetupRequest-IEs (38331.txt:16590-16599):
+ * UL-CCCH-Message (§6.2.1): CHOICE c1 (1 bit, 0), c1 of 4 alternatives (2
+ * bits, rrcSetupRequest = 0), then RRCSetupRequest-IEs (§6.2.2):
  *   ue-Identity         InitialUE-Identity CHOICE (1 bit: 0 =
  *                       ng-5G-S-TMSI-Part1, 1 = randomValue), BIT STRING
  *                       (SIZE (39)): 39 bits
  *   establishmentCause  ENUMERATED of 16 values, no extension: 4 bits
  *   spare               BIT STRING (SIZE (1)): 1 bit
  *
- * UL-DCCH-Message (38331.txt:13799-13805): CHOICE c1 (1 bit, 0), c1 of 16
- * alternatives (4 bits, rrcSetupComplete = 2), then RRCSetupComplete
- * (38331.txt:16466-16485):
+ * UL-DCCH-Message (TS 38.331 §6.2.1): CHOICE c1 (1 bit, 0), c1 of 16
+ * alternatives (4 bits, rrcSetupComplete = 2), then RRCSetupComplete (§6.2.2):
  *   rrc-TransactionIdentifier  INTEGER (0..3): 2 bits
  *   criticalExtensions         CHOICE (1 bit, rrcSetupComplete = 0)
  *   RRCSetupComplete-IEs, no extension marker: the presence bitmap of its

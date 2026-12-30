@@ -243,7 +243,7 @@ static void test_exec(struct ctl_client *c, const char *id, const char *line,
         atomic_store(&g_exec_reply_rc, ctl_client_reply(c, "{\"late\":1}"));
         return;
     } else if (!strcmp(line, "peer")) {
-        /* The peer's credentials as accept read them (S3-5e). */
+        /* The peer's credentials as accept read them. */
         uid_t uid;
         gid_t gid;
         char buf[128];
@@ -543,8 +543,8 @@ static void test_echo_id_and_order(void)
     port_down();
 }
 
-/* S3-5e: the usim verbs check the peer: ctl_port reads its uid and gid
- * at accept (SO_PEERCRED, getpeereid). Here the peer is this process. */
+/* The usim verbs check the peer: ctl_port reads its uid and gid at accept
+ * (SO_PEERCRED, getpeereid). Here the peer is this process. */
 static void test_peer_credentials(void)
 {
     char want[64];

@@ -197,7 +197,7 @@ static inline int loopback_gnb_send_rrc(const struct loopback_gnb *g,
 #include "nas_rig_security.h"
 #include "rrc_pcch_builder.h"
 /* The rig's UE has a USIM state, provisioned in a tree of its own: no 5G
- * AKA without it (S3-5d, NR1b-2). */
+ * AKA without it. */
 #include "usim_test_tree.h"
 
 #include <stdio.h>
@@ -1266,14 +1266,13 @@ static inline bool rig_establish_security(struct engine_rig *r,
         }
     }
 
-    /* A UE that kept a current context (a radio off/on keeps it, task
-     * NR1b-R) protects its answer with it (TS 24.501 §4.4.2.6: the
-     * authentication messages are "integrity protected and ciphered using
-     * the current 5G NAS security context, if any"); the new context is
-     * taken into use only by the SMC (24501.txt:5058, NR-F6). The rig checks
-     * the answer's MAC under its own current context, the one it last took
-     * into use (s, the caller's, may be anything: it is the output). A UE
-     * with no context must answer plain. */
+    /* A UE that kept a current context (a radio off/on keeps it) protects its
+     * answer with it (TS 24.501 §4.4.2.6: the authentication messages are
+     * "integrity protected and ciphered using the current 5G NAS security
+     * context, if any"); the new context is taken into use only by the SMC
+     * (§5.4.1.3.1). The rig checks the answer's MAC under its own current
+     * context, the one it last took into use (s, the caller's, may be
+     * anything: it is the output). A UE with no context must answer plain. */
     had_ctx = r->e.ctx.nas_sec.active;
     if (r->sec_kept_valid)
         kept = r->sec_kept;

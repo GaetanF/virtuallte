@@ -1,15 +1,14 @@
 /*
  * Forbidden tracking-area and PLMN lists (TS 24.501 §5.3.13, §5.3.13A).
  *
- * 24501.txt:4176-4178: "These lists shall be erased when: a) the UE is
- * switched off, the UICC containing the USIM is removed [...]; and
+ * §5.3.13: "These lists shall be erased when: a) the UE is switched off, the
+ * UICC containing the USIM is removed [...]; and
  * b) periodically (with a period in the range 12 to 24 hours)."
- * 24501.txt:4193: "Each list shall accommodate 40 or more TAIs. When the
- * list is full and a new entry has to be inserted, the oldest entry shall be
- * deleted."
- * 24501.txt:4170-4172 (the entries leave): "a tracking area shall be
- * removed from the list [...] if the UE receives the tracking area in the
- * TAI list [...] in REGISTRATION ACCEPT".
+ * §5.3.13: "Each list shall accommodate 40 or more TAIs. When the list is full
+ * and a new entry has to be inserted, the oldest entry shall be deleted." TS
+ * 24.501 §5.3.13 (the entries leave): "a tracking area shall be removed from
+ * the list [...] if the UE receives the tracking area in the TAI list [...] in
+ * REGISTRATION ACCEPT".
  */
 #include <assert.h>
 #include <stdio.h>
@@ -172,12 +171,12 @@ static void test_registered_removes_ta(void)
 }
 
 /*
- * T3247 expiry (24501.txt:4397): "remove all tracking areas from the list
- * of "5GS forbidden tracking areas for regional provision of service" and
- * the list of "5GS forbidden tracking areas for roaming", which were
- * stored in these lists for non-integrity protected NAS reject message".
- * Each flag follows its entry as the lists shift; with both lists empty
- * the periodic clear has no deadline.
+ * T3247 expiry (TS 24.501 §5.3.20.2): "remove all tracking areas from the list
+ * of "5GS forbidden tracking areas for regional provision of service" and the
+ * list of "5GS forbidden tracking areas for roaming", which were stored in
+ * these lists for non-integrity protected NAS reject message". Each flag
+ * follows its entry as the lists shift; with both lists empty the periodic
+ * clear has no deadline.
  */
 static void test_remove_nonint_both_lists(void)
 {

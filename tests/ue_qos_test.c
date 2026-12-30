@@ -4,10 +4,10 @@
  *
  * Every vector below is built by hand, octet by octet, from the clause: the
  * test never uses the product's parser or encoder to make an expectation.
- * Octet numbers are those of figure 9.11.4.13.2 (24501.txt:39770-39810)
- * and of the packet filter list of figure 9.11.4.13.4. The rule operation
- * code is bits 8-6 of octet 7 (24501.txt:40100-40106), the DQR bit is
- * bit 5, the number of packet filters bits 4-1 (24501.txt:40096-40099).
+ * Octet numbers are those of figure 9.11.4.13.2 and of the packet filter list
+ * of figure 9.11.4.13.4. The rule operation code is bits 8-6 of octet 7 (TS
+ * 24.501 §9.11.4.13), the DQR bit is bit 5, the number of packet filters bits
+ * 4-1.
  */
 #include <assert.h>
 #include <stddef.h>
@@ -386,9 +386,9 @@ static void test_filter_contents_up_to_the_legal_maximum(void)
     size_t n, vl;
     struct ue_qos_syntax_err e;
 
-    /* The contents length is one octet (up to 255): 40 and 41 octets, the
-     * owner's local+remote IPv6 + protocol + port example (43), all kept raw
-     * and encoded back. */
+    /* The contents length is one octet (up to 255): 40 and 41 octets, a
+     * local+remote IPv6 + protocol + port example (43), all kept raw and
+     * encoded back. */
     for (size_t i = 0; i < ARRAY_LEN(sizes); i++) {
         size_t cl = contents_of(c, sizes[i]);
 
@@ -476,11 +476,11 @@ static void test_qfi_zero_and_empty_lists(void)
 {
     size_t n;
     struct ue_qos_syntax_err e;
-    /* modify, no filter change, precedence 3, QFI octet 0 (24501.txt:40102:
+    /* modify, no filter change, precedence 3, QFI octet 0 (TS 24.501 §9.11.4.13:
      * "The network shall not set the QFI value to 0") */
     static const uint8_t qfi0_mod[] = { 0x01, 0x00, 0x03, 0xC0, 0x03, 0x00 };
     /* modify, add packet filters, 0 filters: "greater than 0" for all
-     * operations but create and replace (24501.txt:40120) */
+     * operations but create and replace (TS 24.501 §9.11.4.13) */
     static const uint8_t add0[] = { 0x01, 0x00, 0x03, 0x60, 0x03, 0x01 };
     /* modify, delete packet filters, 0 identifiers (same sentence) */
     static const uint8_t del0[] = { 0x01, 0x00, 0x03, 0xA0, 0x03, 0x01 };
@@ -662,7 +662,7 @@ static void test_parse_flow_delete(void)
 
 static void test_parse_flow_bad_param_length_syntax_error(void)
 {
-    /* 5QI contents are one octet (24501.txt, "contents field contains the
+    /* 5QI contents are one octet (TS 24.501, "contents field contains the
      * binary representation of ... one octet in length"): two octets here */
     static const uint8_t five_qi_2[] = { 0x01, 0x20, 0x41, 0x01, 0x02, 0x09, 0x09 };
     /* GFBR is three octets: two here */
@@ -698,8 +698,8 @@ static void test_parse_flow_bad_param_length_syntax_error(void)
 
 static void test_flow_bit_rate_units(void)
 {
-    /* the table of unit codes, octet 1 of a bit rate (24501.txt:39638-39668),
-     * with value 1; the result in kbps, written out by hand */
+    /* the table of unit codes, octet 1 of a bit rate (TS 24.501 §9.11.4.12), with
+     * value 1; the result in kbps, written out by hand */
     static const struct { uint8_t unit; uint64_t kbps; } u[] = {
         { 0x00, 1 },                    /* "value is not used": 1 kbps (NOTE 2) */
         { 0x01, 1 }, { 0x02, 4 }, { 0x03, 16 }, { 0x04, 64 }, { 0x05, 256 },
@@ -817,7 +817,7 @@ static void test_flow_e_bit_and_count_rules(void)
 
 static void test_flow_reserved_opcode_and_qfi_zero(void)
 {
-    /* operation codes 0 and 4..7 are reserved (24501.txt:39529-39536) */
+    /* operation codes 0 and 4..7 are reserved (TS 24.501 §9.11.4.12) */
     uint8_t v[] = { 0x01, 0x20, 0x41, 0x01, 0x01, 0x09 };
     struct ue_qos_syntax_err e;
     size_t n;
@@ -832,7 +832,7 @@ static void test_flow_reserved_opcode_and_qfi_zero(void)
         }
     }
     /* QFI 0 ("no QoS flow identifier assigned") with an operation other than
-     * delete: item b) 5 (24501.txt:12129) */
+     * delete: item b) 5 (TS 24.501 §6.3.2.4) */
     {
         static const uint8_t c0[] = { 0x00, 0x20, 0x41, 0x01, 0x01, 0x09 };
         static const uint8_t m0[] = { 0x00, 0x60, 0x41, 0x01, 0x01, 0x09 };
@@ -1300,7 +1300,7 @@ static void test_apply_filter_identifiers(void)
     apply(rop, 1, NULL, 0);
     cur_m = work_m;
     /* a filter whose identifier the stored rule has replaces it (the text
-     * after d) 1, 24501.txt:12148): not an error, same count, new contents */
+     * after d) 1, TS 24.501 §6.3.2.4): not an error, same count, new contents */
     rop_add_pf(&rop[0], 1, 1);
     apply(rop, 1, NULL, 0);
     assert(res.outcome == UE_QOS_OK && work_m.rules[0].n_pf == 1 &&
@@ -1497,61 +1497,61 @@ static void test_identical_application_is_no_change(void)
 
 /* ---- §6.3.2.4: error handling of QoS operations, one test per item ------
  *
- * The text of the items, verbatim (24501.txt, one line per item; "a) n" is
+ * The text of the items, verbatim (TS 24.501, one line per item; "a) n" is
  * the item of "a) Semantic errors in QoS operations", and so on). The lines
  * after the items that say what the UE does are quoted with them.
  *
- * [12094] 1) When the rule operation is "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters" on the default QoS rule and the DQR bit is set to "the QoS rule is not the default QoS rule".
- * [12095] 2) When the rule operation is "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters" on a QoS rule which is not the default QoS rule and the DQR bit is set to "the QoS rule is the default QoS rule".
- * [12096] 3) When the rule operation is "Create new QoS rule" and the DQR bit is set to "the QoS rule is the default QoS rule" when there's already a default QoS rule with different QoS rule identifier.
- * [12097] 4) When the rule operation is "Delete existing QoS rule" on the default QoS rule.
- * [12098] 5) When the rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters ", or "Modify existing QoS rule without modifying packet filters" and two or more QoS rules associated with this PDU session would have identical precedence values, and the UE is not in NB-N1 mode.
- * [12099] 6) When the rule operation is "Modify existing QoS rule and delete packet filters", the QoS rule is a QoS rule of a PDU session of IPv4, IPv6, IPv4v6 or Ethernet PDU session type, and the packet filter list in the resultant QoS rule is empty.
- * [12100] 7) When the rule operation is "Create new QoS rule", there is already an existing QoS rule with the same QoS rule identifier and the UE is not in NB-N1 mode.
- * [12101] 8) When the rule operation is "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters", the associated QoS rule does not exist and the UE is not in NB-N1 mode.
- * [12102] 9) When the rule operation is different than "Delete existing QoS rule", the DQR bit of the QoS rule is set to "the QoS rule is not the default QoS rule" and the UE is in NB-N1 mode.
- * [12103] 10) When the rule operation is "Create new QoS rule", the DQR bit is set to "the QoS rule is not the default QoS rule", and the PDU session type of the PDU session is "Unstructured".
- * [12104] 11) When the rule operation is "Delete existing QoS rule" and there is no existing QoS rule with the same QoS rule identifier.
- * [12105] 12) When the flow description operation is "Create new QoS flow description", there is already an existing QoS flow description with the same QoS flow identifier and the UE is not in NB-N1 mode.
- * [12106] 13) When the flow description operation is "Modify existing QoS flow description", the associated QoS flow description does not exist and the UE is not in NB-N1 mode.
- * [12107] 14) When the flow description operation is "Delete existing QoS flow description" and there is no existing QoS flow description with the same QoS flow identifier.
- * [12108] 15) When the flow description operation is different than "Delete existing QoS flow description", the QFI is not the same as the QFI of the default QoS rule and the UE is in NB-N1 mode.
- * [12109] 16) When the flow description operation is "Create new QoS flow description" or "Modify existing QoS flow description", the QFI associated with the QoS flow description is not the same as the QFI of the default QoS rule, and the PDU session type of the PDU session is "Unstructured".
- * [12110] 17) When the rule operation is "Modify existing QoS rule and add packet filters", the "packet filter list" field contains a match-all packet filter, the resultant QoS rule is the default QoS rule and there is already an existing match-all packet filter associated with the default QoS rule.
- * [12111] 18) When the rule operation is "Create new QoS rule" and the DQR bit is set to "the QoS rule is not the default QoS rule", or the rule operation is "Modify existing QoS rule and add packet filters" on a QoS rule which is not the default QoS rule or "Modify existing QoS rule and replace all packet filters" on a QoS rule which is not the default QoS rule, and one match-all packet filter is to be associated with the resultant QoS rule.
- * [12112] In case 4, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #83 "semantic error in the QoS operation".
- * [12113] In case 5, if the old QoS rule (i.e. the QoS rule that existed before the PDU SESSION MODIFICATION COMMAND message was received) is not the default QoS rule, the UE shall not diagnose an error, shall further process the new request and, if it was processed successfully, shall delete the old QoS rule which has identical precedence value. Furthermore, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS rule.
- * [12114] In case 5, if the old QoS rule (i.e. the QoS rule that existed before the PDU SESSION MODIFICATION COMMAND message was received) is the default QoS rule, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #83 "semantic error in the QoS operation".
- * [12115] In case 6, if the QoS rule is not the default QoS rule, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS rule.
- * [12116] In case 6, if the QoS rule is the default QoS rule, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #83 "semantic error in the QoS operation".
- * [12117] In case 7, if the existing QoS rule is not the default QoS rule and the DQR bit of the new QoS rule is set to "the QoS rule is not the default QoS rule", the UE shall not diagnose an error, further process the create request and, if it was processed successfully, delete the old QoS rule (i.e. the QoS rule that existed when case 7 was detected). If the existing QoS rule is the default QoS rule or the DQR bit of the new QoS rule is set to "the QoS rule is the default QoS rule", the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #83 "semantic error in the QoS operation".
- * [12118] In case 9 or case 10, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS rule.
- * [12119] In case 11, the UE shall not diagnose an error, further process the delete request and, if it was processed successfully, consider the respective QoS rule as successfully deleted.
- * [12120] In case 12, the UE shall not diagnose an error, further process the create request and, if it was processed successfully, delete the old QoS flow description (i.e. the QoS flow description that existed when case 12 was detected).
- * [12121] In case 14, the UE shall not diagnose an error, further process the delete request and, if it was processed successfully, consider the respective QoS flow description as successfully deleted.
- * [12122] In case 15 or case 16, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS flow description.
- * [12123] Otherwise, the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #83 "semantic error in the QoS operation".
- * [12125] 1) When the rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters" or "Modify existing QoS rule and delete packet filters", the PDU session type of the PDU session is IPv4, IPv6, IPv4v6 or Ethernet PDU session type, and the packet filter list in the QoS rule is empty.
- * [12126] 2) When the rule operation is "Delete existing QoS rule" or "Modify existing QoS rule without modifying packet filters" with a non-empty packet filter list in the QoS rule.
- * [12127] 3) When the rule operation is "Modify existing QoS rule and delete packet filters" and the packet filter to be deleted does not exist in the original QoS rule.
- * [12128] 4) Void.
- * [12129] 5) When there are other types of syntactical errors in the coding of the Authorized QoS rules IE or the Authorized QoS flow descriptions IE, such as: a mismatch between the number of packet filters subfield and the number of packet filters in the packet filter list when the rule operation is "delete existing QoS rule" or "create new QoS rule", or the number of packet filters subfield is larger than the maximum possible number of packet filters in the packet filter list (i.e. there is no QoS rule precedence subfield included in the QoS rule IE), the QoS Rule Identifier is set to "no QoS rule identifier assigned" when the rule operation is not "delete existing QoS rule", or the QoS flow identifier is set to "no QoS flow identifier assigned" when the flow description operation is not "Delete existing QoS flow description".
- * [12130] 6) When the rule operation is "Modify existing QoS rule and add packet filters" or "Modify existing QoS rule and replace all packet filters", the DQR bit is set to "the QoS rule is the default QoS rule", the PDU session type of the PDU session is "Unstructured", and the packet filter list in the QoS rule is not empty.
- * [12131] 7) When, the
- * [12132] A) rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters", there is no QoS flow description with a QFI corresponding to the QFI of the resulting QoS rule and the UE determines, by using the QoS rule’s QFI as the 5QI, that there is a resulting QoS rule for a GBR QoS flow (as described in 3GPP TS 23.501 [8] table 5.7.4-1).
- * [12133] B) flow description operation is "Delete existing QoS flow description", and the UE determines, by using the QoS rule’s QFI as the 5QI, that there is a resulting QoS rule for a GBR QoS flow (as described in 3GPP TS 23.501 [8] table 5.7.4-1) with a QFI corresponding to the QFI of the QoS flow description that is deleted (i.e. there is no associated QoS flow description with the same QFI).
- * [12134] 8) When the flow description operation is "Create new QoS flow description" or "Modify existing QoS flow description", and the UE determines that there is a QoS flow description of a GBR QoS flow (as described in 3GPP TS 23.501 [8] table 5.7.4-1) which lacks at least one of the mandatory parameters (i.e. GFBR uplink, GFBR downlink, MFBR uplink and MFBR downlink). If the QoS flow description does not include a 5QI, the UE determines this by using the QFI as the 5QI,
- * [12135] In case 3 the UE shall not diagnose an error, further process the deletion request and, if no error according to items c and d was detected, consider the respective packet filter as successfully deleted.
- * [12136] In case 6, after completion of the PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #84 "syntactical error in the QoS operations" to delete all the packet filters for the default QoS rule.
- * [12137] In case 7, if the Authorized QoS rules IE contains at least one other valid QoS rule, the UE shall not diagnose an error and shall further process the request, if no error according to items c and d was detected. After completion of the PDU session modification procedure, if the resulting QoS rule for a GBR QoS flow which has no QoS flow description is the default QoS rule, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #84 "syntactical error in the QoS operation". Otherwise, the UE shall delete the QoS rule for which no corresponding QoS flow description is available and initiate UE-requested PDU session modification procedure with 5GSM cause #84 "syntactical error in the QoS operation" to delete the QoS rule for which it has deleted.
- * [12138] In case 8, if the default QoS rule is associated with the QoS flow description which lacks at least one of the mandatory parameters, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #84 "syntactical error in the QoS operation". Otherwise, if the Authorized QoS rules IE contains at least one other valid QoS rule or the QoS flow description IE contains at least one other valid QoS flow description, the UE shall not diagnose an error and shall further process the request, if no error according to items c and d was detected. After completion of the PDU session modification procedure, the UE shall delete the QoS flow description which lacks at least one of the mandatory parameters and the associated QoS rule(s), if any, and initiate UE-requested PDU session modification procedure with 5GSM cause #84 "syntactical error in the QoS operation" to delete the QoS flow description and the associated QoS rule(s), if any, which it has deleted.
- * [12139] Otherwise the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #84 "syntactical error in the QoS operation".
- * [12143] 1) When a packet filter consists of conflicting packet filter components which would render the packet filter ineffective, i.e. no IP packet will ever fit this packet filter. How the UE determines a semantic error in a packet filter is outside the scope of the present document.
- * [12144] The UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #44 "semantic error in packet filter(s)".
- * [12146] 1) When the rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters" or "Modify existing QoS rule and replace all packet filters", and two or more packet filters in the resultant QoS rule would have identical packet filter identifiers.
- * [12147] 2) When there are other types of syntactical errors in the coding of packet filters, such as the use of a reserved value for a packet filter component type identifier.
- * [12148] In case 1, if two or more packet filters with identical packet filter identifiers are contained in the PDU SESSION MODIFICATION COMMAND message, the UE shall reject the PDU SESSION MODIFICATION COMMAND with 5GSM cause #45 "syntactical errors in packet filter(s)". Otherwise, the UE shall not diagnose an error, further process the PDU SESSION MODIFICATION COMMAND message and, if it was processed successfully, replace the old packet filter with the new packet filter which have the identical packet filter identifiers.
- * [12149] Otherwise the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #45 "syntactical errors in packet filter(s)".
+ * 1) When the rule operation is "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters" on the default QoS rule and the DQR bit is set to "the QoS rule is not the default QoS rule".
+ * 2) When the rule operation is "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters" on a QoS rule which is not the default QoS rule and the DQR bit is set to "the QoS rule is the default QoS rule".
+ * 3) When the rule operation is "Create new QoS rule" and the DQR bit is set to "the QoS rule is the default QoS rule" when there's already a default QoS rule with different QoS rule identifier.
+ * 4) When the rule operation is "Delete existing QoS rule" on the default QoS rule.
+ * 5) When the rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters ", or "Modify existing QoS rule without modifying packet filters" and two or more QoS rules associated with this PDU session would have identical precedence values, and the UE is not in NB-N1 mode.
+ * 6) When the rule operation is "Modify existing QoS rule and delete packet filters", the QoS rule is a QoS rule of a PDU session of IPv4, IPv6, IPv4v6 or Ethernet PDU session type, and the packet filter list in the resultant QoS rule is empty.
+ * 7) When the rule operation is "Create new QoS rule", there is already an existing QoS rule with the same QoS rule identifier and the UE is not in NB-N1 mode.
+ * 8) When the rule operation is "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters", the associated QoS rule does not exist and the UE is not in NB-N1 mode.
+ * 9) When the rule operation is different than "Delete existing QoS rule", the DQR bit of the QoS rule is set to "the QoS rule is not the default QoS rule" and the UE is in NB-N1 mode.
+ * 10) When the rule operation is "Create new QoS rule", the DQR bit is set to "the QoS rule is not the default QoS rule", and the PDU session type of the PDU session is "Unstructured".
+ * 11) When the rule operation is "Delete existing QoS rule" and there is no existing QoS rule with the same QoS rule identifier.
+ * 12) When the flow description operation is "Create new QoS flow description", there is already an existing QoS flow description with the same QoS flow identifier and the UE is not in NB-N1 mode.
+ * 13) When the flow description operation is "Modify existing QoS flow description", the associated QoS flow description does not exist and the UE is not in NB-N1 mode.
+ * 14) When the flow description operation is "Delete existing QoS flow description" and there is no existing QoS flow description with the same QoS flow identifier.
+ * 15) When the flow description operation is different than "Delete existing QoS flow description", the QFI is not the same as the QFI of the default QoS rule and the UE is in NB-N1 mode.
+ * 16) When the flow description operation is "Create new QoS flow description" or "Modify existing QoS flow description", the QFI associated with the QoS flow description is not the same as the QFI of the default QoS rule, and the PDU session type of the PDU session is "Unstructured".
+ * 17) When the rule operation is "Modify existing QoS rule and add packet filters", the "packet filter list" field contains a match-all packet filter, the resultant QoS rule is the default QoS rule and there is already an existing match-all packet filter associated with the default QoS rule.
+ * 18) When the rule operation is "Create new QoS rule" and the DQR bit is set to "the QoS rule is not the default QoS rule", or the rule operation is "Modify existing QoS rule and add packet filters" on a QoS rule which is not the default QoS rule or "Modify existing QoS rule and replace all packet filters" on a QoS rule which is not the default QoS rule, and one match-all packet filter is to be associated with the resultant QoS rule.
+ * In case 4, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #83 "semantic error in the QoS operation".
+ * In case 5, if the old QoS rule (i.e. the QoS rule that existed before the PDU SESSION MODIFICATION COMMAND message was received) is not the default QoS rule, the UE shall not diagnose an error, shall further process the new request and, if it was processed successfully, shall delete the old QoS rule which has identical precedence value. Furthermore, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS rule.
+ * In case 5, if the old QoS rule (i.e. the QoS rule that existed before the PDU SESSION MODIFICATION COMMAND message was received) is the default QoS rule, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #83 "semantic error in the QoS operation".
+ * In case 6, if the QoS rule is not the default QoS rule, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS rule.
+ * In case 6, if the QoS rule is the default QoS rule, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #83 "semantic error in the QoS operation".
+ * In case 7, if the existing QoS rule is not the default QoS rule and the DQR bit of the new QoS rule is set to "the QoS rule is not the default QoS rule", the UE shall not diagnose an error, further process the create request and, if it was processed successfully, delete the old QoS rule (i.e. the QoS rule that existed when case 7 was detected). If the existing QoS rule is the default QoS rule or the DQR bit of the new QoS rule is set to "the QoS rule is the default QoS rule", the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #83 "semantic error in the QoS operation".
+ * In case 9 or case 10, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS rule.
+ * In case 11, the UE shall not diagnose an error, further process the delete request and, if it was processed successfully, consider the respective QoS rule as successfully deleted.
+ * In case 12, the UE shall not diagnose an error, further process the create request and, if it was processed successfully, delete the old QoS flow description (i.e. the QoS flow description that existed when case 12 was detected).
+ * In case 14, the UE shall not diagnose an error, further process the delete request and, if it was processed successfully, consider the respective QoS flow description as successfully deleted.
+ * In case 15 or case 16, after sending the PDU SESSION MODIFICATION COMPLETE for the ongoing PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #83 "semantic error in the QoS operation" to delete the QoS flow description.
+ * Otherwise, the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #83 "semantic error in the QoS operation".
+ * 1) When the rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters" or "Modify existing QoS rule and delete packet filters", the PDU session type of the PDU session is IPv4, IPv6, IPv4v6 or Ethernet PDU session type, and the packet filter list in the QoS rule is empty.
+ * 2) When the rule operation is "Delete existing QoS rule" or "Modify existing QoS rule without modifying packet filters" with a non-empty packet filter list in the QoS rule.
+ * 3) When the rule operation is "Modify existing QoS rule and delete packet filters" and the packet filter to be deleted does not exist in the original QoS rule.
+ * 4) Void.
+ * 5) When there are other types of syntactical errors in the coding of the Authorized QoS rules IE or the Authorized QoS flow descriptions IE, such as: a mismatch between the number of packet filters subfield and the number of packet filters in the packet filter list when the rule operation is "delete existing QoS rule" or "create new QoS rule", or the number of packet filters subfield is larger than the maximum possible number of packet filters in the packet filter list (i.e. there is no QoS rule precedence subfield included in the QoS rule IE), the QoS Rule Identifier is set to "no QoS rule identifier assigned" when the rule operation is not "delete existing QoS rule", or the QoS flow identifier is set to "no QoS flow identifier assigned" when the flow description operation is not "Delete existing QoS flow description".
+ * 6) When the rule operation is "Modify existing QoS rule and add packet filters" or "Modify existing QoS rule and replace all packet filters", the DQR bit is set to "the QoS rule is the default QoS rule", the PDU session type of the PDU session is "Unstructured", and the packet filter list in the QoS rule is not empty.
+ * 7) When, the
+ * A) rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters", "Modify existing QoS rule and replace all packet filters", "Modify existing QoS rule and delete packet filters" or "Modify existing QoS rule without modifying packet filters", there is no QoS flow description with a QFI corresponding to the QFI of the resulting QoS rule and the UE determines, by using the QoS rule’s QFI as the 5QI, that there is a resulting QoS rule for a GBR QoS flow (as described in 3GPP TS 23.501 [8] table 5.7.4-1).
+ * B) flow description operation is "Delete existing QoS flow description", and the UE determines, by using the QoS rule’s QFI as the 5QI, that there is a resulting QoS rule for a GBR QoS flow (as described in 3GPP TS 23.501 [8] table 5.7.4-1) with a QFI corresponding to the QFI of the QoS flow description that is deleted (i.e. there is no associated QoS flow description with the same QFI).
+ * 8) When the flow description operation is "Create new QoS flow description" or "Modify existing QoS flow description", and the UE determines that there is a QoS flow description of a GBR QoS flow (as described in 3GPP TS 23.501 [8] table 5.7.4-1) which lacks at least one of the mandatory parameters (i.e. GFBR uplink, GFBR downlink, MFBR uplink and MFBR downlink). If the QoS flow description does not include a 5QI, the UE determines this by using the QFI as the 5QI,
+ * In case 3 the UE shall not diagnose an error, further process the deletion request and, if no error according to items c and d was detected, consider the respective packet filter as successfully deleted.
+ * In case 6, after completion of the PDU session modification procedure, the UE shall send a PDU SESSION MODIFICATION REQUEST message with 5GSM cause #84 "syntactical error in the QoS operations" to delete all the packet filters for the default QoS rule.
+ * In case 7, if the Authorized QoS rules IE contains at least one other valid QoS rule, the UE shall not diagnose an error and shall further process the request, if no error according to items c and d was detected. After completion of the PDU session modification procedure, if the resulting QoS rule for a GBR QoS flow which has no QoS flow description is the default QoS rule, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #84 "syntactical error in the QoS operation". Otherwise, the UE shall delete the QoS rule for which no corresponding QoS flow description is available and initiate UE-requested PDU session modification procedure with 5GSM cause #84 "syntactical error in the QoS operation" to delete the QoS rule for which it has deleted.
+ * In case 8, if the default QoS rule is associated with the QoS flow description which lacks at least one of the mandatory parameters, the UE shall initiate a PDU session release procedure by sending a PDU SESSION RELEASE REQUEST message with 5GSM cause #84 "syntactical error in the QoS operation". Otherwise, if the Authorized QoS rules IE contains at least one other valid QoS rule or the QoS flow description IE contains at least one other valid QoS flow description, the UE shall not diagnose an error and shall further process the request, if no error according to items c and d was detected. After completion of the PDU session modification procedure, the UE shall delete the QoS flow description which lacks at least one of the mandatory parameters and the associated QoS rule(s), if any, and initiate UE-requested PDU session modification procedure with 5GSM cause #84 "syntactical error in the QoS operation" to delete the QoS flow description and the associated QoS rule(s), if any, which it has deleted.
+ * Otherwise the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #84 "syntactical error in the QoS operation".
+ * 1) When a packet filter consists of conflicting packet filter components which would render the packet filter ineffective, i.e. no IP packet will ever fit this packet filter. How the UE determines a semantic error in a packet filter is outside the scope of the present document.
+ * The UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #44 "semantic error in packet filter(s)".
+ * 1) When the rule operation is "Create new QoS rule", "Modify existing QoS rule and add packet filters" or "Modify existing QoS rule and replace all packet filters", and two or more packet filters in the resultant QoS rule would have identical packet filter identifiers.
+ * 2) When there are other types of syntactical errors in the coding of packet filters, such as the use of a reserved value for a packet filter component type identifier.
+ * In case 1, if two or more packet filters with identical packet filter identifiers are contained in the PDU SESSION MODIFICATION COMMAND message, the UE shall reject the PDU SESSION MODIFICATION COMMAND with 5GSM cause #45 "syntactical errors in packet filter(s)". Otherwise, the UE shall not diagnose an error, further process the PDU SESSION MODIFICATION COMMAND message and, if it was processed successfully, replace the old packet filter with the new packet filter which have the identical packet filter identifiers.
+ * Otherwise the UE shall reject the PDU SESSION MODIFICATION COMMAND message with 5GSM cause #45 "syntactical errors in packet filter(s)".
  *
  * Every test builds its model and operations by hand and asserts the
  * outcome, the 5GSM cause and the item; a rejected or released command must
@@ -2170,9 +2170,8 @@ static void test_63224_b8(void)
     ue_qos_test_set_5qi_table(NULL);
 }
 
-/* TS 23.501 k30 table 5.7.4-1 (23501.txt:4694-5000), the 5QIs by the
- * Resource Type group their rows sit in: GBR rows 4694-4817, Non-GBR rows
- * 4818-4921, Delay-critical GBR rows 4922-5000. */
+/* TS 23.501 table 5.7.4-1, the 5QIs by the Resource Type group their rows sit
+ * in: GBR, Non-GBR, Delay-critical GBR. */
 static const uint8_t t_gbr[] = { 1, 2, 3, 4, 65, 66, 67, 71, 72, 73, 74, 75, 76 };
 static const uint8_t t_non_gbr[] = { 5, 6, 7, 8, 9, 10, 69, 70, 79, 80 };
 static const uint8_t t_delay_critical[] = { 82, 83, 84, 85, 86, 87, 88, 89, 90 };
@@ -2191,8 +2190,8 @@ static void test_5qi_table_follows_23501(void)
     for (unsigned i = 0; i < 256; i++) {
         enum ue_qos_5qi_class want_cls = UE_QOS_5QI_UNKNOWN;
 
-        /* 23501.txt:4639: a GBR QoS flow uses the GBR or the Delay-critical
-         * GBR resource type, so both are GBR for 24501's checks */
+        /* TS 23.501 §5.7.3.2: a GBR QoS flow uses the GBR or the Delay-critical GBR
+         * resource type, so both are GBR for TS 24.501's checks */
         if (in_table(t_gbr, ARRAY_LEN(t_gbr), i) ||
             in_table(t_delay_critical, ARRAY_LEN(t_delay_critical), i))
             want_cls = UE_QOS_5QI_GBR;
@@ -2280,8 +2279,8 @@ static void test_qfi_is_the_5qi_only_when_none_is_given(void)
 
     ue_qos_test_set_5qi_table(NULL);
     /* "If the QoS flow description does not include a 5QI, the UE determines
-     * this by using the QFI as the 5QI" (24501.txt:10905, 10977, 12134,
-     * 12888): QFI 1 to 4 are GBR 5QIs, 5 to 10 Non-GBR ones */
+     * this by using the QFI as the 5QI" (TS 24.501 §6.1.4.1, §6.3.2.4,
+     * §6.4.1.3): QFI 1 to 4 are GBR 5QIs, 5 to 10 Non-GBR ones */
     for (unsigned qfi = 1; qfi <= 63; qfi++) {
         flow_judged((uint8_t)qfi, -1, some);
         if (qfi == 1) {
@@ -2299,9 +2298,9 @@ static void test_qfi_is_the_5qi_only_when_none_is_given(void)
 static void test_rule_qfi_as_5qi_for_a_flow_without_description(void)
 {
     ue_qos_test_set_5qi_table(NULL);
-    /* b) 7 A): "by using the QoS rule's QFI as the 5QI" (24501.txt:10903,
-     * 10976, 12132, 12887): a rule on QFI 1 to 4 with no description is
-     * faulty, and on QFI 5 to 10 (Non-GBR) or any other it is not */
+    /* b) 7 A): "by using the QoS rule's QFI as the 5QI" (TS 24.501 §6.1.4.1,
+     * §6.3.2.4, §6.4.1.3): a rule on QFI 1 to 4 with no description is faulty,
+     * and on QFI 5 to 10 (Non-GBR) or any other it is not */
     for (unsigned qfi = 1; qfi <= 20; qfi++) {
         base_model();
         rop_create(&q[0], 3, false, 30, (uint8_t)qfi, 1, 1);
@@ -2544,7 +2543,7 @@ static void test_63224_b7_other_valid_must_survive(void)
     ue_qos_test_set_5qi_table(NULL);
 }
 
-/* The text ranks no error against another across operations (24501.txt:12098,
+/* The text ranks no error against another across operations (TS 24.501 §6.3.2.4,
  * a) 5 and 6 are about what the message "would have" left): a terminal
  * error of a later operation decides, and the stored model is untouched,
  * after an earlier operation that on its own would have released the
@@ -2574,8 +2573,8 @@ static void test_63224_later_terminal_error_wins_over_a_release(void)
     printf("  apply: a later terminal error wins over an earlier release ok\n");
 }
 
-/* a) 5, "Otherwise" (24501.txt:12123): two rules of one message that share a
- * precedence have no old rule among them, so the message is rejected. */
+/* a) 5, "Otherwise" (TS 24.501 §6.3.2.4): two rules of one message that share
+ * a precedence have no old rule among them, so the message is rejected. */
 static void test_63224_a5_two_new_rules_one_precedence(void)
 {
     base_model();
@@ -2609,8 +2608,8 @@ static void test_63224_a5_rule_moved_onto_a_new_rules_precedence(void)
 /*
  * Every packet and filter below is built by hand, octet by octet, from
  * RFC 791 / RFC 8200 (packets) and table 9.11.4.13.1 (filters). In a filter
- * "remote" is the external entity and "local" the UE (24501.txt:40158), so
- * for an UL packet the remote side is the destination and the local one the
+ * "remote" is the external entity and "local" the UE (TS 24.501 §9.11.4.13),
+ * so for an UL packet the remote side is the destination and the local one the
  * source. No expectation comes from the product's parser.
  */
 
@@ -3416,7 +3415,7 @@ static void test_5qi_origin_of_a_stored_flow(void)
     apply(NULL, 0, fq, 1);
     u = ue_qos_flow_5qi(&work_m.flows[find_flow_qfi(&work_m, 5)]);
     assert(u.origin == UE_QOS_5QI_EXPLICIT && u.value == 5);
-    /* none given: the QFI is used as the 5QI (24501.txt:10905), and the two
+    /* none given: the QFI is used as the 5QI (TS 24.501 §6.1.4.1), and the two
      * fields stay two: the QFI is not copied into the 5QI field */
     memset(&fq[0], 0, sizeof(fq[0]));
     fq[0].op = QF_CREATE;

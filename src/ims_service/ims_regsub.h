@@ -8,22 +8,22 @@
  * before the next one. Pure logic: no PJSIP, no lock, the time given; the
  * caller sends what it builds and feeds back what came.
  *
- * When (24229a.txt:5250-5253): upon the 2xx to an initial registration, for
- * the default public user identity (5254), the first P-Associated-URI entry
- * (5085), a SIP URI (5255). The SUBSCRIBE (5256-5261): Request-URI, From and
- * To that identity, Event reg, Expires 600 000.
+ * When (TS 24.229 §5.1.1.3): upon the 2xx to an initial registration, for the
+ * default public user identity, the first P-Associated-URI entry (§5.1.1.2.1),
+ * a SIP URI. The SUBSCRIBE (§5.1.1.3): Request-URI, From and To that identity,
+ * Event reg, Expires 600 000.
  *
  * The subscription belongs to the binding it was made for: a new initial
  * registration (a new Call-ID, a new address, a new P-CSCF, a new IMS
  * session) ends it locally, nothing sent, and a new one follows the new
  * registration with a fresh dialog (and a fresh version tracker).
  *
- * Refresh (5267): 600 s before the expiry when the duration is above
- * 1200 s, else at half of it. A refresh answered 481 makes the subscription
- * invalid: a new initial one at once. Any other failure keeps it valid until
- * its expiry (5267: "shall still consider the original subscription valid
- * for the duration of the most recently known Expires value"; RFC 6665's
- * list of answers that end a subscription, rfc6665.txt:661-663, is not
+ * Refresh (TS 24.229 §5.1.1.3): 600 s before the expiry when the duration is
+ * above 1200 s, else at half of it. A refresh answered 481 makes the
+ * subscription invalid: a new initial one at once. Any other failure keeps it
+ * valid until its expiry (§5.1.1.3: "shall still consider the original
+ * subscription valid for the duration of the most recently known Expires
+ * value"; RFC 6665's list of answers that end a subscription, §4.1.2.2, is not
  * applied: TS 24.229 is the text for this package).
  *
  * An initial SUBSCRIBE that fails never touches the registration here (the
@@ -32,14 +32,14 @@
  *  - 489 (Bad Event), 403, 405: no new SUBSCRIBE until a new registration;
  *  - an end that lost the registered contact (no answer, a 503 without
  *    Retry-After, a 504 restoration): the first, until the next 2xx to a
- *    REGISTER, the initial registration it brings included (5250-5253:
+ *    REGISTER, the initial registration it brings included (TS 24.229 §5.1.1.3:
  *    "shall subscribe" after each); the second in a row, until a
  *    re-REGISTER's 2xx or a new context (ims_regsub_on_new_context), not
  *    the initial registration that loss brings: a core that never answers
  *    costs two losses, then one per refresh period or context, no loop;
  *  - any other answer or end: none until the next 2xx to a REGISTER (a
  *    refresh or a new registration);
- *  - a Retry-After: none before it ends (24229a.txt:5724 for a 503; any
+ *  - a Retry-After: none before it ends (TS 24.229 §5.1.2.2 for a 503; any
  *    other is honoured too), even then only at such a 2xx.
  * No deadline of its own for any of them: no retry loop, no wake.
  */
@@ -52,7 +52,7 @@
 #include "ims_registration.h"
 #include "ims_sip_engine.h"
 
-/* The duration asked for (24229a.txt:5261). */
+/* The duration asked for (TS 24.229 §5.1.1.3). */
 #define IMS_REGSUB_EXPIRES 600000u
 
 enum ims_regsub_state {
@@ -110,9 +110,9 @@ struct ims_regsub {
      * no deadline of its own until then. */
     bool due;
     /* The duration came from a NOTIFY's Subscription-State (it wins over
-     * the 2xx's Expires, 24229a.txt:5712-5713). */
+     * the 2xx's Expires, TS 24.229 §5.1.2.1). */
     bool notify_duration;
-    /* Document order within this subscription (rfc3680.txt:613-614). */
+    /* Document order within this subscription (RFC 3680 §5.1). */
     struct ims_regevent_version version;
     /* SUBSCRIBEs in a row whose end lost the registered contact (0 after
      * one answered 2xx, or a new context). */
@@ -155,9 +155,9 @@ void ims_regsub_init(struct ims_regsub *s);
 
 /*
  * The identity to subscribe for: the default public user identity, the
- * first P-Associated-URI entry, when it is a SIP URI (24229a.txt:5085,
- * 5254-5255); else the configured [ims] impu. Never the temporary IMPU
- * (24229a.txt:5246: not in any request but REGISTER). False: none.
+ * first P-Associated-URI entry, when it is a SIP URI (TS 24.229 §5.1.1.2.1,
+ * §5.1.1.3); else the configured [ims] impu. Never the temporary IMPU
+ * (§5.1.1.2.6: not in any request but REGISTER). False: none.
  */
 bool ims_regsub_identity(const struct ims_registration *reg, char *out,
                          size_t cap);
@@ -243,9 +243,9 @@ struct ims_regsub_notify_ids {
 /*
  * Whether a NOTIFY belongs to the subscription: its Call-ID, our From tag
  * as its To tag, Event reg, and the notifier's tag once known (before the
- * 2xx, the first NOTIFY sets up the dialog: rfc6665.txt:738-740, with its
- * Contact and its Record-Route as the route set, RFC 3261 §12.1.1). A
- * CSeq lower than the last NOTIFY's is out of order (RFC 3261 §12.2.2).
+ * 2xx, the first NOTIFY sets up the dialog: RFC 6665 §4.1.2.4, with its
+ * Contact and its Record-Route as the route set, RFC 3261 §12.1.1). A CSeq
+ * lower than the last NOTIFY's is out of order (RFC 3261 §12.2.2).
  */
 enum ims_regsub_notify ims_regsub_match_notify(struct ims_regsub *s,
                                                const struct ims_regsub_notify_ids *n);
@@ -268,7 +268,7 @@ enum ims_regsub_reason {
     IMS_REGSUB_REASON_INVARIANT,
 };
 
-/* A Subscription-State header field value (rfc6665.txt:2478-2490). */
+/* A Subscription-State header field value (RFC 6665 §8.4). */
 struct ims_regsub_sub_state {
     enum ims_regsub_ss value;
     bool has_expires;
@@ -282,9 +282,9 @@ void ims_regsub_parse_sub_state(const char *v, struct ims_regsub_sub_state *out)
 const char *ims_regsub_reason_name(enum ims_regsub_reason r);
 
 /*
- * A NOTIFY of the subscription said this (rfc6665.txt:776-865):
- *  - active or pending with expires: the duration (24229a.txt:5712-5713,
- *    the NOTIFY's wins over the 2xx's); expires 0 ends it;
+ * A NOTIFY of the subscription said this (RFC 6665 §4.1.3):
+ *  - active or pending with expires: the duration (TS 24.229 §5.1.2.1, the
+ *    NOTIFY's wins over the 2xx's); expires 0 ends it;
  *  - terminated: the subscription ends; the next one as its reason says:
  *    deactivated or timeout ("retry immediately"): at once, once until the
  *    next 2xx to a REGISTER, then at that 2xx; probation, giveup, no or an
@@ -324,31 +324,30 @@ struct ims_regevent_decision {
 };
 
 /*
- * Our binding in `doc` (24229a.txt:5554-5563, 5694-5701), looked up for
- * each identity held (`ids`, ims_regevent_match), with `contact` as
- * registered:
+ * Our binding in `doc` (TS 24.229 §5.1.1.5A, §5.1.1.7), looked up for each
+ * identity held (`ids`, ims_regevent_match), with `contact` as registered:
  *  - our contact "terminated": that identity's binding is removed, by its
  *    event (rejected, unregistered, probation, expired, deactivated; any
  *    other event with "terminated" counts as expired);
  *  - its registration "terminated" without our contact in it: removed too
- *    (no binding is left for it, 8882-8886);
+ *    (no binding is left for it, TS 24.229 §5.4.1.5);
  *  - our contact "active", event "shortened" with an expires: kept,
  *    shorter (the shortest wins); any other active event: kept as it is
  *    (registered, created, refreshed: nothing to do);
  *  - the identity not in the document: nothing (a partial document lists
  *    what changed, the S-CSCF omits barred identities).
  * The UE's registration is removed only when an identity's binding is and
- * none is kept: one identity still bound keeps it (5697: "deregistered when
- * all bindings ... are removed"). Then the most severe removal decides:
- * rejected, unregistered, probation (the longest retry-after), expired or
- * terminated, deactivated.
+ * none is kept: one identity still bound keeps it (TS 24.229 §5.1.1.7:
+ * "deregistered when all bindings ... are removed"). Then the most severe
+ * removal decides: rejected, unregistered, probation (the longest
+ * retry-after), expired or terminated, deactivated.
  */
 void ims_regsub_decide(const struct ims_regevent_doc *doc,
                        const char *const *ids, int n_ids,
                        const char *contact,
                        struct ims_regevent_decision *out);
 
-/* A document arrived after a gap in the versions (rfc3680.txt:770-774):
+/* A document arrived after a gap in the versions (RFC 3680 §5.2):
  * a refresh at once, to get the full state. */
 void ims_regsub_refresh_now(struct ims_regsub *s);
 

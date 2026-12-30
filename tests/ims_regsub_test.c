@@ -105,7 +105,7 @@ static void test_build_initial_and_refresh(void)
     assert(s.state == IMS_REGSUB_ACTIVE && s.dialog);
     assert(s.n_routes == 2 && !strcmp(s.routes[0], rr[1]) &&
            !strcmp(s.routes[1], rr[0]));
-    /* 3600 s: the refresh 600 s before its end (24229a.txt:5267). */
+    /* 3600 s: the refresh 600 s before its end (TS 24.229 §5.1.1.3). */
     assert(s.expires_at_ms == 1000 + 3600000u);
     assert(s.refresh_at_ms == 1000 + 3000000u);
     assert(ims_regsub_tick(&s, true, 1000 + 2999999u) == IMS_REGSUB_EV_NONE);
@@ -204,7 +204,7 @@ static void test_initial_failure_holds(void)
         { 500, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_REGISTRATION },
         { 302, IMS_SIP_OUTCOME_RESPONSE, false, IMS_REGSUB_HOLD_REGISTRATION },
         /* What lost the contact, the first time: the next registration,
-         * the initial one that follows included (24229a.txt:5250-5253);
+         * the initial one that follows included (TS 24.229 §5.1.1.3);
          * test_lost_contact_twice for the second in a row. */
         { 503, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REGISTRATION },
         { 504, IMS_SIP_OUTCOME_RESPONSE, true, IMS_REGSUB_HOLD_REGISTRATION },
@@ -548,7 +548,7 @@ static void test_decide(void)
     char body[1024];
 
     /* Each event for our contact terminated, the registration either way
-     * (24229a.txt:5696-5697). */
+     * (TS 24.229 §5.1.1.7). */
     for (size_t i = 0; i < sizeof(removal) / sizeof(removal[0]); i++) {
         snprintf(body, sizeof(body),
                  DOC(REG(PAU, "terminated", "<contact id=\"c\""

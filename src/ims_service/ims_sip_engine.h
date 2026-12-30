@@ -95,7 +95,7 @@ typedef int (*ims_sip_engine_tx_cb)(const uint8_t *packet,
  *  - alive: whether `tag` still names a set (ims_sip_engine_sec_sweep).
  *  - wrong_set (optional): a 2xx to an authentication REGISTER came
  *    protected on `got`, a set other than the one the REGISTER went on; the
- *    engine discarded it (TS 33.203 §7.4, 33203.txt:1563, :1573).
+ *    engine discarded it (TS 33.203 §7.4).
  */
 struct ims_sip_sec_ops {
     ims_sip_set_tag (*pick)(void *user, bool auth_register);
@@ -194,19 +194,19 @@ void ims_sip_engine_destroy(struct ims_sip_engine *eng);
  * Timer F, as the stack applies it: PJSIP's transaction timeout
  * (pjsip_cfg()->tsx.td), one value for Timer B and F that does not follow
  * T1, read live, never a copy. Column 2 of TS 24.229 table 7.7.1 (RFC 6026's
- * values) applies to a UE that sends no 3GPP P-Access-Network-Info
- * (24229a.txt:14079), as this one: 32 s unless a test scales it.
+ * values) applies to a UE that sends no 3GPP P-Access-Network-Info, as this
+ * one: 32 s unless a test scales it.
  */
 uint32_t ims_sip_engine_timer_f_ms(const struct ims_sip_engine *eng);
 /*
  * reg-await-auth, the lifetime of a temporary SA set: the UE uses "the
- * value of the reg-await-auth timer" for it (TS 24.229, 24229a.txt:14132).
- * Table 7.8.1 gives a value to the S-CSCF only (4 minutes, UE and P-CSCF
- * "not applicable"), from its note "may take in the worst case as long as
- * 2 times Timer F" with the IM CN subsystem's Timer F of 128 s
- * (24229a.txt:14113). This UE applies that note to its own Timer F, a
- * project rule rather than the table's value: 2 x the Timer F above,
- * derived from the stack, with no constant or configuration of its own.
+ * value of the reg-await-auth timer" for it (TS 24.229, §7.8). Table 7.8.1
+ * gives a value to the S-CSCF only (4 minutes, UE and P-CSCF "not
+ * applicable"), from its note "may take in the worst case as long as 2 times
+ * Timer F" with the IM CN subsystem's Timer F of 128 s (§7.8). This UE applies
+ * that note to its own Timer F, a choice of this UE rather than the table's value:
+ * 2 x the Timer F above, derived from the stack, with no constant or
+ * configuration of its own.
  */
 uint32_t ims_sip_engine_reg_await_auth_ms(const struct ims_sip_engine *eng);
 
@@ -306,14 +306,14 @@ int ims_sip_engine_rx(struct ims_sip_engine *eng,
  *
  * port_us 0: unprotected, the bytes are those of an engine without it.
  * Otherwise the Via sent-by of the requests built from now on carries
- * port_us (24229a.txt:5178); the Contact is the caller's (the
- * registration builds it). Each transaction then carries a tag: a client
- * transaction takes ops->pick() when it first sends, a server transaction
- * the tag of the datagram that created it (ims_sip_engine_rx_inner(); 0
- * through ims_sip_engine_rx()), and every datagram of a transaction,
- * retransmissions included, carries its transaction's tag whatever changed
- * since. A response outside a known transaction carries the tag of the
- * datagram being received, a request outside one ops->pick(false).
+ * port_us (§5.1.1.2.2); the Contact is the caller's (the registration builds
+ * it). Each transaction then carries a tag: a client transaction takes
+ * ops->pick() when it first sends, a server transaction the tag of the
+ * datagram that created it (ims_sip_engine_rx_inner(); 0 through
+ * ims_sip_engine_rx()), and every datagram of a transaction, retransmissions
+ * included, carries its transaction's tag whatever changed since. A response
+ * outside a known transaction carries the tag of the datagram being received,
+ * a request outside one ops->pick(false).
  *
  * Never cancels a transaction. ops is copied, NULL for none; kept with
  * port_us 0, pick() then names the set of each new transaction (0:

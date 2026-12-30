@@ -5,7 +5,7 @@
 # the AKAv2 password hook (VLTE_TEST_HOOKS), nor the configuration loader's
 # buffer entry and wipe observer (-DUE_CONFIG_TESTING), nor the IPsec SA
 # sets' expiry spy and slot accessor (-DIMS_IPSEC_TESTING); nor
-# the USIM state's injected paths (S3-5d:
+# the USIM state's injected paths (
 # usim_test_* and the bridge's path setter exist only with
 # -DUSIM_STATE_TESTING, never in production), nor the test daemon's
 # (tests/virtuallte-test: VLTE_USIM_TEST_ROOT, read by src/main.c).

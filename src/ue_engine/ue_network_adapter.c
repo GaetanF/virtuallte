@@ -136,8 +136,8 @@ struct ue_mm_registration_result ue_network_mm_submit_registration(
 /*
  * A 5GSM message leaves only protected, with an active 5G NAS security
  * context: before secure exchange the AMF processes no UL NAS TRANSPORT
- * (TS 24.501 §4.4.4.3, 24501.txt:1113-1120). Without one the request is
- * held (not submitted): SM sends it once a context is active.
+ * (TS 24.501 §4.4.4.3). Without one the request is held (not submitted): SM
+ * sends it once a context is active.
  */
 static bool sm_signalling_held(void)
 {

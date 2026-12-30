@@ -212,7 +212,7 @@ static bool accept_iei_known(uint8_t iei)
  * zero, or a type 6 IEI with bit 8 at zero and bits 7-2 at one (7E, 7F),
  * is "comprehension required". TS 24.501 agrees: the Accept's 7C and 7D
  * may be sent only to a UE that will not treat them as "comprehension
- * required" (24501.txt:15821, 15828). */
+ * required" (§8.2.7.51, §8.2.7.54.1). */
 static bool iei_comprehension_required(uint8_t iei)
 {
     return iei < 0x10 || iei == 0x7E || iei == 0x7F;
@@ -882,9 +882,9 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
  * configuration protocol octet 0x80, then items of id(2) + length(1) +
  * contents (TS 24.008 §10.5.6.3A). The first DNS server IPv4 address (000DH)
  * and up to NAS_PCSCF_MAX P-CSCF IPv4 addresses (000CH, one per item,
- * 24008.txt:34491) are taken, each of 4 octets. The ePCO is read from the
- * decoded IE alone, never from a scan of the message: the QoS rules and
- * flow descriptions of a Command are network-controlled bytes too.
+ * §10.5.6.3.1) are taken, each of 4 octets. The ePCO is read from the decoded
+ * IE alone, never from a scan of the message: the QoS rules and flow
+ * descriptions of a Command are network-controlled bytes too.
  */
 static void decode_epco(struct ue_nas_event *event)
 {

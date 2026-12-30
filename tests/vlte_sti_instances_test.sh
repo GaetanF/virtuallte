@@ -4,7 +4,7 @@
 # renews its identity alone: the others keep theirs and their registration.
 # The failure is a one-way loss, scripted with fake_core's `mute <ue>`: the
 # gNB hears the UE and stops acknowledging its heartbeats.
-# A daemon registers only with a provisioned USIM state (S3-5d), and four
+# A daemon registers only with a provisioned USIM state, and four
 # instances need four distinct USIMs (the USIM lock holds one per IMSI). The
 # daemons are the test build (tests/virtuallte-test: the USIM registry and
 # locks under $VLTE_USIM_TEST_ROOT), the four USIMs (distinct IMSI, K, OPc)

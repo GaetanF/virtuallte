@@ -156,12 +156,12 @@ struct ue_voice_config {
 
 /*
  * Optional capture of the internal IMS user plane (raw IPv4/IPv6 frames on the
- * internal PDU session) to a libpcap file for lab qualification.
+ * internal PDU session) to a libpcap file for diagnosis.
  *
- * inner_path (A23, "" = off): a second capture, the IMS SIP in clear as it
- * enters ESP on the way out and as it leaves ESP on the way in (the IMS
- * worker's side of IPsec). Independent of `enabled`, which switches the
- * main capture (the wire: ESP as sent and received).
+ * inner_path ("" = off): a second capture, the IMS SIP in clear as it enters
+ * ESP on the way out and as it leaves ESP on the way in (the IMS worker's side
+ * of IPsec). Independent of `enabled`, which switches the main capture (the
+ * wire: ESP as sent and received).
  */
 struct ue_pcap_config {
     bool enabled;

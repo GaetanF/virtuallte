@@ -126,11 +126,11 @@ struct state_bridge {
     int sms_tail;
     pthread_mutex_t sms_lock;
 
-    /* The durable USIM state (S3-5d). Opened at start, and again on each
-     * host request for a registration while it is not open (engine
-     * thread, engine_lock held); closed at destroy. usim_code (any
-     * thread): an enum usim_st_err, or USIM_CODE_NO_SIM; usim_gen: bumped
-     * when usim_code changes (the first opening included). */
+    /* The durable USIM state. Opened at start, and again on each host request for
+     * a registration while it is not open (engine thread, engine_lock held);
+     * closed at destroy. usim_code (any thread): an enum usim_st_err, or
+     * USIM_CODE_NO_SIM; usim_gen: bumped when usim_code changes (the first
+     * opening included). */
     struct usim_state *usim;
     uint8_t usim_id[16];            /* a verifier, never logged */
     bool usim_id_ok;
@@ -341,8 +341,7 @@ static void bridge_execute_commands(struct state_bridge *b)
             break;
         case BRIDGE_ATTACH:
             /* An attach needs a registration: refused without the USIM
-             * state, as register and connect are (S3-5d). A detach is
-             * not. */
+             * state, as register and connect are. A detach is not. */
             if (cmd->on && !b->usim) {
                 cmd->result = -EACCES;
                 break;
@@ -988,7 +987,7 @@ static int bridge_ims_ip_downlink_cb(int psi, const uint8_t *data,
     return ims_service_receive_ip(b->ims, psi, data, len);
 }
 
-/* ---- the durable USIM state (S3-5d) ---- */
+/* ---- the durable USIM state ---- */
 
 /* main.c: instance_state_dir(), before state_bridge_init*(). */
 static char g_usim_state_dir[1024];
@@ -1091,8 +1090,7 @@ static void bridge_usim_open(struct state_bridge *b)
     }
     /* A host that retries into the same refusal gets no new ERROR and no
      * event (the reopen itself stays: an event, never a poll). The same
-     * code with another command (amendment 2026-12-14, S3-5d follow-up b)
-     * is a change. */
+     * code with another command is a change. */
     bool same_cmd = !strcmp(cmd, b->usim_cmd);
     snprintf(b->usim_cmd, sizeof(b->usim_cmd), "%s", cmd);
     if (b->usim_opened && atomic_load(&b->usim_code) == code && same_cmd) {
@@ -1157,10 +1155,10 @@ int state_bridge_usim_info(struct state_bridge_usim_info *out)
     return rc;
 }
 
-/* The daemon's own USIM verbs (vlte usim, S3-5e): under engine_lock, the
- * state is closed (the engine and IMS stop using it first), the module
- * provisions or recovers as this uid, then the state is opened again (a
- * change logs and publishes as at any opening). */
+/* The daemon's own USIM verbs (vlte usim): under engine_lock, the state is
+ * closed (the engine and IMS stop using it first), the module provisions or
+ * recovers as this uid, then the state is opened again (a change logs and
+ * publishes as at any opening). */
 int state_bridge_usim_admin(enum state_bridge_usim_op op, const char *arg, char *why,
                             size_t cap)
 {
@@ -1360,14 +1358,13 @@ fail:
 }
 
 /*
- * A stopping daemon is a UE being switched off (§5.5.2.2.1, 24501.txt:9347):
+ * A stopping daemon is a UE being switched off (§5.5.2.2.1):
  * a registered UE sends one Deregistration Request with the switch-off
  * indication, over the transport still open, and waits for no answer
- * (§5.5.2.2.2, 9354: the procedure is complete at the AMF's receipt, no
- * Accept). It is the radio-off path of the
- * running daemon (ue_engine_set_radio), which sends nothing when the UE is
- * not registered or has no RAN link. Nothing of the NAS context outlives
- * the process (NR-A9: RAM only).
+ * (§5.5.2.2.2, TS 24.501 §5.5.2.2.2: the procedure is complete at the AMF's
+ * receipt, no Accept). It is the radio-off path of the running daemon
+ * (ue_engine_set_radio), which sends nothing when the UE is not registered or
+ * has no RAN link. Nothing of the NAS context outlives the process (RAM only).
  * The engine thread is gone: the lock is the one its commands run under.
  */
 static void bridge_switch_off(struct state_bridge *b)

@@ -1,9 +1,9 @@
 /*
- * ESP per-packet cost of ims_esp (S3-36): COUNT encapsulations and COUNT
+ * ESP per-packet cost of ims_esp: COUNT encapsulations and COUNT
  * decapsulations of one SIP datagram, for each suite (aes-gcm-us, and
  * hmac-sha2-256-128 / hmac-sha-1-96 with aes-cbc), at two payload sizes, so
- * that the fixed per-packet cost (one EVP context per packet, the CBC IV
- * draw) shows apart from the per-byte cost.
+ * that the fixed per-packet cost (one EVP context per packet, the CBC IV draw)
+ * shows apart from the per-byte cost.
  *
  * Not a test of `make check`: run `make esp-bench`, or
  *   tests/ims_esp_bench [COUNT [PAYLOAD...]]

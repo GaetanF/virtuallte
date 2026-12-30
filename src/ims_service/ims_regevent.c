@@ -545,8 +545,8 @@ static const char *const k_events[] = {
 
 #define N_OF(a) ((unsigned)(sizeof(a) / sizeof((a)[0])))
 
-/* The unprefixed attribute `name` (rfc3680.txt:855: attributes are
- * unqualified), or NULL. */
+/* The unprefixed attribute `name` (RFC 3680 §5.4: attributes are unqualified),
+ * or NULL. */
 static const struct attr *find_attr(const struct px *p, const struct attr *a,
                                     unsigned na, const char *name)
 {
@@ -637,7 +637,7 @@ static enum ims_regevent_status on_contact(struct px *p, const struct attr *a,
     if (st != IMS_REGEVENT_OK)
         return st;
     c->event = (enum ims_regevent_event)e;
-    /* Optional numbers: one that is not an xs:unsignedLong (965-966) is
+    /* Optional numbers: one that is not an xs:unsignedLong (RFC 3680 §5.4) is
      * dropped alone and reported absent, as a missing one is. Rejecting the
      * document for it would hide the rest of it (our contact's own
      * deactivation, in another registration perhaps). */
@@ -809,7 +809,7 @@ static enum ims_regevent_status pi(struct px *p)
 }
 
 /* The XML declaration: version required, encoding UTF-8 if given
- * (rfc3680.txt:590-591), standalone allowed, nothing else. */
+ * (RFC 3680 §5.1), standalone allowed, nothing else. */
 static enum ims_regevent_status xml_decl(struct px *p)
 {
     struct attr a[IMS_REGEVENT_MAX_ATTRS];
@@ -1097,7 +1097,7 @@ static int hexval(char c)
     return -1;
 }
 
-/* rfc3261.txt:12274-12275 */
+/* RFC 3261 §25.1 */
 static bool uri_reserved(unsigned char c)
 {
     return c && strchr(";/?:@&=+$,", c) != NULL;
@@ -1482,7 +1482,7 @@ enum ims_regevent_vaction ims_regevent_version_check(
     if (!v)
         return IMS_REGEVENT_V_DISCARD;
     /* "initialized with the value of the "version" attribute ... in the
-     * first document received" (rfc3680.txt:763-765). */
+     * first document received" (RFC 3680 §5.2). */
     if (!v->have) {
         v->have = true;
         v->local = version;

@@ -162,11 +162,10 @@ static void test_end_reason_mapping(void)
 
 /*
  * How the end of a request of the UE in a dialog reads for the call
- * (RFC 3261 §8.1.3.1, rfc3261.txt:2330-2335; §12.2.1.2, 4182-4184 and
- * 4207-4214): a timeout is a 408 and terminates the dialog; a 408 or 481
- * received does too; a fatal transport error is a 503, which ends no
- * dialog; a send refused before it left is no transaction failure at all,
- * nor is a transaction the UE gave up itself.
+ * (RFC 3261 §8.1.3.1; §12.2.1.2): a timeout is a 408 and terminates
+ * the dialog; a 408 or 481 received does too; a fatal transport error is a
+ * 503, which ends no dialog; a send refused before it left is no transaction
+ * failure at all, nor is a transaction the UE gave up itself.
  */
 static void test_dialog_end_reason_by_outcome(void)
 {

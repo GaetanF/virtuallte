@@ -1,5 +1,5 @@
 #!/bin/sh
-# A6 test_control_socket_collision, on the real daemon (Linux, usbip backend
+# test_control_socket_collision, on the real daemon (Linux, usbip backend
 # on the loopback, no gNB needed):
 #   (a) a stale control.sock left by a killed daemon (socket file, no
 #       listener) is replaced on start;
@@ -21,7 +21,7 @@ set -eu
 DAEMON=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 TMP=$(mktemp -d)
 export VLTE_RUNTIME_DIR="$TMP/run"
-# The instances' USIM state directories (S3-5d) stay in the scratch tree:
+# The instances' USIM state directories stay in the scratch tree:
 # never under $HOME nor /var/lib (root ignores $XDG_STATE_HOME).
 export XDG_STATE_HOME="$TMP/state"
 if [ "$(id -u)" = 0 ]; then export STATE_DIRECTORY="$TMP/state/root"; else unset STATE_DIRECTORY; fi
@@ -155,7 +155,7 @@ MODE=$(stat -c %a "$SOCK")
 [ "$MODE" = 660 ] || fail "control.sock mode $MODE"
 R=$(ctl req "1 status")
 case "$R" in *'"ok":true'*'"instance":"ctltest"'*) ;; *) fail "status: $R" ;; esac
-# The USIM state (S3-5d): reported, and here never "ok" (no USIM of the
+# The USIM state: reported, and here never "ok" (no USIM of the
 # scratch tree is provisioned in the canonical registry), with one ERROR in
 # the daemon log. Non-root, the state directory is under $XDG_STATE_HOME,
 # whose virtuallte/ parent the daemon creates (0700).
@@ -166,7 +166,7 @@ grep -q '\[ERR\].*usim_state: .*registration is not started' "$TMP/a.log" ||
 if [ "$(id -u)" != 0 ]; then
     [ -d "$XDG_STATE_HOME/virtuallte" ] || fail "no $XDG_STATE_HOME/virtuallte"
 fi
-# vlte usim (S3-5e): the daemon's own uid passes the peer check of the
+# vlte usim: the daemon's own uid passes the peer check of the
 # real socket (SO_PEERCRED / getpeereid); the root verbs never go through
 # the daemon.
 R=$(ctl req "u1 usim status")
@@ -175,7 +175,7 @@ R=$(ctl req "u2 usim setup-host")
 case "$R" in *'"code":"not_supported"'*) ;; *) fail "usim setup-host via the daemon: $R" ;; esac
 R=$(ctl req "2 diag crypto status")
 case "$R" in *'"ok":true'*'"crypto":false'*) ;; *) fail "diag crypto status: $R" ;; esac
-# The IPsec export over the real socket (S3-A3): the daemon's own uid
+# The IPsec export over the real socket: the daemon's own uid
 # passes the peer check; then the crypto diagnostic is required; then IMS
 # IPsec (here IMS is off). Never a key, never a file.
 R=$(ctl req "e1 ims ipsec export wireshark")

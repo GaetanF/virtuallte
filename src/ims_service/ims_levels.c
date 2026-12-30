@@ -95,8 +95,8 @@ static void set_level(struct ims_levels *lv, enum ims_level to,
 /*
  * The P-CSCF failed in a way after which annex U has the UE select another
  * one and, all of them used, release the session: Timer F (Timer B for an
- * INVITE), a fatal transport error (an "other means", 24229a.txt:5136,
- * 5968), 305, or 504 to the REGISTER (24229a.txt:23747-23750).
+ * INVITE), a fatal transport error (an "other means", TS 24.229 §5.1.1.2.1,
+ * §5.1.2A.1.6), 305, or 504 to the REGISTER (annex U.2.2.1).
  */
 static bool pcscf_failure(const struct ims_level_failure *f)
 {
@@ -203,8 +203,8 @@ void ims_levels_on_failure(struct ims_levels *lv,
         return;
     forget_cycle(lv);
     /* One left only to Retry-After bars waits for the first bar's end,
-     * which the registration does (24229a.txt:5137-5145: such a list "may"
-     * be renewed, no release): it counts nothing and asks nothing again. */
+     * which the registration does (TS 24.229 §5.1.1.2.1: such a list "may" be
+     * renewed, no release): it counts nothing and asks nothing again. */
     if (f->all_barred) {
         LOG_DBG(IMS, "IMS P-CSCF cycle over, not counted (every P-CSCF "
                 "barred by a Retry-After)");

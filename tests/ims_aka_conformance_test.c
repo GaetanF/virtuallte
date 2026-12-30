@@ -489,7 +489,7 @@ static void make_bad_mac_nonce(char *out)
  * lines are there (f1 shows the mismatch), and no digest is computed, so
  * there is no HA1 or response line. The UE refuses the challenge with a
  * REGISTER of the same registration carrying the refused nonce, an empty
- * response and no auts (TS 24.229 §5.1.1.5.3, 24229a.txt:5493-5494). */
+ * response and no auts (TS 24.229 §5.1.1.5.3). */
 static void test_ims_aka_crypto_lines_mac_failure(void)
 {
     char bad[64], www[512];

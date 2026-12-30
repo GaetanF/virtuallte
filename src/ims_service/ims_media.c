@@ -13,7 +13,7 @@ struct ims_media_endpt {
     bool own_event_mgr;
 };
 
-/* Custom transport: the PoC-validated pattern (poc/pjsip/poc.c) made real. */
+/* Custom media transport: RTP over the internal IP path, no socket. */
 struct ims_mtp {
     pjmedia_transport base;
     struct ims_media *owner;

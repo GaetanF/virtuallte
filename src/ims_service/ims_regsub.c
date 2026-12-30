@@ -131,7 +131,7 @@ int ims_regsub_build(struct ims_regsub *s, const char *contact,
 }
 
 /* The duration known now: the refresh 600 s before its end when above
- * 1200 s, else at half (24229a.txt:5267). */
+ * 1200 s, else at half (TS 24.229 §5.1.1.3). */
 static void set_duration(struct ims_regsub *s, uint32_t d, uint64_t now_ms)
 {
     uint32_t lead = d > 1200 ? 600 : d / 2;
@@ -201,7 +201,7 @@ enum ims_regsub_event ims_regsub_on_response(struct ims_regsub *s,
     s->refusals++;
     if (refresh) {
         /* 481: the subscription is invalid, a new initial one now; any
-         * other failure leaves it valid until its expiry (24229a.txt:5267),
+         * other failure leaves it valid until its expiry (TS 24.229 §5.1.1.3),
          * with no other refresh. */
         if (answered && r->status == 481) {
             s->state = IMS_REGSUB_NONE;
@@ -222,8 +222,8 @@ enum ims_regsub_event ims_regsub_on_response(struct ims_regsub *s,
     s->state = IMS_REGSUB_NONE;
     clear_times(s);
     /* An end that lost the contact: the initial registration it brings
-     * subscribes again (24229a.txt:5250-5253); a second in a row waits for
-     * a re-REGISTER's 2xx or a new context, so that a core failing every
+     * subscribes again (TS 24.229 §5.1.1.3); a second in a row waits for a
+     * re-REGISTER's 2xx or a new context, so that a core failing every
      * SUBSCRIBE never makes a register, subscribe, lose loop. */
     if (r->lost_binding)
         s->hold = ++s->lost_streak >= 2 ? IMS_REGSUB_HOLD_REFRESH
@@ -234,7 +234,7 @@ enum ims_regsub_event ims_regsub_on_response(struct ims_regsub *s,
     else
         s->hold = IMS_REGSUB_HOLD_REGISTRATION;
     /* "shall not automatically reattempt the request until after the
-     * period indicated by the Retry-After" (24229a.txt:5724, for a 503;
+     * period indicated by the Retry-After" (TS 24.229 §5.1.2.2, for a 503;
      * honoured whatever the answer). */
     if (answered && r->has_retry_after)
         s->not_before_ms = now_ms + (uint64_t)r->retry_after_s * 1000u;
@@ -494,8 +494,8 @@ enum ims_regsub_event ims_regsub_on_notify_state(struct ims_regsub *s,
             clear_times(s);
             return IMS_REGSUB_EV_ENDED;
         }
-        /* Authoritative (rfc6665.txt:777-778, 24229a.txt:5712-5713): a 2xx
-         * still to come does not override it. */
+        /* Authoritative (RFC 6665 §4.1.3, TS 24.229 §5.1.2.1): a 2xx still to come
+         * does not override it. */
         s->notify_duration = true;
         set_duration(s, st->expires, now_ms);
         return IMS_REGSUB_EV_ACTIVE;

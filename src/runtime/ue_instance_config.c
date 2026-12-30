@@ -111,8 +111,8 @@ static int parse_bool(const char *s, bool *out)
 }
 
 /* A [sim] key that would name the USIM registry or the USIM locks: those
- * paths are canonical in production (S3-B3, ue_usim_registry.h), so no
- * configuration may set them, under any spelling. */
+ * paths are canonical in production (ue_usim_registry.h), so no configuration
+ * may set them, under any spelling. */
 static bool sim_key_names_canonical_path(const char *key)
 {
     char low[64];

@@ -2,8 +2,8 @@
  * Test-only: every way to open a file by path, counted while armed, then
  * forwarded to the C library (RTLD_NEXT). Linked into tests/ctl_cmd_test,
  * whose code (ctl_cmd.c) then reaches these instead of the C library's:
- * the S3-A3 rule that the daemon never opens a path for the IPsec export
- * is checked by counting the opens of the handler.
+ * the rule that the daemon never opens a path for the IPsec export is checked
+ * by counting the opens of the handler.
  *
  * <fcntl.h> is not included: its fortified inline open() (glibc with
  * _FORTIFY_SOURCE) would clash with these definitions.

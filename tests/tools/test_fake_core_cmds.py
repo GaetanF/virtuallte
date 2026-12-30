@@ -234,7 +234,7 @@ class AuthTest(unittest.TestCase):
 
     def test_stats_count_nas_resync(self):
         """--stats-file: nas_resync counts the AUTS that verified (the
-        bench's second-run report, plan S3-5e)."""
+        bench's second-run report)."""
         path = os.path.join(short_tmpdir(), "stats.json")
         self.addCleanup(rmtree, os.path.dirname(path))
         core = self.core("--stats-file", path)

@@ -14,7 +14,7 @@
 #define UE_SM_T3582_MS        16000u
 /* T3581: PDU session modification retransmission timer (TS 24.501 §6.4.2.2,
  * §10.3): the request is retransmitted on each of the first four expiries
- * and the fifth aborts the procedure (§6.4.2.5 a, 24501.txt:14068). */
+ * and the fifth aborts the procedure (§6.4.2.5 a). */
 #define UE_SM_T3581_MS        16000u
 
 /* PTI values (0 and 255 are reserved): the host's context takes 1..127 and
@@ -609,17 +609,17 @@ unsigned ue_sm_tick(struct ue_sm_ctx *sm, uint64_t now_ms, bool mm_registered,
     }
 
     /*
-     * T3581 (§6.4.2.5 a, 24501.txt:14068): on each of the first four
-     * expiries the PDU SESSION MODIFICATION REQUEST is retransmitted, the
-     * same message with the same PTI, and T3581 restarts; on the fifth the
-     * UE aborts the procedure and releases the PTI. The session is left as
-     * it is and 5GMM is told nothing: only the fifth expiry of T3582 and the
-     * routing failure of a release escalate (UE_SM_RES_MOD_ABORTED asks
-     * nothing of the engine but its log). Like T3580 and T3582 the timer
-     * runs from the send, a request held for want of a NAS security context
-     * runs none, and a retransmission whose expiry falls while the N1
-     * connection cannot carry NAS signalling waits for it (one expiry,
-     * counted once); the fifth expiry sends nothing and goes on time.
+     * T3581 (§6.4.2.5 a): on each of the first four expiries the PDU SESSION
+     * MODIFICATION REQUEST is retransmitted, the same message with the same
+     * PTI, and T3581 restarts; on the fifth the UE aborts the procedure and
+     * releases the PTI. The session is left as it is and 5GMM is told nothing:
+     * only the fifth expiry of T3582 and the routing failure of a release
+     * escalate (UE_SM_RES_MOD_ABORTED asks nothing of the engine but its log).
+     * Like T3580 and T3582 the timer runs from the send, a request held for
+     * want of a NAS security context runs none, and a retransmission whose
+     * expiry falls while the N1 connection cannot carry NAS signalling waits
+     * for it (one expiry, counted once); the fifth expiry sends nothing and
+     * goes on time.
      */
     if (sm->state == UE_SM_ACTIVE && sm->procedure == UE_SM_PROC_MODIFY_PDU &&
         sm->proc_step == UE_SM_STEP_WAIT_MODIFY_RESPONSE) {

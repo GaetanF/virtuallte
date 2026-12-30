@@ -292,9 +292,8 @@ static const uint8_t TS1_IK[16] = {0xf7,0x69,0xbc,0xd7,0x51,0x04,0x46,0x04,
 
 /*
  * Every challenge of the 401 is read, in the network's order: AKAv2-SHA-256
- * listed first is the one answered (TS 24.229 §5.1.1.5.1, 24229a.txt:5460;
- * TS 33.203 §6.1, 33203.txt:1124), with the RFC 4169 §2.1 password, and
- * the registration completes.
+ * listed first is the one answered (TS 24.229 §5.1.1.5.1; TS 33.203 §6.1),
+ * with the RFC 4169 §2.1 password, and the registration completes.
  */
 static void test_challenges_akav2_first_answered(void)
 {
@@ -1320,12 +1319,12 @@ static void test_rx_plain_on_protected_port_refused(void)
 
 /*
  * The response to an authentication REGISTER is taken only on the set the
- * REGISTER went on (33203.txt:1563: a message on the incorrect SA is
- * discarded; :1573: SM12 on the new inbound SA): a 200 on another set is
+ * REGISTER went on (TS 33.203 §7.4.1a: a message on the incorrect SA is
+ * discarded; §7.4.1a: SM12 on the new inbound SA): a 200 on another set is
  * discarded and reported, the REGISTER still pending. Its set is in the
- * result. Plaintext answers are the user's to filter (a failure response
- * to an unprotected SM1, 33203.txt:1577). Any other response may come on
- * another set (24229a.txt:7045).
+ * result. Plaintext answers are the user's to filter (a failure response to an
+ * unprotected SM1, TS 33.203 §7.4.1a). Any other response may come on another
+ * set (TS 24.229 §5.2.2.2).
  */
 static void test_auth_response_only_on_its_set(void)
 {
@@ -1341,7 +1340,7 @@ static void test_auth_response_only_on_its_set(void)
     /* On its own set: taken, the set in the result. */
     sec_respond(0, 200, NULL, NULL, NULL, 2);
     assert(g_sec.ended == 1 && g_sec.last.status == 200 && g_sec.last.set == 2);
-    /* A failure response on the old set (SM1 protected, 33203.txt:1577). */
+    /* A failure response on the old set (SM1 protected, TS 33.203 §7.4.1a). */
     sec_request("REGISTER", true, NULL);
     sec_respond(g_sec.n - 1, 500, NULL, NULL, NULL, 1);
     assert(g_sec.ended == 2 && g_sec.last.status == 500 && g_sec.last.set == 1);

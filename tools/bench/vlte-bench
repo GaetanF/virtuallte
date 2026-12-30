@@ -79,7 +79,7 @@ them (a registered state removed is its USIM lost, by design). Instance bK
 ($XDG_STATE_HOME/virtuallte/bK when not root and XDG_STATE_HOME is an
 absolute path, else /var/lib/virtuallte/bK) and its entry in the host's USIM registry.
 `vlte -i bK status` shows it (sim.usim_state) while bK runs; a state no
-longer wanted is retired with the vlte usim verbs (docs/upgrade.md), never
+longer wanted is retired with the vlte usim verbs (docs/usim.md), never
 by deleting files.
 
 Examples (from the build tree):
@@ -641,7 +641,7 @@ def core_argv(a, gnb_port, stats_path):
 
 def as_root(argv):
     """argv as root: itself when root, else `sudo -n argv` on Linux. On
-    macOS the bench never calls sudo (review M-6): it refuses, before any
+    macOS the bench never calls sudo: it refuses, before any
     call, naming what to run as root."""
     if os.geteuid() == 0:
         return list(argv)
@@ -653,7 +653,7 @@ def as_root(argv):
 
 def usbip(words):
     """usbip WORDS as root (--attach, its detach): sudo -n on Linux when
-    not root; on macOS, not root, refused (review M-6, re-review R-M9)."""
+    not root; on macOS, not root, refused."""
     return as_root(["usbip"] + list(words))
 
 
@@ -670,7 +670,7 @@ def bench_state_dir(name):
 
 def usim_provision(cli, conf, name, imsi):
     """vlte usim provision --new-usim for one bench instance, as root (it is
-    root's, review I-2), into the state directory the instance will use,
+    root's), into the state directory the instance will use,
     created first as the instance's daemon would (root never creates it):
     (code, text), code "ok" or the USIM state's refusal ("registered", ...)."""
     sd = bench_state_dir(name)
@@ -701,11 +701,11 @@ def usim_setup_host(cli):
 
 
 def prepare_usims(cli, confs):
-    """S3-B5: every instance's USIM provisioned before the daemons start.
+    """Every instance's USIM provisioned before the daemons start.
     setup-host once on a host that is not set up; provision --new-usim for
     each USIM without an entry; a registered one is left as it is. Both
     are root's: the bench runs them with sudo -n when not root (Linux), and
-    refuses on macOS when not root (review M-6)."""
+    refuses on macOS when not root."""
     out = {"setup_host": False, "provisioned": 0, "registered": 0}
     for i, conf in enumerate(confs):
         imsi = imsi_for(i)

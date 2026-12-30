@@ -783,7 +783,7 @@ static void test_fc_refresh_on_sa(void)
     CHECK(ue_take_401(&r, 1) && r.ue.fresh && ue_seq(&r) == seq);
     CHECK(fc_sip_ipsec_sets(r.x) == 2);
     /* The P-CSCF's protected server port stays, its client port changes
-     * (TS 33.203 §7.4.0, 33203.txt:1551). */
+     * (TS 33.203 §7.4.0). */
     CHECK(sec_port(first, "port-s") != 0 &&
           sec_port(r.ue.server, "port-s") == sec_port(first, "port-s"));
     CHECK(sec_port(r.ue.server, "port-c") != 0 &&
@@ -950,14 +950,13 @@ static void test_fc_refresh_verify_checked(void)
 }
 
 /* A de-REGISTER needs the set in use and the credentials a refresh needs
- * (TS 24.229 §5.1.1.5.1, 24229a.txt:5453: registrations are
- * "re-authenticated during subsequent reregistrations, deregistrations"):
- * in plaintext it is challenged, never answered 200, the sets kept
- * (TS 33.203 §7.4.0, 33203.txt:1553: an unprotected REGISTER is
- * authenticated by AKA); on the set in use with a wrong response it is not
- * answered 200; on the temporary set it is refused, those SAs not being
- * for "non-authentication traffic" before the 200 (§7.4.2a,
- * 33203.txt:1594). */
+ * (TS 24.229 §5.1.1.5.1, §5.1.1.4.6: registrations are "re-authenticated
+ * during subsequent reregistrations, deregistrations"): in plaintext it is
+ * challenged, never answered 200, the sets kept (TS 33.203 §7.4.0: an
+ * unprotected REGISTER is authenticated by AKA); on the set in use with a
+ * wrong response it is not answered 200; on the temporary set it is refused,
+ * those SAs not being for "non-authentication traffic" before the 200
+ * (§7.4.2a). */
 static void test_fc_dereg_needs_the_set_in_use(void)
 {
     struct reg_rig r;
@@ -1041,8 +1040,8 @@ static void test_fc_ims_auts_malformed(void)
 
 /* An AUTS on the temporary set is refused: the UE sends it on a set it
  * already had, or in plaintext, and creates no temporary set (TS 24.229
- * §5.1.1.5.3, 24229a.txt:5498-5500); a 401 there would go out under the
- * keys of a set the UE does not hold. */
+ * §5.1.1.5.3); a 401 there would go out under the keys of a set the UE does
+ * not hold. */
 static void test_fc_ims_auts_on_temporary_set_refused(void)
 {
     struct reg_rig r;

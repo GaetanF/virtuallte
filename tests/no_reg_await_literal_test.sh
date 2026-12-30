@@ -1,5 +1,5 @@
 #!/bin/sh
-# reg-await-auth is twice the Timer F the SIP stack applies (a project rule
+# reg-await-auth is twice the Timer F the SIP stack applies (a choice of this UE
 # that applies the note of TS 24.229 table 7.8.1, "2 times Timer F", to the
 # UE's own Timer F): derived from the stack (ims_sip_engine_reg_await_auth_ms),
 # never a constant of its own. Checked on the sources: no REG_AWAIT

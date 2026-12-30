@@ -1,4 +1,4 @@
-"""vlte usim: the durable USIM state (design §9.8, plan S3-5e).
+"""vlte usim: the durable USIM state (docs/usim.md).
 
 Through the instance's control socket (the daemon's own state, as its uid,
 behind the daemon's peer check):
@@ -7,11 +7,11 @@ On the host, by virtuallte-usim (never setuid; root where it says so):
   setup-host, declare-new IMSI confirm (root, when the instance is created:
   the unit provisions that USIM as new at its first start, once),
   provision --new-usim|--lab-zero-sqn IMSI confirm (root: it
-  records the USIM in registry.meta first, review I-2), reprovision
+  records the USIM in registry.meta first), reprovision
   --new-secrets confirm, recover confirm (instance stopped), recover
   --rebuild-registry confirm, transfer INSTANCE confirm, evict IMSI confirm,
   migrate --sqn-file FILE [--exclude IMSI]... [--semantics-verified-by NOTE]
-  [--resume] confirm (its guards G4, G5 and G11 are virtuallte-usim's own).
+  [--resume] confirm (its guards are virtuallte-usim's own).
 
 One USIM per call, never implicit; no host-wide zero path. An operator SQN
 is never a recover source. As root, VLTE_USIM_ADMIN and VLTE_CONF_DIR are
@@ -204,7 +204,7 @@ def v_provision(args, words):
     if not IMSI_RE.match(imsi):
         raise UsimError(2, "provision: one IMSI (digits), never a list or a pattern")
     name, conf = _instance_conf(args, imsi)
-    # Root's, through virtuallte-usim only (review I-2): the daemon never
+    # Root's, through virtuallte-usim only: the daemon never
     # provisions; a running one opens the state at its next radio on.
     return run_admin(["provision", how, imsi, "confirm"], [(name, conf)], args.state_dir)
 
@@ -225,7 +225,7 @@ def v_recover(args, words):
     if len(words) >= 2 and words[1] == "--rebuild-registry":
         _need_confirm(words, 3)
         insts = [(nm, path) for nm, path, _ in configured()]
-        # Re-review R-M4: the state directory of one instance, where root
+        # The state directory of one instance, where root
         # does not look (it proves the host was set up); never all of them.
         owner = None
         if args.state_dir:
@@ -287,7 +287,7 @@ def v_setup_host(args, words):
 
 def v_migrate(args, words):
     """virtuallte-usim migrate, which reads every configured instance and
-    enforces G4, G5 and G11 itself (review I-4, M-3): nothing to check here
+    enforces every guard itself: nothing to check here
     that it would not."""
     if not words or words[-1] != "confirm":
         raise UsimError(2, "migrate: give its arguments, then confirm (nothing was "

@@ -81,8 +81,8 @@ TESTS += ipv4_frag_test ue_up_frag_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
-# anything that links the whole of src/ims_service/ needs it. Detection mirrors
-# poc/pjsip/Makefile: pkg-config libpjproject. When the package is absent the
+# anything that links the whole of src/ims_service/ needs it, found through
+# pkg-config (libpjproject). When the package is absent the
 # dependent tests SKIP -- they are never reported as passing -- and the product
 # binary stops with an actionable message, since it cannot be built without its
 # SIP engine.
@@ -289,7 +289,7 @@ install: $(TARGET) virtuallte-usim
 	# leaves that to the package or to `systemd-sysusers` on the target.
 	$(if $(DESTDIR),,command -v systemd-sysusers >/dev/null && \
 		systemd-sysusers $(sysusersdir)/virtuallte.conf || true)
-	# The USIM registry and locks (design §9.8): their group, then their
+	# The USIM registry and locks: their group, then their
 	# directories (3770 root:virtuallte-usim). Live install: created now;
 	# a staged one leaves them to the package or to systemd-sysusers and
 	# systemd-tmpfiles --create on the target.
@@ -340,7 +340,7 @@ endif
 	if [ $$rc = 0 ]; then echo "All tests passed"; else echo "FAILED: see $$rd"; fi; \
 	exit $$rc
 
-# Tests of the daemon binary itself (A6 control socket collision). The
+# Tests of the daemon binary itself (control socket collision). The
 # daemon is built first wherever it can be (Linux with PJSIP); elsewhere
 # this SKIPs with the reason.
 ifeq ($(UNAME_S),Darwin)
@@ -538,14 +538,14 @@ USIM_STATE_SRC := src/ue_engine/ue_usim_state.c src/ue_engine/ue_usim_registry.c
 tests/ue_usim_state_test: tests/ue_usim_state_test.c src/ue_engine/ue_usim_state.c src/ue_engine/ue_usim_registry.c src/ue_engine/ue_usim_state.h src/ue_engine/ue_usim_registry.h src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/common/log.c
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-# S3-5d. usim_state_bridge_test: a real state bridge on injected USIM paths
+# usim_state_bridge_test: a real state bridge on injected USIM paths
 # (-DUSIM_STATE_TESTING on every source: struct usim_paths changes with it);
 # usim_state_bridge_prod_test: the same file without it, the production
 # module on its canonical paths, and the packaging.
 tests/usim_state_bridge_test: tests/usim_state_bridge_test.c tests/usim_test_tree.h tests/loopback_gnb.h src/state_bridge/state_bridge.c src/state_bridge/ims_rearm.c $(wildcard src/ue_engine/*.c) $(IMS_SRC) src/apn_context/apn_context.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/runtime/ue_timers.c src/modem_state/modem_state.c src/common/log.c src/common/pcap_writer.c
 	$(CC) $(CPPFLAGS) -DUSIM_STATE_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-# S3-5e. virtuallte-usim: the host-side USIM verbs (vlte usim runs it; no
+# virtuallte-usim: the host-side USIM verbs (vlte usim runs it; no
 # setuid). tests/virtuallte-usim-test: the same with the test seam
 # (VLTE_USIM_TEST_ROOT, VLTE_USIM_TEST_META_UID), for tests/tools only.
 USIM_ADMIN_SRC := src/ctl/usim_admin.c $(USIM_STATE_SRC) src/ue_engine/ue_usim_sqn.c src/ue_engine/ue_nas_security.c src/common/vlte_crypto.c src/runtime/instance.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c
@@ -795,7 +795,7 @@ clean:
 		tests/ims_regevent_san_test tests/ims_regevent_corpus_san_test
 	rm -rf tests/*.dSYM
 
-# --- USB qualification tools (not part of the product or of `make check`) ---
+# --- USB test tools (not part of the product or of `make check`) ---
 # iso_gate_dev: isochronous test device on the built-in USB/IP server.
 # iso_gate_client: its Linux libusb counterpart, run over vhci_hcd.
 USB_QUAL_DEV_SRC := tools/usb-qual/iso_gate_dev.c src/usb/usb_usbip.c src/usb/usbip_engine.c src/usb/usbip_proto.c $(USB_CORE_SRC)

@@ -55,7 +55,7 @@ RuntimeDirectoryMode=0755
 # /run/virtuallte/%i, which systemd removes whenever this unit stops (also
 # when it is refused because a hand-run daemon already holds the name).
 ReadWritePaths=/run/virtuallte
-# The USIM state of the instance (design §9.8): /var/lib/virtuallte/%i,
+# The USIM state of the instance: /var/lib/virtuallte/%i,
 # given to the daemon as $STATE_DIRECTORY (one entry). 0700: the state
 # module refuses a directory that group or others can reach.
 StateDirectory=virtuallte/%i

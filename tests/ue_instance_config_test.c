@@ -272,9 +272,9 @@ static void test_bool_keys(void)
     }
 }
 
-/* [pcap] inner_path (A23): the IMS SIP in clear before ESP and after it,
- * a capture of its own, off by default; never the main capture's file,
- * never a truncated path. */
+/* [pcap] inner_path: the IMS SIP in clear before ESP and after it, a capture
+ * of its own, off by default; never the main capture's file, never a truncated
+ * path. */
 static void test_pcap_inner_path(void)
 {
     struct ue_instance_config cfg;
@@ -374,7 +374,7 @@ static void test_lab_legacy_with_required_is_config_error(void)
     assert(ue_instance_config_validate(&cfg) != 0);
 }
 
-/* [ims] ipsec_port_range: the UE's protected ports (design §5.2). */
+/* [ims] ipsec_port_range: the UE's protected ports. */
 /* reg-await-auth is derived from the SIP stack's Timer F: no key sets it. */
 static void test_reg_await_auth_no_config_key(void)
 {
@@ -807,8 +807,8 @@ static void test_msisdn(void)
 }
 
 /* The shipped example loads as is: coherent SIM identity, no MSISDN. */
-/* [sim] state_dir (S3-5d): optional and absolute; the USIM registry and
- * lock paths are canonical, so no key can set them. */
+/* [sim] state_dir: optional and absolute; the USIM registry and lock paths are
+ * canonical, so no key can set them. */
 static void test_sim_state_dir(void)
 {
     struct ue_instance_config cfg;

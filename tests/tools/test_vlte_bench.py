@@ -538,11 +538,11 @@ class InstanceIdentityTest(unittest.TestCase):
 
 
 class ProductionPathsTest(unittest.TestCase):
-    """S3-5d: vlte-bench passes no path override (S3-B5: no bench exception
-    in production code). Its daemons open the USIM state as any instance
-    does: the canonical registry and locks, and the state directory of the
-    instance (instance_state_dir), so an unprovisioned bench instance does
-    not register."""
+    """vlte-bench passes no path override (no bench exception in production code).
+    Its daemons open the USIM state as any instance does: the canonical
+    registry and locks, and the state directory of the instance
+    (instance_state_dir), so an unprovisioned bench instance does not
+    register."""
 
     def test_bench_uses_production_paths(self):
         with tempfile.TemporaryDirectory() as d:
@@ -562,7 +562,7 @@ class ProductionPathsTest(unittest.TestCase):
                      "USIM_STATE_TESTING", "registry_dir", "lock_dir"):
             self.assertNotIn(word, src)
         # XDG_STATE_HOME is read (the instance's own state directory, where
-        # root provisions it: review I-2), never set.
+        # root provisions it), never set.
         self.assertIsNone(re.search(r"environ\[\s*.XDG_STATE_HOME.\s*\]\s*=|"
                                     r"putenv|XDG_STATE_HOME.\s*:", src))
         self.assertIn('os.environ.get("XDG_STATE_HOME", "")', src)
@@ -597,8 +597,8 @@ class StatsAfterStopTest(unittest.TestCase):
 
 
 class UsimPrepareTest(unittest.TestCase):
-    """S3-B5: setup-host once, provision --new-usim for the unregistered
-    USIMs only, nas_resync in the report."""
+    """setup-host once, provision --new-usim for the unregistered USIMs only,
+    nas_resync in the report."""
 
     def run_prepare(self, replies, euid=1000, sysname="Linux"):
         """replies: per vlte usim call, (rc, stderr). The state directories
@@ -659,9 +659,9 @@ class UsimPrepareTest(unittest.TestCase):
         self.assertFalse([c for c in calls if "setup-host" in c])
 
     def test_bench_provisions_unregistered_only(self):
-        """provision --new-usim is root's (review I-2): sudo -n when not
-        root, into the instance's state directory, created first (0700, the
-        user's) since root never creates it."""
+        """provision --new-usim is root's: sudo -n when not root, into the instance's
+        state directory, created first (0700, the user's) since root never
+        creates it."""
         reg = (1, "error: registered: imsi 208010123456789 is already registered; "
                   "provision --new-usim refused (no override)\n")
         out, calls = self.run_prepare([reg, (0, "")])
@@ -680,8 +680,8 @@ class UsimPrepareTest(unittest.TestCase):
         self.assertIn("/var/lib/virtuallte/b1", self.made)
 
     def test_bench_never_runs_sudo_on_macos(self):
-        """Review M-6: on Darwin, not root, the bench refuses before any
-        call; root still runs (no sudo)."""
+        """On Darwin, not root, the bench refuses before any call; root still runs (no
+        sudo)."""
         with self.assertRaises(RuntimeError) as cm:
             self.run_prepare([], sysname="Darwin")
         self.assertIn("never runs sudo on macOS", str(cm.exception))
@@ -695,10 +695,9 @@ class UsimPrepareTest(unittest.TestCase):
             self.assertNotIn("migrate", c)
 
     def test_bench_attach_never_runs_sudo_on_macos(self):
-        """Re-review R-M9: --attach runs usbip as root; on Darwin, not
-        root, the bench refuses before it starts anything (no daemon, no
-        sudo); on Linux, not root, usbip runs as sudo -n, as every other
-        root call of the bench."""
+        """--attach runs usbip as root; on Darwin, not root, the bench refuses before
+        it starts anything (no daemon, no sudo); on Linux, not root, usbip runs
+        as sudo -n, as every other root call of the bench."""
         argv = ["vlte-bench", "run", "--profile", "radio-off", "--attach"]
         started = []
         with mock.patch.object(bench.sys, "argv", argv), \

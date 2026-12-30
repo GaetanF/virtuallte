@@ -322,11 +322,11 @@ static void test_call_ends_on_bye(void)
 
 /*
  * The reg-event "rejected" for the contact (TS 24.229 §5.1.1.7,
- * 24229a.txt:5701: "the UE shall release all dialogs related to those
- * public user identities"): the NOTIFY's reader calls the one entry point
- * with the reason. The flow is still usable, so the dialog is released by
- * a BYE; the call is released "reg_rejected", its media stopped, never
- * dialled again. A NONE or unknown reason is refused.
+ * §5.1.1.7: "the UE shall release all dialogs related to those public user
+ * identities"): the NOTIFY's reader calls the one entry point with the reason.
+ * The flow is still usable, so the dialog is released by a BYE; the call is
+ * released "reg_rejected", its media stopped, never dialled again. A NONE or
+ * unknown reason is refused.
  */
 static void test_call_ends_on_reg_event_termination(void)
 {
@@ -389,9 +389,9 @@ static void notify_contact(struct sip_peer *peer, const char *reg_state,
 }
 
 /*
- * The network deactivates our contact while a call is up (24229a.txt:5700:
+ * The network deactivates our contact while a call is up (TS 24.229 §5.1.1.7:
  * "the UE shall start the initial registration procedure"; the S-CSCF, not
- * the UE, releases the sessions, 8875): the initial REGISTER leaves at
+ * the UE, releases the sessions, §5.4.1.5): the initial REGISTER leaves at
  * once and the call goes on, its media running, no BYE from the UE.
  */
 static void test_notify_deactivated_reregisters_calls_kept(void)
@@ -427,7 +427,7 @@ static void test_notify_deactivated_reregisters_calls_kept(void)
 }
 
 /*
- * The network rejects our contact while a call is up (24229a.txt:5701:
+ * The network rejects our contact while a call is up (TS 24.229 §5.1.1.7:
  * "the UE shall release all dialogs related to those public user
  * identities"): the call is released "reg_rejected" by a BYE, its media
  * stopped, never dialled again; the registration removed, the next one
@@ -465,9 +465,9 @@ static void test_notify_rejected_ends_calls_and_deregisters(void)
 }
 
 /*
- * A re-REGISTER's Timer F with a call ACTIVE (TS 24.229 §5.1.1.4.1,
- * 24229a.txt:5359-5361): the call is released "flow_failed" (38) with no
- * further SIP for its dialog (no BYE), its media stopped.
+ * A re-REGISTER's Timer F with a call ACTIVE (TS 24.229 §5.1.1.4.1): the call
+ * is released "flow_failed" (38) with no further SIP for its dialog (no BYE),
+ * its media stopped.
  */
 static void test_call_ends_on_rereg_timer_f(void)
 {
@@ -627,10 +627,9 @@ static void after_end(struct sip_peer *peer, const char *what)
 /*
  * A re-INVITE of the UE in the confirmed dialog gets no answer: Timer B
  * (64*T1) ends its transaction, and the dialog is terminated (RFC 3261
- * §12.2.1.2, rfc3261.txt:4207-4214: "terminating the dialog consists of
- * sending a BYE"; §14.1, 4861-4865). The call is released
- * "dialog_timeout" (408, a timeout "is treated as a 408", 4182-4184), its
- * media stopped; the INVITE is not sent again.
+ * §12.2.1.2: "terminating the dialog consists of sending a BYE";
+ * §14.1). The call is released "dialog_timeout" (408, a timeout "is treated as
+ * a 408", §12.2.1.2), its media stopped; the INVITE is not sent again.
  */
 static void test_call_ends_on_in_dialog_timer_b(void)
 {
@@ -1431,8 +1430,8 @@ static int register_to(struct sip_peer *p, const uint8_t ip[4], int n,
 /*
  * The list loses the P-CSCF in use while a call is up: "the UE may wait
  * until the UE has detected that the ongoing session has ended before
- * performing an initial registration" (24229a.txt:23801), taken: the call
- * and its media go on, nothing is registered anew; at the call's end (its
+ * performing an initial registration" (TS 24.229 annex U.2.2.1C), taken: the
+ * call and its media go on, nothing is registered anew; at the call's end (its
  * BYE via A, as its dialog was), the initial registration via B at once.
  */
 static void test_pcscf_change_waits_for_call_end(void)
@@ -1493,11 +1492,10 @@ static void sms_lost_by_timer_f(struct sip_peer *peer, struct ims_service *svc)
 /*
  * A request sent from the registered contact during a call (here a
  * MESSAGE) gets no answer: its Timer F unbinds the contact (TS 24.229
- * §5.1.2A.1.6, 24229a.txt:5951-5958), the registration is lost and an
- * initial registration follows. That event is not one that ends a call
- * (TS 24.229 §5.1.1.4.1 orders that for a re-REGISTER's Timer F only): the
- * call stays ACTIVE, its media flow, nothing is sent for it (no BYE, no
- * CANCEL), and it is registered again.
+ * §5.1.2A.1.6), the registration is lost and an initial registration follows.
+ * That event is not one that ends a call (TS 24.229 §5.1.1.4.1 orders that for
+ * a re-REGISTER's Timer F only): the call stays ACTIVE, its media flow,
+ * nothing is sent for it (no BYE, no CANCEL), and it is registered again.
  *  - One P-CSCF: the initial REGISTER goes to it again after the retry
  *    delay; the call's path is untouched.
  *  - Two (A in use, B known): the initial REGISTER goes to B at once, and
@@ -1580,7 +1578,7 @@ static void test_call_kept_through_request_loss(void)
  * The wait for the call's end gives way to a recovery that comes first.
  * A re-REGISTER's Timer F via A: the flow failed, the call ends with it
  * (no BYE, TS 24.229 §5.1.1.4.1) and the initial registration goes via B
- * at once. A MESSAGE answered 503 (the binding lost, 24229a.txt:5969-5975):
+ * at once. A MESSAGE answered 503 (the binding lost, §5.1.2A.1.6):
  * the initial registration via B at once, the call (not ended by that
  * event) goes on; the SIP transport has one P-CSCF, so a later BYE of the
  * dialog goes via B.

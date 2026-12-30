@@ -70,7 +70,7 @@ const char *usim_origin_name(enum usim_origin o);
 #else
 /* Outside /var/lib/virtuallte/ and /run/virtuallte/, where systemd manages
  * each instance's StateDirectory= and RuntimeDirectory= (virtuallte/%i):
- * no instance name can reach these (design §9.8, note 2026-12-14). */
+ * no instance name can reach these. */
 #define USIM_REGISTRY_DIR "/var/lib/virtuallte-usim-registry"
 #define USIM_LOCK_DIR     "/run/virtuallte-usim"
 #endif
@@ -116,10 +116,9 @@ enum usim_st_err usim_registry_setup_host(const struct usim_paths *p);
  * shot: USIM_ST_REGISTERED if migration is already done, or if an excluded
  * IMSI has a registry entry (an entry-<h> name, whatever it is): a USIM
  * that holds an entry is never blocked, so a rebuild can never lift a
- * block (review I-1). USIM_ST_REGISTRY if an excluded IMSI's hash is
- * already recorded known or migrated (its entry lost: case 4; blocked,
- * lab-zero would release it from SEQ 0; adversarial review A-M1). A
- * refusal writes nothing. A hash already listed gets its new fate (no
+ * block. USIM_ST_REGISTRY if an excluded IMSI's hash is already recorded known
+ * or migrated (its entry lost; blocked, lab-zero would release it from SEQ 0).
+ * A refusal writes nothing. A hash already listed gets its new fate (no
  * duplicate). */
 enum usim_st_err usim_registry_migrate_commit(const struct usim_paths *p,
                                               const char *const *migrated, size_t n_migrated,
@@ -135,7 +134,7 @@ struct usim_configured {
 struct usim_rebuild_report {
     unsigned proven;        /* valid entries kept (one per configured USIM at most) */
     unsigned exhausted;     /* of those, B >= 2^43 - 1: recover refused, new secrets */
-    unsigned unproven;      /* configured USIMs without a valid entry (case 4/5) */
+    unsigned unproven;      /* configured USIMs without a valid entry */
     unsigned other_entries; /* entries no configured USIM proves: left untouched */
     unsigned history_lost;  /* configured USIMs whose identity history no copy kept */
 };
@@ -157,31 +156,27 @@ enum usim_st_err usim_registry_meta_state(const struct usim_paths *p, bool *migr
 enum usim_st_err usim_registry_meta_fate(const struct usim_paths *p, const char *imsi,
                                          int *fate);
 
-/* vlte usim recover --rebuild-registry (root, amendment 2026-12-14 case 3).
- * Only when registry.meta is missing or invalid. A missing registry.meta
- * with no entry and no state file of a configured USIM (cfg[i].state_dir)
- * is a host never set up: refused (USIM_ST_MIGRATION_PENDING, setup-host;
- * review M-1). Writes a new registry.meta
- * marked rebuilt, with migration done (a later migrate is refused) and the
- * hash of every configured USIM whose entry is valid: a regular 0600 file
- * with one link, readable, of this IMSI and of the configured identity
- * (the amendment's reliable data; its state directory may be gone: recover
- * then proves it as well, review M-2), with the fate of its origin
- * (migrated, else known). Each of these is locked (lock-<h>) while the registry
- * lock is held; a lock held by an instance refuses the whole rebuild
- * (USIM_ST_LOCKED). Entries are never written. Every hash without a valid
- * entry has an unknown status: provision --new-usim and --lab-zero-sqn are
- * refused for it, only reprovision --new-secrets remains. The identity
- * history is restored from the copies the trusted entries and the
- * configured USIMs' states carry (fix round 7: union, per identity the
- * higher lease, unknown winning). Fix round 8: an entry's copy counts only
- * for a regular file with one link owned by root or by the owner of the
- * USIM's state directory; a state's only in the directory its entry names
- * (otherwise its leases count as unknown, the history as lost). A
- * configured USIM of which no such copy (of the current format) survives
- * is marked USIM_META_HLOST and named. A
- * refusal writes nothing; registry.meta is replaced in one rename. rep may
- * be NULL. */
+/* vlte usim recover --rebuild-registry (root). Only when registry.meta is
+ * missing or invalid. A missing registry.meta with no entry and no state file
+ * of a configured USIM (cfg[i].state_dir) is a host never set up: refused
+ * (USIM_ST_MIGRATION_PENDING, setup-host). Writes a new registry.meta marked
+ * rebuilt, with migration done (a later migrate is refused) and the hash of
+ * every configured USIM whose entry is valid: a regular 0600 file with one
+ * link, readable, of this IMSI and of the configured identity (its state
+ * directory may be gone: recover then proves it as well), with the fate of its
+ * origin (migrated, else known). Each of these is locked (lock-<h>) while the
+ * registry lock is held; a lock held by an instance refuses the whole rebuild
+ * (USIM_ST_LOCKED). Entries are never written. Every hash without a valid entry
+ * has an unknown status: provision --new-usim and --lab-zero-sqn are refused
+ * for it, only reprovision --new-secrets remains. The identity history is
+ * restored from the copies the trusted entries and the configured USIMs' states
+ * carry (union, per identity the higher lease, unknown winning). An entry's
+ * copy counts only for a regular file with one link owned by root or by the
+ * owner of the USIM's state directory; a state's only in the directory its
+ * entry names (otherwise its leases count as unknown, the history as lost). A
+ * configured USIM of which no such copy (of the current format) survives is
+ * marked USIM_META_HLOST and named. A refusal writes nothing; registry.meta is
+ * replaced in one rename. rep may be NULL. */
 enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
                                        const struct usim_configured *cfg, size_t n,
                                        struct usim_rebuild_report *rep);
@@ -194,8 +189,8 @@ enum usim_st_err usim_registry_rebuild(const struct usim_paths *p,
  * this USIM found there may be older than what it accepted since: it is
  * seeded as recover seeds one (every slot max(slot, B), lease the highest +
  * 2^16, AKAv2 unknown), written before the entry; EXHAUSTED, nothing
- * changed, when no SEQ is left above B (adversarial review A-I1). Any other
- * file there is left for the instance's open to refuse. */
+ * changed, when no SEQ is left above B. Any other file there is left for the
+ * instance's open to refuse. */
 enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *imsi,
                                         const uint8_t id[16], uid_t new_owner);
 
@@ -206,55 +201,49 @@ enum usim_st_err usim_registry_transfer(const struct usim_paths *p, const char *
  * if a uid other than the entry's owner (any uid, without an entry) owns
  * it; a lock-<h> that is not a regular file with one link is refused
  * (PERM), never removed. Root's only (PERM otherwise, nothing changed).
- * The evicted identity retires (fix round 5): when the entry is a valid
- * one of this IMSI (regular, 0600, one link, readable), registry.meta
- * records its lease, max(the entry's, the highest SEQ_MS of a readable
- * state of this IMSI in p->state_dir), after the entry is gone (stopped
- * in between, the identity stays "lease unknown", never a stale floor);
- * an unreadable entry gives no identity, nothing is recorded. A new record
- * past the per-USIM bound is refused (EXHAUSTED) before any change. The
- * USIM whose entry it was gets back through reprovision --new-secrets
- * only (owner ruling 2026-12-14). Refused (USIM_ST_REGISTRY, nothing
- * changed) while registry.meta is missing or invalid: the rebuild comes
- * first (adversarial review A-M2). */
+ * The evicted identity retires: when the entry is a valid one of this IMSI
+ * (regular, 0600, one link, readable), registry.meta records its lease,
+ * max(the entry's, the highest SEQ_MS of a readable state of this IMSI in
+ * p->state_dir), after the entry is gone (stopped in between, the identity
+ * stays "lease unknown", never a stale floor); an unreadable entry gives no
+ * identity, nothing is recorded. A new record past the per-USIM bound is
+ * refused (EXHAUSTED) before any change. The USIM whose entry it was gets back
+ * through reprovision --new-secrets only. Refused (USIM_ST_REGISTRY, nothing
+ * changed) while registry.meta is missing or invalid: the rebuild comes first. */
 enum usim_st_err usim_registry_evict(const struct usim_paths *p, const char *imsi,
                                      const uint8_t id[16]);
 
 /* --- Internal to ue_usim_state.c --- */
 
 struct usim_host;
-/* usim_registry_transfer's state (adversarial review A-I1), in
- * ue_usim_state.c: fd is this USIM's state file in the new directory
- * (checked by the caller) or -1. A readable state of imsi and id is seeded
- * as recover seeds one: every slot max(slot, lease), *new_lease the highest
- * slot + 2^16 (at most 2^43), AKAv2 unknown; EXHAUSTED (nothing written)
- * when no SEQ is left above the bound. Anything else is left as it is
- * (*adopted false, *new_lease = lease). write false: the check only;
+/* usim_registry_transfer's state, in ue_usim_state.c: fd is this USIM's state
+ * file in the new directory (checked by the caller) or -1. A readable state of
+ * imsi and id is seeded as recover seeds one: every slot max(slot, lease),
+ * *new_lease the highest slot + 2^16 (at most 2^43), AKAv2 unknown; EXHAUSTED
+ * (nothing written) when no SEQ is left above the bound. Anything else is left
+ * as it is (*adopted false, *new_lease = lease). write false: the check only;
  * true: the state is written (owner's, under lock_fd). */
-/* Fix round 8 (A4-I2): transfer, and a recover that moves the USIM,
- * neutralise the copy of the state they leave behind in the former
- * directory (dir, still dev/ino): every record unknown and the history
- * marked lost, the sequence numbers kept; only a regular file with one
- * link, of this IMSI. Under lock-<h> (lock_fd). Never an error of the
- * verb: what cannot be done is logged. */
+/* Transfer, and a recover that moves the USIM, neutralise the copy of the
+ * state they leave behind in the former directory (dir, still dev/ino): every
+ * record unknown and the history marked lost, the sequence numbers kept; only
+ * a regular file with one link, of this IMSI. Under lock-<h> (lock_fd). Never
+ * an error of the verb: what cannot be done is logged. */
 void usim_state_neutralise(struct usim_host *h, const char name[33], int lock_fd,
                            const char *imsi, const char *dir, uint64_t dev, uint64_t ino);
 
 struct usim_hist;
 /* hist (may be NULL: kept as read): the identity records the written
- * state carries (fix round 7). */
+ * state carries. */
 enum usim_st_err usim_state_transfer_seed(struct usim_host *h, const char name[33], int sd_fd,
                                           int lock_fd, int fd, const char *imsi,
                                           const uint8_t id[16], uint64_t lease, uid_t owner,
                                           bool write, const struct usim_hist *hist,
                                           uint64_t *new_lease, bool *adopted);
-/* usim_registry_evict's floor (fix round 5), in ue_usim_state.c: the
- * highest SEQ_MS of a readable state of imsi (whatever its identity) at
- * state_dir/usim-<h>.state, a regular file; 0 when there is none. With id
- * and found (each may be NULL): that state's identity, and whether there
- * is one (the rebuild records it). */
-/* hist (may be NULL): that state's copy of the identity records (fix
- * round 7). */
+/* usim_registry_evict's floor, in ue_usim_state.c: the highest SEQ_MS of a
+ * readable state of imsi (whatever its identity) at state_dir/usim-<h>.state,
+ * a regular file; 0 when there is none. With id and found (each may be NULL):
+ * that state's identity, and whether there is one (the rebuild records it). */
+/* hist (may be NULL): that state's copy of the identity records. */
 uint64_t usim_state_seq_floor(const char *state_dir, const char name[33], const char *imsi,
                               uint8_t id[16], bool *found, struct usim_hist *hist);
 
@@ -275,12 +264,12 @@ struct usim_host {
     uid_t uid;                  /* the uid the ownership checks use */
 };
 
-/* Fix round 7 (R3-1): the identity records of one IMSI, as registry.meta
- * keeps them, copied into its entry and its state file so that a rebuild
- * restores them after the loss of registry.meta. flags: USIM_HIST_LOST
- * (registry.meta was rebuilt without this IMSI's history), USIM_HIST_OLD
- * (read from a file of the earlier format: no copy, history unknown; never
- * written, a write carries USIM_HIST_LOST then). */
+/* The identity records of one IMSI, as registry.meta keeps them, copied into
+ * its entry and its state file so that a rebuild restores them after the loss
+ * of registry.meta. flags: USIM_HIST_LOST (registry.meta was rebuilt without
+ * this IMSI's history), USIM_HIST_OLD (read from a file of the earlier format:
+ * no copy, history unknown; never written, a write carries USIM_HIST_LOST
+ * then). */
 #define USIM_IDS_PER_USIM  16u      /* identities kept per hash, never removed */
 #define USIM_HIST_LOST     0x01u
 #define USIM_HIST_OLD      0x02u
@@ -303,7 +292,7 @@ struct usim_entry {
     uint64_t dir_dev;
     uint64_t dir_ino;
     uint64_t generation;
-    struct usim_hist hist;      /* its IMSI's identity records (fix round 7) */
+    struct usim_hist hist;      /* its IMSI's identity records */
 };
 
 struct usim_meta {
@@ -312,11 +301,11 @@ struct usim_meta {
                                    for every hash it did not prove */
     uint32_t n;
     struct usim_meta_hash { uint8_t h[16]; uint8_t fate; } *list;
-    /* The identities provisioned under each hash (fix round 5): vd is
-     * usim_identity_digest(id); lease is USIM_LEASE_UNKNOWN while the
-     * identity may hold the entry (set before its entry is written) or
-     * after it was lost there, else the lease recorded when a root verb
-     * retired it from a valid entry (written after that entry changed). */
+    /* The identities provisioned under each hash: vd is usim_identity_digest(id);
+     * lease is USIM_LEASE_UNKNOWN while the identity may hold the entry (set
+     * before its entry is written) or after it was lost there, else the lease
+     * recorded when a root verb retired it from a valid entry (written after
+     * that entry changed). */
     uint32_t n_ids;
     struct usim_meta_id { uint8_t h[16]; uint8_t vd[16]; uint64_t lease; } *ids;
 };
@@ -324,12 +313,12 @@ struct usim_meta {
 #define USIM_LEASE_UNKNOWN UINT64_MAX
 /* KNOWN: recorded by a root provisioning (provision --new-usim, --lab-zero-sqn,
  * reprovision) before its entry is written, so the loss of that entry is
- * never taken for a USIM never provisioned (case 4, review I-2). */
+ * never taken for a USIM never provisioned. */
 enum { USIM_META_MIGRATED = 1, USIM_META_BLOCKED = 2, USIM_META_KNOWN = 3 };
-/* A bit beside the fate (fix round 7): registry.meta was rebuilt without
- * this hash's identity history (its registry.meta, entry and state were
- * all lost, or only files of the earlier format survived): secrets used
- * under it before would replay. Kept for good. usim_meta_fate masks it. */
+/* A bit beside the fate: registry.meta was rebuilt without this hash's
+ * identity history (its registry.meta, entry and state were all lost, or only
+ * files of the earlier format survived): secrets used under it before would
+ * replay. Kept for good. usim_meta_fate masks it. */
 #define USIM_META_HLOST 0x40u
 
 enum usim_st_err usim_host_open(const struct usim_paths *p, struct usim_host *h);
@@ -351,12 +340,12 @@ void usim_meta_hist(const struct usim_meta *m, const char name[33], struct usim_
 /* In memory: the union of a copy into m (per identity the higher lease,
  * unknown the highest; a copy of the earlier format or marked lost marks
  * the hash lost). EXHAUSTED past USIM_IDS_PER_USIM. */
-/* Fix round 8 (A4-I1): a provisioning's view of a copy it reads (its
- * entry's, its state's) next to a sound registry.meta. It only adds the
- * identities m lacks (their lease as the copy says when current, else
- * unknown) and raises a finite lease to a current copy's higher one; it
- * never changes another record or any mark. *added (may be NULL): how many
- * identities it added. EXHAUSTED past USIM_IDS_PER_USIM. */
+/* A provisioning's view of a copy it reads (its entry's, its state's) next to
+ * a sound registry.meta. It only adds the identities m lacks (their lease as
+ * the copy says when current, else unknown) and raises a finite lease to a
+ * current copy's higher one; it never changes another record or any mark.
+ * *added (may be NULL): how many identities it added. EXHAUSTED past
+ * USIM_IDS_PER_USIM. */
 enum usim_st_err usim_meta_add_hist(struct usim_meta *m, const char name[33],
                                     const struct usim_hist *h, bool current, unsigned *added);
 enum usim_st_err usim_meta_merge_hist(struct usim_meta *m, const char name[33],

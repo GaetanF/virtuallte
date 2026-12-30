@@ -16,10 +16,6 @@
 # Local UE config at repo root (packaging/*.conf.example is tracked)
 /*.conf
 
-# PJSIP PoC (poc/pjsip) build outputs
-/poc/pjsip/poc
-/poc/pjsip/.prefix/
-/poc/pjsip/.cache/
 
 # Debian packaging build outputs
 /debian/virtuallte/
@@ -34,7 +30,7 @@
 # pinned pjproject build (tools/build-pjproject.sh)
 /third_party/
 
-# USB qualification tools (make usb-qual)
+# USB test tools (make usb-qual)
 /tools/usb-qual/iso_gate_dev
 /tools/usb-qual/iso_gate_client
 /tools/usb-qual/uac_loop_dev

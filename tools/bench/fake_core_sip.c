@@ -300,9 +300,9 @@ int fc_sip_stats_write(FILE *f, const char *imsi, const struct fc_sip_stats *st)
 
 /* The P-CSCF's protected ports: port_pc of the set in slot k, and the one
  * port_ps of every set. A re-authentication's new set keeps port_ps and
- * changes port_pc (TS 33.203 §7.4.0, 33203.txt:1551: "the protected server
- * ports ... (port_ps) shall remain unchanged, while the protected client
- * ports ... (port_pc) shall change"). */
+ * changes port_pc (TS 33.203 §7.4.0: "the protected server ports ...
+ * (port_ps) shall remain unchanged, while the protected client ports ...
+ * (port_pc) shall change"). */
 #define FC_PORT_PC(k) ((uint16_t)(6100 + 2 * (k)))
 #define FC_PORT_PS ((uint16_t)6101)
 
@@ -739,7 +739,7 @@ size_t fc_sip_ipsec_rx(struct fc_sip_ipsec *x, struct fc_sip_stats *st,
         digest_param(auth, "nonce", nonce, sizeof(nonce));
         /* Never on the temporary set: the UE answers a challenge it
          * cannot take on a set it already had, or in plaintext, and
-         * creates no temporary set (24229a.txt:5498-5500). */
+         * creates no temporary set (TS 24.229 §5.1.1.5.3). */
         if (x->pending < 0 || set == x->pending || strcmp(nonce, x->a[x->pending].nonce) ||
             b64_decode_exact(auts64, auts, sizeof(auts)) != 0 ||
             fc_hss_resync(aka->hss, aka->supi, aka->k, aka->opc,
@@ -757,7 +757,7 @@ size_t fc_sip_ipsec_rx(struct fc_sip_ipsec *x, struct fc_sip_stats *st,
                answers(x, set, auth)) {
         if (dereg && set != x->cur) {
             /* The temporary set carries the authentication only, until
-             * its 200 (33203.txt:1594). */
+             * its 200 (TS 33.203 §7.4.2a). */
             code = 403;
         } else if (dereg && verifies(x, set, req)) {
             code = 200;

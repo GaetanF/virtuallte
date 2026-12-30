@@ -49,7 +49,7 @@ int main(void)
     snprintf(cfg.network.mcc, sizeof(cfg.network.mcc), "208");
     snprintf(cfg.network.mnc, sizeof(cfg.network.mnc), "92");
     assert(ue_instance_config_finalize(&cfg, 1, false) == 0);
-    /* A provisioned USIM state (S3-5d): without it no registration starts. */
+    /* A provisioned USIM state: without it no registration starts. */
     struct usim_tt tt;
     usim_tt_new(&tt);
     assert(usim_tt_setup_host(&tt) == USIM_ST_OK);

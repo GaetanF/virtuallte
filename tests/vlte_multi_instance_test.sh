@@ -1,6 +1,6 @@
 #!/bin/sh
 # Several real daemons at once, driven by the real `vlte` CLI (Linux, usbip
-# backend on the loopback, no gNB needed). Covers the A6 scenarios on live
+# backend on the loopback, no gNB needed). Covers, on live
 # daemons: parallel clients, global queue saturation, abrupt disconnect,
 # crash restart, socket collision, plus instance selection and exit codes.
 # Usage: tests/vlte_multi_instance_test.sh ./virtuallte
@@ -12,7 +12,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 VLTE_BIN="$HERE/../tools/vlte"
 TMP=$(mktemp -d)
 export VLTE_RUNTIME_DIR="$TMP/run"
-# The instances' USIM state directories (S3-5d) stay in the scratch tree:
+# The instances' USIM state directories stay in the scratch tree:
 # never under $HOME nor /var/lib (root ignores $XDG_STATE_HOME).
 export XDG_STATE_HOME="$TMP/state"
 if [ "$(id -u)" = 0 ]; then export STATE_DIRECTORY="$TMP/state/root"; else unset STATE_DIRECTORY; fi

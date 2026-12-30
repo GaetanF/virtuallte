@@ -13,43 +13,40 @@
  *
  * What a scope matches, in the key:
  *   UE_BO_DNN              T3396 (§6.2.7): the DNN, whatever the PLMN
- *                          ("not stopped upon a PLMN change", 24501.txt:
- *                          12289).
+ *                          ("not stopped upon a PLMN change").
  *   UE_BO_SNSSAI_DNN       T3584 (§6.2.8): the registered PLMN, the S-NSSAI
  *                          and the DNN.
  *   UE_BO_SNSSAI           T3585 (§6.2.8): the registered PLMN and the
  *                          S-NSSAI.
- * T3584 and T3585 are kept for the registered PLMN (24501.txt:11432-11433);
- * the "all PLMNs" application the 5GSM congestion re-attempt indicator can
- * ask for is not made.
+ * T3584 and T3585 are kept for the registered PLMN (TS 24.501 §6.2.8); the
+ * "all PLMNs" application the 5GSM congestion re-attempt indicator can ask for
+ * is not made.
  *   UE_BO_PLMN_DNN_SNSSAI  a back-off of §6.2.12 (any cause but #27): the
  *                          PLMN, the DNN and the S-NSSAI.
  *   UE_BO_PLMN_DNN         a back-off of §6.2.12 for #27: the PLMN and the
  *                          DNN.
  *   UE_BO_MODIFY           the back-off a PDU SESSION MODIFICATION REJECT
  *                          starts for the PDU session modification
- *                          procedure (§6.4.2.4.3 a, b, 24501.txt:13999-
- *                          14008): the PLMN, the DNN and the S-NSSAI of the
- *                          session. It blocks a PDU SESSION MODIFICATION
- *                          REQUEST and nothing else (ue_bo_blocks_modify:
- *                          an establishment never asks). It is not stopped
- *                          by a change of PLMN, which only leaves it with a
- *                          key the new PLMN does not match (24501.txt:
- *                          14034-14036: a deactivated one "remains
+ *                          procedure (§6.4.2.4.3 a, b): the PLMN, the DNN and
+ *                          the S-NSSAI of the session. It blocks a PDU SESSION
+ *                          MODIFICATION REQUEST and nothing else
+ *                          (ue_bo_blocks_modify: an establishment never asks).
+ *                          It is not stopped by a change of PLMN, which only
+ *                          leaves it with a key the new PLMN does not match
+ *                          (TS 24.501 §6.4.2.4.3: a deactivated one "remains
  *                          deactivated"); it is by a de-registration that
- *                          requires re-registration (24501.txt:9486, a
- *                          5GSM back-off timer not related to congestion
- *                          control), and by switch-off or USIM removal.
+ *                          requires re-registration (§5.5.2.3.2, a 5GSM
+ *                          back-off timer not related to congestion control),
+ *                          and by switch-off or USIM removal.
  *   UE_BO_PDU_TYPE         a block on a PDU session type (not a timer): the
  *                          DNN and the PDU session type.
- *   UE_BO_PDU_TYPE_ALLOWED  #50, #51, #57, #58, #61 (§6.4.1.4.3, 24501.txt:
- *                          13405-13416): no request for a PDU session type
- *                          other than the one the network allows (the key's
- *                          pdu_type), for the PLMN, DNN and S-NSSAI, until
- *                          the UE registers to a new PLMN, is switched off
- *                          or the USIM goes. Equivalent PLMNs are not
- *                          modelled: any other PLMN ends it.
- *   UE_BO_SSC_MODE         #68 (24501.txt:13423-13430): no request for the
+ *   UE_BO_PDU_TYPE_ALLOWED #50, #51, #57, #58, #61 (§6.4.1.4.3): no request
+ *                          for a PDU session type other than the one the
+ *                          network allows (the key's pdu_type), for the PLMN,
+ *                          DNN and S-NSSAI, until the UE registers to a new
+ *                          PLMN, is switched off or the USIM goes. Equivalent
+ *                          PLMNs are not modelled: any other PLMN ends it.
+ *   UE_BO_SSC_MODE         #68 (TS 24.501 §6.4.1.4.3): no request for the
  *                          PLMN, DNN and S-NSSAI with the SSC mode sent
  *                          (the UE always sends SSC mode 1 and no Allowed
  *                          SSC mode IE is read), until a new PLMN, switch-off
@@ -133,10 +130,10 @@ bool ue_bo_blocks(const struct ue_sm_backoffs *b, const struct ue_bo_key *k,
 
 /*
  * Whether a PDU SESSION MODIFICATION REQUEST for this key is blocked at
- * now_ms (§6.4.2.4.2, §6.4.2.1 e, 24501.txt:13563-13565): T3396, T3584 and
- * T3585 for it, and the back-off of the modification procedure. The
- * back-offs that only concern an establishment (§6.2.12, the blocks on a
- * PDU session type and on an SSC mode) do not.
+ * now_ms (§6.4.2.4.2, §6.4.2.1 e): T3396, T3584 and T3585 for it, and the
+ * back-off of the modification procedure. The back-offs that only concern an
+ * establishment (§6.2.12, the blocks on a PDU session type and on an SSC mode)
+ * do not.
  */
 bool ue_bo_blocks_modify(const struct ue_sm_backoffs *b,
                          const struct ue_bo_key *k, uint64_t now_ms,
@@ -153,9 +150,8 @@ uint64_t ue_bo_next_deadline(const struct ue_sm_backoffs *b);
  * A 5GSM message of the network for the PDU session this key names stops the
  * timers T3396 for its DNN, T3584 for its [S-NSSAI, DNN] and T3585 for its
  * S-NSSAI: a release command without a Back-off timer value, or with #39
- * (§6.3.3.3, 24501.txt:12259-12281); the same three for the PDU session
- * being established in the CIoT user data case (§5.4.5.3.3 k, 24501.txt:
- * 6550-6556). The UE's own entries stay.
+ * (§6.3.3.3); the same three for the PDU session being established in the CIoT
+ * user data case (§5.4.5.3.3 k). The UE's own entries stay.
  */
 void ue_bo_on_nw_5gsm_message(struct ue_sm_backoffs *b,
                              const struct ue_bo_key *k);
@@ -168,7 +164,7 @@ void ue_bo_clear_all(struct ue_sm_backoffs *b);
 /*
  * The radio goes off, or comes on: the network's timers run on (T3396 is
  * kept running when the UE enters 5GMM-DEREGISTERED and stays switched on,
- * 24501.txt:12309), by the engine's monotonic time, a deactivated one with
+ * TS 24.501 §6.3.3.3), by the engine's monotonic time, a deactivated one with
  * no end. What the UE kept for itself is dropped with the context it
  * concerned.
  */
@@ -184,21 +180,20 @@ void ue_bo_on_nw_dereg_rereg(struct ue_sm_backoffs *b);
 
 /*
  * The profile's PDU session type for a DNN is the key's: a block on any
- * other type for that DNN ends (24501.txt:13399, "another PDU session
+ * other type for that DNN ends (TS 24.501 §6.4.1.4.3, "another PDU session
  * type"). gen moves when one went.
  */
 void ue_bo_on_pdu_type_set(struct ue_sm_backoffs *b, const struct ue_bo_key *k);
 
 /*
  * The UE's own back-off after a PDU session establishment reject the
- * network gave no timer for (§6.2.12, 24501.txt:11579-11581: "a local
- * back-off timer that has exponential value or a default value, which is
- * provisioned using implementation specific means"): 2 s, doubled at each
- * further reject, to 120 s, with a jitter of +-20 % so that UEs rejected
- * together do not retry together. It is the UE's own: no network entry, and
- * the host's action, a change of profile or of PLMN, or a radio cycle lifts
- * it. One state per 5GSM context: the host's and the IMS one's never delay
- * each other.
+ * network gave no timer for (§6.2.12, TS 24.501 §6.2.12: "a local back-off
+ * timer that has exponential value or a default value, which is provisioned
+ * using implementation specific means"): 2 s, doubled at each further reject,
+ * to 120 s, with a jitter of +-20 % so that UEs rejected together do not retry
+ * together. It is the UE's own: no network entry, and the host's action, a
+ * change of profile or of PLMN, or a radio cycle lifts it. One state per 5GSM
+ * context: the host's and the IMS one's never delay each other.
  */
 #define UE_BO_IMPL_MIN_MS 2000u
 #define UE_BO_IMPL_MAX_MS 120000u
@@ -256,7 +251,7 @@ enum ue_retry_event {
  * An event that lifts the implementation back-off of one context (or, for
  * UE_RETRY_RECOVERY_REARM, starts a new cycle of it). The
  * network's entries are never lifted here: they end by their own timer, a
- * network message that stops them, or the switch-off (24501.txt:12309-12311:
+ * network message that stops them, or the switch-off (TS 24.501 §6.3.3.3:
  * they run on while the radio is off). A radio cycle also drops the UE's own
  * entries of b (b may be NULL when the caller does that itself).
  */
@@ -265,7 +260,7 @@ void ue_bo_on_retry_event(struct ue_sm_backoffs *b, struct ue_bo_impl *s,
 
 /*
  * The UE registers to a PLMN: the blocks of a PDU session type and of an SSC
- * mode (24501.txt:13405-13430) kept for another PLMN end. gen moves when one
+ * mode (TS 24.501 §6.4.1.4.3) kept for another PLMN end. gen moves when one
  * went. Nothing else is touched.
  */
 void ue_bo_on_plmn_changed(struct ue_sm_backoffs *b, const uint8_t plmn[3]);

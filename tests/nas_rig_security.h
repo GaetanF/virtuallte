@@ -64,7 +64,7 @@ enum { NAS_RIG_UPLINK = 0, NAS_RIG_DOWNLINK = 1 };
  * a network's are. RAND is 01..10 with its last octet 0x10 + run. SQN =
  * SEQ || IND with a 5-bit IND (TS 33.102 annex C.1, C.3.2): SEQ is 1 + run
  * (C.1.1.2: one more per vector) and IND 0, so run 0 is fresh against a
- * USIM array of zeros (C.2.2 a, 33102.txt:1196: SEQ > SEQ_MS(i)).
+ * USIM array of zeros (C.2.2 a, annex C.2.2: SEQ > SEQ_MS(i)).
  */
 static inline void nas_rig_vector(unsigned run, uint8_t rand[16],
                                   uint8_t sqn[6])

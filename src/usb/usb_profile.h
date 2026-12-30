@@ -3,7 +3,7 @@
  *
  *   mbim-acm        historical device: MBIM (interfaces 0-1) + CDC-ACM AT port
  *                   (interfaces 2-3); descriptors byte-identical to the ones
- *                   RouterOS, ModemManager and Cuttlefish were qualified with.
+ *                   RouterOS, ModemManager and Cuttlefish were tested with.
  *                   Default; "mbim" is accepted as an alias.
  *   mbim-acm-audio  the same interfaces, numbering and descriptors, followed by
  *                   a USB Audio Class 1 function.

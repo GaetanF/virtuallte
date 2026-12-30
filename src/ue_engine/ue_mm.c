@@ -73,15 +73,15 @@ static void mm_sr_reset(struct ue_mm_ctx *mm)
  * attaches again (host_attach_wanted): reported at DEBUG.
  *
  * On a forbidden PLMN, outside REGISTERED, the answer is no
- * (§5.3.13A; 24501.txt:3231, the UE in DEREGISTERED.LIMITED-SERVICE):
+ * (§5.3.13A, the UE in DEREGISTERED.LIMITED-SERVICE):
  * nothing changes, the refusal is reported at INFO once per forbidden
  * episode, at DEBUG after. A REGISTERED UE keeps its registration and
  * its updates.
  *
  * It is no either, in every state, while the serving cell's tracking area
  * is in one of the lists of 5GS forbidden tracking areas (§5.3.13; the
- * normal service of 24501.txt:3374 and the entries of 24501.txt:3397,
- * 3403, 3476 need a tracking area that is not): the episode ends with the
+ * normal service of TS 24.501 §5.2.2.2.1 and the entries of §5.2.2.3.3,
+ * §5.2.3.2.3 need a tracking area that is not): the episode ends with the
  * tracking area (ue_mm_set_ta_forbidden).
  */
 bool ue_mm_registration_barred(const struct ue_mm_ctx *mm)
@@ -150,11 +150,10 @@ unsigned ue_mm_set_ta_forbidden(struct ue_mm_ctx *mm, bool forbidden)
     if (!mm->plmn_forbidden)
         mm->forbidden_refusal_noted = false;   /* the episode is over */
     /* The cell now provides normal service: REGISTERED leaves the
-     * substates a forbidden tracking area put it in (24501.txt:3512), and
-     * the registration update the area asks for follows (§5.5.1.3.2 a);
+     * substates a forbidden tracking area put it in (TS 24.501 §5.2.3.2.5),
+     * and the registration update the area asks for follows (§5.5.1.3.2 a);
      * DEREGISTERED.LIMITED-SERVICE initiates the initial registration
-     * (24501.txt:3380 "when entering a cell which provides normal
-     * service"). */
+     * (§5.2.2.3.1 "when entering a cell which provides normal service"). */
     if (mm->state == UE_MM_REGISTERED_HOME &&
         (mm->substate == UE_MM_SUB_PLMN_SEARCH ||
          mm->substate == UE_MM_SUB_LIMITED_SERVICE)) {
@@ -251,9 +250,9 @@ static int mm_cause_lookup_protected(uint8_t cause, enum ue_mm_reject_ctx rc,
          * DEREGISTERED.NO-SUPI; the attempt counter is not touched. The
          * message was integrity checked: the counter of "SIM/USIM
          * considered invalid for GPRS services" events goes to its maximum
-         * (24501.txt:7478-7481, 7489-7492, 8858-8860, 8868-8870), so that
-         * T3247's expiry does not make the USIM valid again (4398-4399).
-         * The service request rows say the same: 10231 (#3, #6), 10241 (#7). */
+         * (TS 24.501 §5.5.1.2.5, §5.5.1.3.5), so that T3247's expiry does not
+         * make the USIM valid again. The service request rows say the same:
+         * 10231 (#3, #6), 10241 (#7). */
         mm_row_delete_all(a);
         a->usim_invalid_5gs = true;
         a->invalid_events_to_max = true;
@@ -328,10 +327,10 @@ static int mm_cause_lookup_protected(uint8_t cause, enum ue_mm_reject_ctx rc,
             mm_row_delete_all(a);
         return 0;
     case 28:
-        /* Service Reject only (10320-10321): REGISTERED.NON-ALLOWED-
-         * SERVICE, wait for the release of N1, then the registration for
-         * mobility and periodic update (§5.5.1.3.2 t). Nothing is deleted,
-         * the update status stays. Elsewhere an abnormal case. */
+        /* Service Reject only (§5.6.1.5): REGISTERED.NON-ALLOWED- SERVICE, wait for
+         * the release of N1, then the registration for mobility and periodic
+         * update (§5.5.1.3.2 t). Nothing is deleted, the update status stays.
+         * Elsewhere an abnormal case. */
         if (rc != UE_MM_REJ_SERVICE) {
             mm_row_abnormal(a, cause, rc);
             return 0;
@@ -368,11 +367,11 @@ static int mm_cause_lookup_protected(uint8_t cause, enum ue_mm_reject_ctx rc,
 
 /*
  * The rows of §5.5.2.3.2 for a Deregistration Request with "re-registration
- * not required" (24501.txt:9516-9662), for a PLMN UE over 3GPP access that
- * is not an IAB-node, a 5G-RG, a UAS UE nor on satellite access, and holds
- * no CAG information. A cause the clause does not treat, or treats as an
- * abnormal case for such a UE, is abnormal (§5.5.2.3.4 b). #22 is abnormal
- * here: with a usable T3346 the caller handles it first.
+ * not required", for a PLMN UE over 3GPP access that is not an IAB-node, a
+ * 5G-RG, a UAS UE nor on satellite access, and holds no CAG information. A
+ * cause the clause does not treat, or treats as an abnormal case for such a
+ * UE, is abnormal (§5.5.2.3.4 b). #22 is abnormal here: with a usable T3346
+ * the caller handles it first.
  */
 static void mm_cause_lookup_dereg(uint8_t cause, struct ue_mm_cause_actions *a)
 {
@@ -380,8 +379,8 @@ static void mm_cause_lookup_dereg(uint8_t cause, struct ue_mm_cause_actions *a)
     a->next_state = UE_MM_DEREGISTERED;
     switch (cause) {
     case 3: case 6: case 7:
-        /* 9518-9533: 5U3, all deleted, the USIM invalid for 5GS services
-         * until switched off, DEREGISTERED.NO-SUPI. */
+        /* §5.5.2.3.2: 5U3, all deleted, the USIM invalid for 5GS services until
+         * switched off, DEREGISTERED.NO-SUPI. */
         mm_row_delete_all(a);
         a->usim_invalid_5gs = true;
         a->permanent = true;
@@ -389,7 +388,7 @@ static void mm_cause_lookup_dereg(uint8_t cause, struct ue_mm_cause_actions *a)
         a->next_sub = UE_MM_SUB_NO_SUPI;
         return;
     case 11:
-        /* 9536-9537: 5U3, all deleted, counter reset, forbidden PLMN,
+        /* §5.5.2.3.2: 5U3, all deleted, counter reset, forbidden PLMN,
          * DEREGISTERED.PLMN-SEARCH. */
         mm_row_delete_all(a);
         a->forbid_plmn = true;
@@ -399,10 +398,10 @@ static void mm_cause_lookup_dereg(uint8_t cause, struct ue_mm_cause_actions *a)
         a->next_sub = UE_MM_SUB_PLMN_SEARCH;
         return;
     case 12: case 13: case 15:
-        /* 9543, 9547, 9553: 5U3, TAI list deleted and, registered over one
-         * access only, 5G-GUTI and ngKSI; counter reset; the current TAI
-         * forbidden (#12 for regional provision of service, #13 and #15
-         * for roaming); #13 PLMN-SEARCH, #12 and #15 LIMITED-SERVICE. */
+        /* §5.5.2.3.2: 5U3, TAI list deleted and, registered over one access only,
+         * 5G-GUTI and ngKSI; counter reset; the current TAI forbidden (#12 for
+         * regional provision of service, #13 and #15 for roaming); #13
+         * PLMN-SEARCH, #12 and #15 LIMITED-SERVICE. */
         mm_row_delete_all(a);
         a->reset_counter = true;
         a->us = UE_5U3_ROAMING_NOT_ALLOWED;
@@ -412,32 +411,30 @@ static void mm_cause_lookup_dereg(uint8_t cause, struct ue_mm_cause_actions *a)
                                   : UE_MM_SUB_LIMITED_SERVICE;
         return;
     case 27:
-        /* 9566-9567: 5U3, all deleted, counter reset, LIMITED-SERVICE. N1
-         * mode would be disabled; this UE has no other mode to fall back
-         * on. */
+        /* §5.5.2.3.2: 5U3, all deleted, counter reset, LIMITED-SERVICE. N1 mode would
+         * be disabled; this UE has no other mode to fall back on. */
         mm_row_delete_all(a);
         a->reset_counter = true;
         a->us = UE_5U3_ROAMING_NOT_ALLOWED;
         a->next_sub = UE_MM_SUB_LIMITED_SERVICE;
         return;
     case 62:
-        /* 9579: 5U2, NORMAL-SERVICE or PLMN-SEARCH, counter reset. The
-         * rejected NSSAI is not kept: PLMN-SEARCH, so the slices just
-         * refused are not asked for again at once. */
+        /* §5.5.2.3.2: 5U2, NORMAL-SERVICE or PLMN-SEARCH, counter reset. The rejected
+         * NSSAI is not kept: PLMN-SEARCH, so the slices just refused are not
+         * asked for again at once. */
         a->us = UE_5U2_NOT_UPDATED;
         a->reset_counter = true;
         a->next_sub = UE_MM_SUB_PLMN_SEARCH;
         return;
     case 76:
-        /* 9622, 9638, 9641: from a non-CAG cell, with no CAG information
-         * list received and no allowed CAG list: 5U3, counter reset,
-         * DEREGISTERED.PLMN-SEARCH. */
+        /* §5.5.2.3.2: from a non-CAG cell, with no CAG information list received and
+         * no allowed CAG list: 5U3, counter reset, DEREGISTERED.PLMN-SEARCH. */
         a->us = UE_5U3_ROAMING_NOT_ALLOWED;
         a->reset_counter = true;
         a->next_sub = UE_MM_SUB_PLMN_SEARCH;
         return;
     case 93:
-        /* 9660: outside SNPN access operation mode, PLMN-SEARCH. */
+        /* §5.5.2.3.2: outside SNPN access operation mode, PLMN-SEARCH. */
         a->next_sub = UE_MM_SUB_PLMN_SEARCH;
         return;
     default:
@@ -446,8 +443,8 @@ static void mm_cause_lookup_dereg(uint8_t cause, struct ue_mm_cause_actions *a)
     }
 }
 
-/* The causes of 24501.txt:4343, which §5.3.20.2 handles when the reject
- * is not integrity protected. */
+/* The causes that TS 24.501 §5.3.20.2 handles when the reject is not integrity
+ * protected. */
 static bool mm_cause_unprotected_listed(uint8_t cause)
 {
     switch (cause) {
@@ -464,27 +461,28 @@ static bool mm_cause_unprotected_listed(uint8_t cause)
  * access, the reject not integrity protected, received before secure
  * exchange was established (the caller discards one received after):
  *
- * 1) #3, #6, #7 (24501.txt:4351-4358), while the invalid-events counter is
- *    below its maximum: 5U3, the 5G-GUTI, last visited TAI, TAI list and
- *    ngKSI deleted, the counter incremented, the registration attempt
- *    counter reset, the TAI stored as forbidden for roaming flagged
- *    non-integrity, DEREGISTERED.LIMITED-SERVICE. At the maximum (4359,
+ * 1) #3, #6, #7 (TS 24.501 §5.3.20.2), while the invalid-events counter is
+ *    below its maximum: 5U3, the 5G-GUTI, last visited TAI, TAI list and ngKSI
+ *    deleted, the counter incremented, the registration attempt counter reset,
+ *    the TAI stored as forbidden for roaming flagged non-integrity,
+ *    DEREGISTERED.LIMITED-SERVICE. At the maximum (TS 24.501 §5.3.20.2,
  *    "otherwise proceed as specified in clauses 5.5.1 and 5.6.1") the
  *    protected row: the caller asks for it.
- * 2) #12, #13, #15 (4369): the protected row; a TAI it stores is flagged
- *    non-integrity (7507, 7527).
- * 3) #11, #36, #73 in the HPLMN (4372-4377): 5U3, all deleted, the counter
+ * 2) #12, #13, #15 (§5.3.20.2): the protected row; a TAI it stores is flagged
+ *    non-integrity.
+ * 3) #11, #36, #73 in the HPLMN (§5.3.20.2): 5U3, all deleted, the counter
  *    reset, the TAI forbidden for roaming flagged non-integrity,
- *    DEREGISTERED.LIMITED-SERVICE; no forbidden PLMN. 4) Outside the HPLMN
- *    (4382) the PLMN-specific attempt counter would grow and the protected
- *    row apply; this UE only registers in its HPLMN, and gets item 3.
- * 5) #27 (4385): the protected row and the N1 mode attempt counter.
- * 6) #72 (4386): the protected row; the counter it names is the one for
- *    non-3GPP access, kept only by a UE that supports it (4335 d).
- * 7) #31 (4387): the discard is for a UE that indicated CIoT
+ *    DEREGISTERED.LIMITED-SERVICE; no forbidden PLMN. 4) Outside the HPLMN (TS
+ *    24.501 §5.3.20.2) the PLMN-specific attempt counter would grow and the
+ *    protected row apply; this UE only registers in its HPLMN, and gets item
+ *    3.
+ * 5) #27 (§5.3.20.2): the protected row and the N1 mode attempt counter.
+ * 6) #72: the protected row; the counter it names is the one for non-3GPP
+ *    access, kept only by a UE that supports it (§5.3.20.2 d).
+ * 7) #31 (TS 24.501 §5.3.20.2): the discard is for a UE that indicated CIoT
  *    optimizations; this one does not: the protected handling.
- * 8) #62 (4391): the message is discarded.
- * 9) #80 (4395): the protected handling of §5.5.1.
+ * 8) #62 (§5.3.20.2): the message is discarded.
+ * 9) #80: the protected handling of §5.5.1.
  */
 int ue_mm_cause_lookup(uint8_t cause, enum ue_mm_reject_ctx rc,
                        bool integrity_protected,
@@ -634,7 +632,7 @@ static void mm_enter_deregistered(struct ue_mm_ctx *mm,
     mm_stop_t3512(mm);
     mm_dereg_stop(mm);
     mm_sr_reset(mm);
-    /* §5.4.1.3.5 (24501.txt:5136): T3520 stops with the others. */
+    /* §5.4.1.3.5: T3520 stops with the others. */
     ue_mm_auth_stop(mm);
 }
 
@@ -801,7 +799,7 @@ static unsigned mm_registration_failed(struct ue_mm_ctx *mm, uint64_t now_ms,
  * While T3540 runs the network is expected to release N1, and T3540's
  * expiry releases it locally (§5.3.1.3): a registration sent on it then
  * would be cut. It waits for the release or the expiry. After #9 or #10
- * on an update that is what §5.3.1.3 c asks (24501.txt:3658, 3679); after
+ * on an update that is what §5.3.1.3 c asks; after
  * #22 (case j) no text stops T3540 when the registration starts.
  */
 static unsigned mm_restart_if_required(struct ue_mm_ctx *mm)
@@ -810,7 +808,7 @@ static unsigned mm_restart_if_required(struct ue_mm_ctx *mm)
         mm->usim_invalid_5gs)
         return UE_MM_ACT_NONE;
     /* The USIM state closed since the request was recorded: dropped, as
-     * the gate drops any request (S3-5d). */
+     * the gate drops any request. */
     if (mm_usim_refuses(mm))
         return UE_MM_ACT_NONE;
     /* Another back-off still holds the attempt. */
@@ -843,7 +841,7 @@ static unsigned mm_on_t3510_expiry(struct ue_mm_ctx *mm, uint64_t now_ms,
 
 
 /*
- * Authentication Failure supervision (§5.4.1.3.7, 24501.txt:5159-5200).
+ * Authentication Failure supervision (§5.4.1.3.7).
  */
 
 static bool mm_request_in_flight(const struct ue_mm_ctx *mm);
@@ -914,8 +912,8 @@ void ue_mm_on_auth_request_received(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     mm->auth_window = false;
     /* "Upon receipt of the AUTHENTICATION REQUEST message, the UE shall stop
-     * the timer T3520, if running" (24501.txt:5167, 5172, 5177). One that ran
-     * out already is the expiry's: the tick says so. */
+     * the timer T3520, if running" (TS 24.501 §5.4.1.3.7). One that ran out
+     * already is the expiry's: the tick says so. */
     if (ue_nas_timer_running(&mm->timers.t3520) &&
         !ue_nas_timer_expired(&mm->timers.t3520, now_ms)) {
         ue_nas_timer_stop(&mm->timers.t3520);
@@ -938,7 +936,7 @@ void ue_mm_on_auth_request_dropped(struct ue_mm_ctx *mm, uint64_t now_ms)
 
 unsigned ue_mm_on_auth_failure_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
-    /* 24501.txt:5200: the second and third failure are consecutive only if
+    /* TS 24.501 §5.4.1.3.7: the second and third failure are consecutive only if
      * their challenge came while the T3520 started after the previous one
      * runs: the request stopped it and opened the window. */
     bool in_window = mm->auth_window;
@@ -952,7 +950,7 @@ unsigned ue_mm_on_auth_failure_sent(struct ue_mm_ctx *mm, uint64_t now_ms)
     }
 
     /* "The UE shall stop any of the retransmission timers that are running
-     * (e.g. T3510, T3517 or T3521)" (24501.txt:5159). */
+     * (e.g. T3510, T3517 or T3521)" (TS 24.501 §5.4.1.3.7). */
     if (ue_nas_timer_running(&mm->timers.t3510)) {
         ue_nas_timer_stop(&mm->timers.t3510);
         mm->auth_held |= UE_MM_AUTH_HELD_T3510;
@@ -981,7 +979,7 @@ void ue_mm_on_auth_challenge_accepted(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
     uint8_t held = mm->auth_held;
 
-    /* 24501.txt:5174, 5181: validated while T3520 runs. */
+    /* TS 24.501 §5.4.1.3.7: validated while T3520 runs. */
     if (!ue_nas_timer_running(&mm->timers.t3520) && !held &&
         mm->auth_failures == 0)
         return;
@@ -1021,7 +1019,7 @@ unsigned ue_mm_on_lower_layer_failure(struct ue_mm_ctx *mm, uint64_t now_ms,
 {
     unsigned actions = mm_lower_layer_failure(mm, now_ms, env);
 
-    /* The connection is gone, 5GMM-IDLE: T3520 stops (24501.txt:5197). The
+    /* The connection is gone, 5GMM-IDLE: T3520 stops (TS 24.501 §5.4.1.3.7). The
      * request it held T3510 for was counted above. */
     ue_mm_auth_stop(mm);
     return actions;
@@ -1149,10 +1147,10 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
     if (!on) {
         mm->state = UE_MM_POWERED_OFF;
         mm->substate = UE_MM_SUB_NONE;
-        /* The 5GS update status stays (24501.txt:3300: changed only by a
-         * registration, a network-initiated de-registration, an AKA, a
-         * service request, a paging or a 5G-GUTI deletion; a switch-off is
-         * none of them). */
+        /* The 5GS update status stays (TS 24.501 §5.1.3.2.2: changed only by a
+         * registration, a network-initiated de-registration, an AKA, a service
+         * request, a paging or a 5G-GUTI deletion; a switch-off is none of
+         * them). */
         mm->procedure = UE_MM_PROC_IDLE;
         mm->proc_step = UE_MM_STEP_NONE;
         mm->last_cause = UE_MM_CAUSE_RADIO_OFF;
@@ -1191,7 +1189,7 @@ void ue_mm_on_radio(struct ue_mm_ctx *mm, bool on)
         return;
     {
         /* Switched on again: the update status the UE was switched off
-         * with is still its own (3300; annex C keeps it, 44461). */
+         * with is still its own (§5.1.3.2.2; annex C keeps it, annex C.1). */
         enum ue_5gs_update_status us = mm->update_status;
 
         mm_enter_deregistered(mm, UE_MM_CAUSE_POWER_ON, true);
@@ -1220,7 +1218,7 @@ void ue_mm_on_sim(struct ue_mm_ctx *mm, bool sim_ready)
         mm->registration_held_by_t3540 = false;
         mm->usim_invalid_5gs = false;   /* the UICC was removed */
         /* The event counters and the attempt counter lists are reset when
-         * the UICC is removed (24501.txt:4337); T3247 stops (TS 24.008
+         * the UICC is removed (TS 24.501 §5.3.20.2); T3247 stops (TS 24.008
          * table 11.3). */
         mm->invalid_for_gprs_events = 0;
         mm->n1_mode_attempts = 0;
@@ -1340,10 +1338,10 @@ static bool mm_t3540_holds(const struct ue_mm_ctx *mm)
 }
 
 /* Every registration request goes through here (mm_request_registration_ex):
- * refused while the USIM state is not open (S3-5d). The request is dropped,
- * not kept for later: the host asks again (state_bridge reopens the state on
- * that request; a dropped initial registration is marked
- * usim_dropped_register for its CONNECT). */
+ * refused while the USIM state is not open. The request is dropped, not kept
+ * for later: the host asks again (state_bridge reopens the state on that
+ * request; a dropped initial registration is marked usim_dropped_register for
+ * its CONNECT). */
 static bool mm_usim_refuses(struct ue_mm_ctx *mm)
 {
     if (!mm->usim_refused) {
@@ -1519,7 +1517,7 @@ bool ue_mm_on_tai_changed(struct ue_mm_ctx *mm)
     if (mm_forbidden_plmn_refuses(mm, "mobility update"))
         return false;
     /* §5.3.1.3 b: the registration for mobility initiated on a change of
-     * the TAI stops a T3540 started after an Accept (24501.txt:3677, "for
+     * the TAI stops a T3540 started after an Accept (TS 24.501 §5.3.1.3, "for
      * cases h), i), j) ... 5.5.1.3.2 for case a)"). Other updates wait for
      * T3540 like the rest of the NAS signalling. */
     mm_network_signalling_stops_t3540(mm);
@@ -1660,8 +1658,8 @@ void ue_mm_on_registration_accept_ex(struct ue_mm_ctx *mm,
     mm->last_reject_cause_code = UE_MM_REG_REJECT_NONE;
     mm->register_requested = false;
     mm->attempt_counter = 0;
-    /* §5.6.1.1 (24501.txt:9867-9873): an accepted registration update
-     * resets the service request attempt counter. */
+    /* §5.6.1.1: an accepted registration update resets the service request attempt
+     * counter. */
     mm->sr_attempt_counter = 0;
 }
 
@@ -1865,9 +1863,8 @@ bool ue_mm_n1_signalling_held(const struct ue_mm_ctx *mm)
     return mm->t3540_after_accept && ue_nas_timer_running(&mm->timers.t3540);
 }
 
-/* In case b of §5.3.1.3 (24501.txt:3666-3674) the network signalling on
- * the connection instead of releasing it stops T3540; in the other cases
- * T3540 runs on. */
+/* In case b of §5.3.1.3 the network signalling on the connection instead of
+ * releasing it stops T3540; in the other cases T3540 runs on. */
 static void mm_network_signalling_stops_t3540(struct ue_mm_ctx *mm)
 {
     if (!mm->t3540_after_accept || !ue_nas_timer_running(&mm->timers.t3540))
@@ -1916,7 +1913,7 @@ unsigned ue_mm_on_t3247_expiry(struct ue_mm_ctx *mm, struct ue_forbidden *f)
     /* A request whose answer was discarded (#62) still waits on a
      * connection the network never released: the wait ends, the connection
      * is released locally, and the registration still needed starts again
-     * (24501.txt:4407). No attempt is counted: no answer was missed. */
+     * (TS 24.501 §5.3.20.2). No attempt is counted: no answer was missed. */
     if (mm_request_in_flight(mm) && mm->answer_discarded) {
         mm->answer_discarded = false;
         mm->procedure = UE_MM_PROC_IDLE;
@@ -2058,12 +2055,12 @@ static unsigned mm_apply_reject_row(struct ue_mm_ctx *mm, uint8_t gmm_cause,
 }
 
 /*
- * The common step of §5.3.20.2 (24501.txt:4343) for a listed cause, a the
- * row ue_mm_cause_lookup gave for it, what the message as logged: T3510
- * has stopped, T3247 starts with a value drawn in 30 - 60 min unless it
- * runs. Then the counters the clause names. Returns false when the
- * message is discarded (#62): the request stays unanswered, and only the
- * release of N1 ends the wait (§5.5.1.2.7 e, §5.5.1.3.7 e).
+ * The common step of §5.3.20.2 for a listed cause, a the row
+ * ue_mm_cause_lookup gave for it, what the message as logged: T3510 has
+ * stopped, T3247 starts with a value drawn in 30 - 60 min unless it runs. Then
+ * the counters the clause names. Returns false when the message is discarded
+ * (#62): the request stays unanswered, and only the release of N1 ends the
+ * wait (§5.5.1.2.7 e, §5.5.1.3.7 e).
  */
 static bool mm_unprotected_reject_common(struct ue_mm_ctx *mm,
                                          const char *what, uint8_t cause,
@@ -2091,8 +2088,7 @@ static bool mm_unprotected_reject_common(struct ue_mm_ctx *mm,
                     (unsigned)mm->invalid_for_gprs_events,
                     (unsigned)UE_MM_INVALID_EVENTS_MAX);
         } else {
-            /* 24501.txt:4359: the counter at its maximum, the protected
-             * handling. */
+            /* TS 24.501 §5.3.20.2: the counter at its maximum, the protected handling. */
             (void)ue_mm_cause_lookup(cause, rc, true, a);
         }
     }
@@ -2216,9 +2212,9 @@ unsigned ue_mm_on_configuration_update_command(
                        c->nssci;
 
         if (c->release_not_required && !slicing) {
-            /* §5.4.4.3 c (24501.txt:5719-5725): no release is coming; the
-             * registration update for mobility and periodic registration
-             * update starts on the existing N1 signalling connection. */
+            /* §5.4.4.3 c: no release is coming; the registration update for mobility and
+             * periodic registration update starts on the existing N1
+             * signalling connection. */
             LOG_INF(MM, "registration update asked, release of N1 not "
                     "required: started at once");
             mm_request_registration(mm, mm_set_pending_config_update,
@@ -2229,11 +2225,10 @@ unsigned ue_mm_on_configuration_update_command(
             mm->config_update_registration_pending = true;
             LOG_DBG(MM, "registration update asked: it waits for the "
                     "release of the N1 signalling connection");
-            /* §5.3.1.3 e (24501.txt:3617-3621): T3540 starts when the
-             * Command carries a new allowed or configured NSSAI, or the
-             * network slicing subscription change indication, or no other
-             * information element, and no user-plane resources are set
-             * up. */
+            /* §5.3.1.3 e: T3540 starts when the Command carries a new allowed or
+             * configured NSSAI, or the network slicing subscription change
+             * indication, or no other information element, and no user-plane
+             * resources are set up. */
             if ((c->nssai_allowed || c->nssai_configured || c->nssci ||
                  c->no_other_ie) && !up_established) {
                 ue_mm_start_t3540(mm, now_ms);
@@ -2246,15 +2241,13 @@ unsigned ue_mm_on_configuration_update_command(
 
 void ue_mm_on_user_plane_set_up(struct ue_mm_ctx *mm)
 {
-    /* Table 10.2.1 (24501.txt:43789-43808): T3525 stops when user-plane
-     * resources are established. */
+    /* Table 10.2.1: T3525 stops when user-plane resources are established. */
     if (ue_nas_timer_running(&mm->timers.t3525)) {
         ue_nas_timer_stop(&mm->timers.t3525);
         mm->sr_blocked_t3525 = false;
         LOG_DBG(MM, "T3525 stopped: the user-plane resources are set up");
     }
-    /* §5.3.1.3 e, and b and f (24501.txt:3667-3668): the user-plane
-     * resources set up stop T3540. */
+    /* §5.3.1.3 e, and b and f: the user-plane resources set up stop T3540. */
     if ((!mm->t3540_for_config_update && !mm->t3540_after_accept) ||
         !ue_nas_timer_running(&mm->timers.t3540))
         return;
@@ -2267,7 +2260,7 @@ void ue_mm_on_user_plane_set_up(struct ue_mm_ctx *mm)
 /*
  * The UE leaves for DEREGISTERED on a network Deregistration Request: any
  * procedure ends (mm_enter_deregistered), a T3540 started after an Accept
- * stops (24501.txt:3671).
+ * stops (TS 24.501 §5.3.1.3).
  */
 static void mm_nw_dereg_enter(struct ue_mm_ctx *mm, bool keep_request)
 {
@@ -2282,10 +2275,9 @@ static void mm_nw_dereg_enter(struct ue_mm_ctx *mm, bool keep_request)
  * registration running (the caller has left out one for non-3GPP access
  * only, where both procedures progress: NOTE 2 of §5.5.1.2.7 g and
  * §5.5.1.3.7 g):
- * - 5GMM-REGISTERED-INITIATED, initial registration (§5.5.1.2.7 g,
- *   24501.txt:7753): the de-registration is aborted, the registration
- *   progresses;
- * - mobility or periodic update (§5.5.1.3.7 g, 9139-9140): with 5GMM cause
+ * - 5GMM-REGISTERED-INITIATED, initial registration (§5.5.1.2.7 g): the
+ *   de-registration is aborted, the registration progresses;
+ * - mobility or periodic update (§5.5.1.3.7 g): with 5GMM cause
  *   #11, #12, #13, #15, #36, #62, #74, #75 or #78 the update progresses and
  *   the de-registration is aborted; otherwise the update is aborted (it is
  *   not one of the failure cases that count an attempt) and the
@@ -2330,13 +2322,12 @@ unsigned ue_mm_on_nw_deregistration(struct ue_mm_ctx *mm,
     }
 
     if (d->reregistration_required) {
-        /* 24501.txt:9486: T3346 stops, DEREGISTERED, and after the release
-         * of N1 an initial registration; 9515: the cause IE is ignored.
-         * Nothing is deleted: the request carries the 5G-GUTI. T3540
-         * starts (§5.3.1.3 l) and holds the registration until N1 is
-         * released, by the network or at its expiry. T3540 is started
-         * before T3346 stops, so the registration does not leave on the
-         * connection being closed. */
+        /* TS 24.501 §5.5.2.3.2: T3346 stops, DEREGISTERED, and after the release of N1
+         * an initial registration; §5.5.2.3.2: the cause IE is ignored.
+         * Nothing is deleted: the request carries the 5G-GUTI. T3540 starts
+         * (§5.3.1.3 l) and holds the registration until N1 is released, by the
+         * network or at its expiry. T3540 is started before T3346 stops, so
+         * the registration does not leave on the connection being closed. */
         mm_nw_dereg_enter(mm, true);
         mm->substate = UE_MM_SUB_NORMAL_SERVICE;
         mm->register_requested = true;
@@ -2356,9 +2347,9 @@ unsigned ue_mm_on_nw_deregistration(struct ue_mm_ctx *mm,
                    d->t3346_ms != UINT32_MAX;
     if (d->has_cause && d->cause == UE_MM_REG_REJECT_CONGESTION &&
         t3346_usable) {
-        /* 9561-9563: T3346 restarts with the value received; 5U2, counter
-         * reset, DEREGISTERED.ATTEMPTING-REGISTRATION, whose T3346 expiry
-         * starts the initial registration (§5.2.2.3.3 a). */
+        /* §5.5.2.3.2: T3346 restarts with the value received; 5U2, counter reset,
+         * DEREGISTERED.ATTEMPTING-REGISTRATION, whose T3346 expiry starts the
+         * initial registration (§5.2.2.3.3 a). */
         mm_nw_dereg_enter(mm, false);
         mm->substate = UE_MM_SUB_ATTEMPTING_REGISTRATION;
         mm->update_status = UE_5U2_NOT_UPDATED;
@@ -2368,9 +2359,9 @@ unsigned ue_mm_on_nw_deregistration(struct ue_mm_ctx *mm,
         mm_set_pending_initial_registration(mm);
         ue_nas_timer_stop(&mm->timers.t3346);
         ue_nas_timer_start(&mm->timers.t3346, now_ms, d->t3346_ms);
-        /* §5.3.1.3 j)2 (24501.txt:3647): #22 with a T3346 value neither
-         * zero nor deactivated in a message other than a Service Reject
-         * starts T3540; its expiry releases N1 locally (3657). */
+        /* §5.3.1.3 j)2: #22 with a T3346 value neither zero nor deactivated in a
+         * message other than a Service Reject starts T3540; its expiry
+         * releases N1 locally (TS 24.501 §5.3.1.3). */
         ue_mm_start_t3540(mm, now_ms);
         LOG_WRN(MM, "de-registered by the network #22: next attempt in "
                 "%llu ms (T3346)", (unsigned long long)d->t3346_ms);
@@ -2380,9 +2371,9 @@ unsigned ue_mm_on_nw_deregistration(struct ue_mm_ctx *mm,
     if (d->has_cause)
         (void)ue_mm_cause_lookup(d->cause, UE_MM_REJ_DEREG, true, &a);
     if (!d->has_cause || a.abnormal) {
-        /* §5.5.2.3.4 b (9669-9671): TAI list, 5G-GUTI and ngKSI deleted,
-         * 5U2, T3502 started, DEREGISTERED.ATTEMPTING-REGISTRATION, whose
-         * T3502 expiry starts the initial registration. */
+        /* §5.5.2.3.4 b: TAI list, 5G-GUTI and ngKSI deleted, 5U2, T3502
+         * started, DEREGISTERED.ATTEMPTING-REGISTRATION, whose T3502 expiry
+         * starts the initial registration. */
         mm_nw_dereg_enter(mm, false);
         mm->substate = UE_MM_SUB_ATTEMPTING_REGISTRATION;
         mm->update_status = UE_5U2_NOT_UPDATED;
@@ -2444,7 +2435,7 @@ unsigned ue_mm_on_authentication_reject(struct ue_mm_ctx *mm,
     if (!mm)
         return UE_MM_ACT_NONE;
 
-    /* 24501.txt:5136: any 5GMM procedure aborted, T3510 and T3517 stopped,
+    /* TS 24.501 §5.4.1.3.5: any 5GMM procedure aborted, T3510 and T3517 stopped,
      * DEREGISTERED (mm_enter_deregistered stops T3510). */
     mm_enter_deregistered(mm, UE_MM_CAUSE_AUTH_REJECTED, true);
     ue_nas_timer_stop(&mm->timers.t3517);
@@ -2503,9 +2494,9 @@ static unsigned mm_dereg_end(struct ue_mm_ctx *mm)
 }
 
 /*
- * T3521 expiry (§5.5.2.2.6 c, 24501.txt:9384-9387): on the first four the
- * request is sent again and T3521 restarted; on the fifth the procedure is
- * aborted, the UE staying DEREGISTERED.
+ * T3521 expiry (§5.5.2.2.6 c): on the first four the request is sent again and
+ * T3521 restarted; on the fifth the procedure is aborted, the UE staying
+ * DEREGISTERED.
  */
 static unsigned mm_on_t3521_expiry(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
@@ -2524,12 +2515,12 @@ static unsigned mm_on_t3521_expiry(struct ue_mm_ctx *mm, uint64_t now_ms)
 }
 
 /*
- * The UE-initiated de-registration starts (9346): a registration procedure
- * running is aborted (T3510 stops), the UE enters DEREGISTERED and the
- * procedure marks 5GMM-DEREGISTERED-INITIATED; T3521 starts with the
- * request handed to the lower layers, which from 5GMM-IDLE first set up
- * the N1 connection that carries it. The request carries the 5G-GUTI, the
- * identity a Registration Request with one carried too.
+ * The UE-initiated de-registration starts (§5.5.2.2.1): a registration
+ * procedure running is aborted (T3510 stops), the UE enters DEREGISTERED and
+ * the procedure marks 5GMM-DEREGISTERED-INITIATED; T3521 starts with the
+ * request handed to the lower layers, which from 5GMM-IDLE first set up the N1
+ * connection that carries it. The request carries the 5G-GUTI, the identity a
+ * Registration Request with one carried too.
  */
 static unsigned mm_start_deregistration(struct ue_mm_ctx *mm, uint64_t now_ms)
 {
@@ -2635,9 +2626,9 @@ unsigned ue_mm_on_deregistration_accept(struct ue_mm_ctx *mm,
         return UE_MM_ACT_NONE;
     }
     LOG_INF(MM, "Deregistration Accept received: de-registered");
-    /* §5.3.1.3 k (24501.txt:3648): the network is expected to release N1;
-     * T3540 releases it locally on expiry. Started first, it holds a
-     * registration the host asked for meanwhile until then. */
+    /* §5.3.1.3 k: the network is expected to release N1; T3540 releases it locally
+     * on expiry. Started first, it holds a registration the host asked for
+     * meanwhile until then. */
     ue_mm_start_t3540(mm, now_ms);
     return mm_dereg_end(mm);
 }
@@ -2697,7 +2688,7 @@ enum ue_mm_sr_refusal ue_mm_service_request_refusal(const struct ue_mm_ctx *mm,
         mm->substate != UE_MM_SUB_NORMAL_SERVICE ||
         mm->procedure != UE_MM_PROC_IDLE || mm->register_requested)
         return UE_MM_SR_REFUSED_STATE;
-    if (mm->ta_forbidden && !paging)       /* paging is answered (24501.txt:3500) */
+    if (mm->ta_forbidden && !paging)       /* paging is answered (TS 24.501 §5.2.3.2.3) */
         return UE_MM_SR_REFUSED_FORBIDDEN;
     if (mm->n1_connected &&
         (t != UE_SR_DATA || paging || ue_nas_timer_running(&mm->timers.t3540)))
@@ -2815,10 +2806,10 @@ unsigned ue_mm_on_service_accept_ex(struct ue_mm_ctx *mm,
     mm->sr_attempt_counter = 0;
     mm->last_cause = UE_MM_CAUSE_SERVICE_ACCEPTED;
     LOG_INF(MM, "Service Accept received");
-    /* §5.3.1.3 f (24501.txt:3622-3636): T3540 starts when the service type
-     * was not "signalling", no user plane is to be re-established, the
-     * request left from 5GMM-IDLE (always, here) and no user plane is up.
-     * Case i needs the UE request type IE, which this UE never sends. */
+    /* §5.3.1.3 f: T3540 starts when the service type was not "signalling", no user
+     * plane is to be re-established, the request left from 5GMM-IDLE (always,
+     * here) and no user plane is up. Case i needs the UE request type IE,
+     * which this UE never sends. */
     if (a && !from_connected && t != UE_SR_SIGNALLING &&
         !a->user_plane_set_up &&
         !(a->ul_data_asked && a->reactivated))
@@ -2907,7 +2898,7 @@ unsigned ue_mm_on_service_reject(struct ue_mm_ctx *mm, uint8_t cause,
                 "it: not processed");
         return UE_MM_ACT_NONE;
     }
-    /* §5.6.1.5 (24501.txt:10208): T3517 stops and the counter resets. */
+    /* §5.6.1.5: T3517 stops and the counter resets. */
     ue_nas_timer_stop(&mm->timers.t3517);
     mm->answer_discarded = false;
     mm->sr_attempt_counter = 0;
@@ -2924,11 +2915,10 @@ unsigned ue_mm_on_service_reject(struct ue_mm_ctx *mm, uint8_t cause,
     }
 
     if (cause == UE_MM_REG_REJECT_CONGESTION && t3346_usable) {
-        /* §5.6.1.5 #22 (10277-10285): the procedure is aborted, REGISTERED
-         * stays, T3346 restarts with the IE's value when the Reject was
-         * integrity protected, else with a value of the default range; the
-         * service request starts again when it expires (§5.3.9). T3540:
-         * §5.3.1.3 j 1. */
+        /* §5.6.1.5 #22: the procedure is aborted, REGISTERED stays, T3346
+         * restarts with the IE's value when the Reject was integrity
+         * protected, else with a value of the default range; the service
+         * request starts again when it expires (§5.3.9). T3540: §5.3.1.3 j 1. */
         uint64_t value = integrity_protected ? t3346_ms :
                          mm_t3346_default_ms();
 
@@ -2971,7 +2961,7 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
 {
     unsigned actions = UE_MM_ACT_NONE;
 
-    /* T3520 expired (24501.txt:5199): the network failed the check. */
+    /* T3520 expired (TS 24.501 §5.4.1.3.7): the network failed the check. */
     if (ue_nas_timer_expired(&mm->timers.t3520, now_ms)) {
         LOG_WRN(MM, "T3520 expired: the network is deemed to have failed "
                 "the authentication check");
@@ -3086,10 +3076,10 @@ unsigned ue_mm_tick(struct ue_mm_ctx *mm, uint64_t now_ms,
     }
 
     /*
-     * SEARCHING / WAIT_CELL_SELECTION: no suitable cell (R0: transport not
-     * CONNECTED). Searching has no deadline and counts no attempt: the
-     * engine moves MM to REGISTERING (step 5) once the transport, which
-     * wakes it on its state change, has a cell.
+     * SEARCHING / WAIT_CELL_SELECTION: no suitable cell (transport not
+     * CONNECTED). Searching has no deadline and counts no attempt: the engine
+     * moves MM to REGISTERING (step 5) once the transport, which wakes it on
+     * its state change, has a cell.
      */
     if ((mm->state == UE_MM_SEARCHING || ue_mm_update_in_progress(mm)) &&
         mm->register_requested &&

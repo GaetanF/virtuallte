@@ -31,9 +31,9 @@
 #include <mach/mach.h>
 #endif
 
-/* One USIM registry, lock and state tree for the whole run (S3-5d): each
- * subscriber's USIM is provisioned there before its bridge starts, since
- * no registration starts without the USIM state. */
+/* One USIM registry, lock and state tree for the whole run: each subscriber's
+ * USIM is provisioned there before its bridge starts, since no registration
+ * starts without the USIM state. */
 static struct usim_tt g_usim_tree;
 
 static void usim_tree_free(void)
@@ -245,7 +245,7 @@ static bool contains_bits(const uint8_t *buf, size_t len, const uint8_t *pat,
 }
 
 /* The 5GS registration type of the Registration Request in buf (the byte
- * after the message type, 24501 §8.2.6), -1 when there is none. */
+ * after the message type, TS 24.501 §8.2.6), -1 when there is none. */
 static int reg_type_in(const uint8_t *buf, size_t len)
 {
     static const uint8_t pat[] = { 0x7e, 0x00, NAS_MSG_REGISTRATION_REQUEST };
@@ -278,7 +278,7 @@ static int bits_byte(const uint8_t *buf, size_t len, size_t at)
     return (int)v;
 }
 
-/* What the scripted core reads of a Registration Request (24501 §8.2.6). */
+/* What the scripted core reads of a Registration Request (TS 24.501 §8.2.6). */
 struct reg_request_info {
     bool seen;
     int sht;            /* security header type: 0 plain, 1 integrity protected */
@@ -300,7 +300,7 @@ static struct reg_request_info parse_reg_request(const uint8_t *buf, size_t len)
         return ri;
     ri.seen = true;
     /* Integrity protected: EPD, header type, MAC (4), sequence, then the
-     * message (24501 §9.1.1). */
+     * message (TS 24.501 §9.1.1). */
     ri.sht = 0;
     if (at >= 56 && bits_byte(buf, len, (size_t)at - 56) == 0x7e &&
         (bits_byte(buf, len, (size_t)at - 48) & 0x0f) != 0)
@@ -321,7 +321,7 @@ static struct reg_request_info parse_reg_request(const uint8_t *buf, size_t len)
             break;
         if (iei == 0x71) {
             /* NAS message container (TLV-E): the complete Registration
-             * Request (24501 §4.4.6), read on from its own header. */
+             * Request (TS 24.501 §4.4.6), read on from its own header. */
             size_t inner = p + 24;
 
             if (bits_byte(buf, len, inner) != 0x7e ||
@@ -486,11 +486,11 @@ static void loopback_release_accept(struct loopback *lb)
 
 static void loopback_auth(struct loopback *lb)
 {
-    /* The ngKSI of the round, unless the UE holds it: 24501.txt:5063,
-     * 5090, the network picks one the UE does not hold, and a UE that is
-     * given one it holds answers #71 (24501.txt:5148). The next value
-     * modulo 7 from the one this core gave last (the UE keeps that context
-     * across a de-registration). */
+    /* The ngKSI of the round, unless the UE holds it: TS 24.501 §5.4.1.3.2,
+     * §5.4.1.3.4, the network picks one the UE does not hold, and a UE that is
+     * given one it holds answers #71 (§5.4.1.3.6). The next value modulo 7
+     * from the one this core gave last (the UE keeps that context across a
+     * de-registration). */
     lb->ngksi = (uint8_t)(lb->auth_round % 7);
     if (lb->ngksi_given && lb->ngksi == lb->ngksi_last)
         lb->ngksi = (uint8_t)((lb->ngksi + 1) % 7);
@@ -729,9 +729,8 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
                 static const uint8_t guti[] = { 0xf2,0x02,0xf8,0x10,0x01,0x00,
                                                 0x40,0x00,0x00,0x00,0x01 };
                 /* An Uplink data status in the request: the Accept gives
-                 * the result of the user planes it asked for (24501
-                 * §8.2.7.10, 24501.txt:15720): set up, but those
-                 * update_up_refused names. */
+                 * the result of the user planes it asked for (TS 24.501
+                 * §8.2.7.10): set up, but those update_up_refused names. */
                 const struct nb_accept na = { .guti = guti,
                                               .guti_len = sizeof(guti),
                                               .has_pdu_status = true,
@@ -854,7 +853,7 @@ static void loopback_handle(struct loopback *lb, const uint8_t *wire,
          * verified against the lab). Both answers are plain: this core has
          * no security context any more. They come on the connection where
          * secure exchange was established, so the UE discards them
-         * (TS 24.501 §4.4.4.2, 24501.txt:1111).
+         * (TS 24.501 §4.4.4.2).
          */
         uint8_t dl[8];
         int dl_len;
@@ -1165,18 +1164,19 @@ enum gnb_back_up {
  * Connectivity loss: the gNB stops answering. Its cell expires and the link
  * is LOST while the UE is 5GMM-CONNECTED with nothing pending. The UE keeps
  * its registration, the 5GMM context and both PDU sessions, in 5GMM-IDLE
- * and NO-CELL-AVAILABLE (24501 §5.1.3.2.1.4.7), with update status 5U1. With
+ * and NO-CELL-AVAILABLE (TS 24.501 §5.1.3.2.1.4.7), with update status 5U1. With
  * extra_silent_ms the gNB stays silent that much longer: searching has no
  * deadline.
  *
  * The cell is back: the connection had failed with no signalling pending, so
- * the UE runs the mobility registration update of 24501 §5.5.1.3.2 f (24501.txt:7845), once, on a new RRC connection and a
- * new link identity (renewed once per loss): integrity protected with the
- * kept context, the 5G-GUTI as identity, the PDU session status listing PSI
- * 1 and 2, and the Uplink data status listing them too: their user planes
- * were active before the failure (24501.txt:8037). The core knows the UE and
- * accepts it: no authentication, no new security mode control, the sessions
- * kept, no "connect deactivated" to the host.
+ * the UE runs the mobility registration update of TS 24.501 §5.5.1.3.2 f, once, on
+ * a new RRC connection and a new link identity (renewed once per loss):
+ * integrity protected with the kept context, the 5G-GUTI as identity, the PDU
+ * session status listing PSI 1 and 2, and the Uplink data status listing them
+ * too: their user planes were active before the failure (TS 24.501
+ * §5.5.1.3.2). The core knows the UE and accepts it: no authentication, no new
+ * security mode control, the sessions kept, no "connect deactivated" to the
+ * host.
  *
  * GNB_BACK_UP_SET_UP: the Accept sets both user planes up (its PDU session
  * reactivation result, §5.5.1.3.4): the packet the host sends then leaves at
@@ -1275,8 +1275,8 @@ static void gnb_lost_then_back(struct loopback *lb, uint64_t extra_silent_ms,
          * asks for no Service Request: the network could not set its user
          * plane up (§5.6.1.4, NOTE 14 of §5.5.1.3.4: when to ask again is the
          * UE's). Then the connection ends, by the network's release
-         * (24501.txt:3617) or by T3540's expiry, which the UE answers with a
-         * local release (§5.3.1.3); the next packet asks for the connection
+         * (TS 24.501 §5.3.1.3) or by T3540's expiry, which the UE answers with
+         * a local release (§5.3.1.3); the next packet asks for the connection
          * with a Service Request (§5.6.1.1 d).
          */
         host_sends_ul_packet();
@@ -1343,11 +1343,11 @@ static bool initial_registration_done(const struct loopback *lb)
 /*
  * The core forgot the UE while it was away: on its return the registration
  * update (5G-GUTI) is answered with Registration Reject #9 "UE identity
- * cannot be derived by the network" (24501 §5.5.1.3.5; 24501.txt:8874).
- * The UE deletes its 5G-GUTI and security context, sets the update status 5U2
- * and goes 5GMM-DEREGISTERED; the sessions are released locally (their
- * generations advance, reason: 5GMM cause), then it registers anew with the
- * SUCI, authenticates, and both sessions come back.
+ * cannot be derived by the network" (TS 24.501 §5.5.1.3.5). The UE deletes its
+ * 5G-GUTI and security context, sets the update status 5U2 and goes
+ * 5GMM-DEREGISTERED; the sessions are released locally (their generations
+ * advance, reason: 5GMM cause), then it registers anew with the SUCI,
+ * authenticates, and both sessions come back.
  */
 static void gnb_lost_core_forgot(struct loopback *lb)
 {
@@ -2220,7 +2220,7 @@ static void core_restart_answer(enum loopback_unknown_guti mode,
 
 /*
  * The core asks for the SUCI, plain, on the connection where secure
- * exchange was established: the UE discards the request (24501.txt:1111).
+ * exchange was established: the UE discards the request (TS 24.501 §4.4.4.2).
  * No Identity Response, so no new authentication; the UE stays registered.
  */
 static void test_core_restart_plain_identity_request_discarded(void)
@@ -2462,7 +2462,7 @@ static void auth_refuses_separation_bit_0(void)
  * within a second (T3582 is 16 s). The unanswered uplink is not noticed by
  * NAS; the change of serving cell is (the old cell's expiry): a radio link
  * failure, recovered through 5GMM once the new cell serves. The release
- * request is a NAS procedure pending at the failure (24501 5.6.1.1 i): the
+ * request is a NAS procedure pending at the failure (TS 24.501 §5.6.1.1 i): the
  * recovery is one Service Request, not an update, and nothing else.
  */
 static bool recovery_started(const struct loopback *lb)
@@ -2496,10 +2496,10 @@ static void test_ul_nas_after_gnb_restart_recovers_by_rlf(void)
 
 /*
  * The same, for a UE the core gave no 5G-GUTI (a compliant AMF always does,
- * 24501.txt:3856): a Service Request needs a valid 5G-S-TMSI (24501.txt:9925)
- * and cannot be built, so no RRC connection is set up for it. The recovery
- * is the registration update, started with the SUCI (24501.txt:9341): one
- * Registration Request of type 2, no Service Request.
+ * TS 24.501 §5.3.3): a Service Request needs a valid 5G-S-TMSI and cannot be
+ * built, so no RRC connection is set up for it. The recovery is the
+ * registration update, started with the SUCI (§5.5.2.2.1): one Registration
+ * Request of type 2, no Service Request.
  */
 static void test_ul_nas_after_gnb_restart_without_guti_updates(void)
 {
@@ -3008,7 +3008,7 @@ static void ims_peer_deliver(void *ud, const uint8_t *packet, size_t len)
 
 /* The network's Modification Command for the IMS session with `n` P-CSCFs
  * in its extended protocol configuration options (one container 000CH
- * each, in that order; P-CSCF restoration, 24501.txt:11891). */
+ * each, in that order; P-CSCF restoration, TS 24.501 §6.3.2.2). */
 static void send_mod_command_pcscfs(struct loopback *lb,
                                     const uint8_t (*list)[4], unsigned n)
 {
@@ -3207,11 +3207,11 @@ static bool same_list(const struct ims_service_reg_info *i,
 
 /*
  * The bridge pushes the IMS session's whole P-CSCF list, in the network's
- * order (24229a.txt:23798: the first is of the highest priority), with its
- * generation, in the same push as the session's address, and only when it
- * changed: a Modification Command with the same list again is no push and
- * no new generation; a new list is pushed with the next one. The
- * registration goes via the first.
+ * order (TS 24.229 annex U.2.2.1C: the first is of the highest priority), with
+ * its generation, in the same push as the session's address, and only when it
+ * changed: a Modification Command with the same list again is no push and no
+ * new generation; a new list is pushed with the next one. The registration
+ * goes via the first.
  */
 static void test_pcscf_list_pushed_with_generation(void)
 {
@@ -3421,8 +3421,8 @@ static void test_session_end_origin_published(void)
 
 /*
  * The network's PDU session status of a registration update that no longer
- * holds the host's session (8541-8542): the session ends locally and the
- * end is the network's, as the host's views tell it (+CGEV NW PDN DEACT).
+ * holds the host's session (§5.5.1.3.4): the session ends locally and the end
+ * is the network's, as the host's views tell it (+CGEV NW PDN DEACT).
  */
 static void test_pdu_status_end_is_the_networks(void)
 {
@@ -3636,8 +3636,8 @@ static bool reg_rejected(const struct loopback *lb)
 
 /*
  * A Registration Reject that arrives without integrity protection (the UE
- * has no security context yet) is not a denial, whatever its cause (24501
- * 5.5.1.2.5: #3, #6, #7 and #11 make the USIM invalid only when the message
+ * has no security context yet) is not a denial, whatever its cause (TS 24.501
+ * §5.5.1.2.5: #3, #6, #7 and #11 make the USIM invalid only when the message
  * is integrity checked): the registration stays de-registered, the class of
  * the reject stays temporary, no Denied is queued and the host reads the
  * registration as not denied. A reject class that is ignored fails here.
@@ -3935,7 +3935,7 @@ static void test_packet_service_set_and_cgatt_agree(void)
     /* The attach registers and the IMS session follows its own wish; the
      * host's data session is not activated again without a CONNECT. */
     /* The core releases nothing after the Accept: the sessions wait for
-     * T3540 (24501 5.3.1.3), 10 s, then a Service Request on a new RRC
+     * T3540 (TS 24.501 §5.3.1.3), 10 s, then a Service Request on a new RRC
      * connection. */
     lb.setup = lb.setup_complete = false;
     assert(loopback_pump(&lb, 20000, ims_up));
@@ -5189,10 +5189,10 @@ static bool registered_with_data(const struct loopback *lb)
 }
 
 /*
- * A USIM provisioned after the instance started (review I1): the state is
- * refused at start and the radio is on, so MM stays deregistered with no
- * request pending. The host's CONNECT alone (no register, no radio
- * cycle) reopens the state, registers and brings the data session up.
+ * A USIM provisioned after the instance started: the state is refused at start
+ * and the radio is on, so MM stays deregistered with no request pending. The
+ * host's CONNECT alone (no register, no radio cycle) reopens the state,
+ * registers and brings the data session up.
  */
 static void test_connect_after_refused_start_registers(void)
 {
@@ -5232,11 +5232,11 @@ static void test_connect_after_refused_start_registers(void)
  * The network rejected the registration and MM is deregistered with the
  * USIM state open: a host CONNECT (radio on) must not start a new
  * registration; only the registration the USIM gate dropped is the host's
- * to start again (review I1). The loopback's reject comes before any
- * security, so it is not integrity protected, and the UE applies 24.501 as
- * this line models it, one reject each:
- * - #3 (§5.3.20.2, 24501.txt:4351-4358): T3247, 5U3, the TA forbidden for
- *   roaming, DEREGISTERED.LIMITED-SERVICE;
+ * to start again. The loopback's reject comes before any security, so it is
+ * not integrity protected, and the UE applies TS 24.501 as VirtualLTE models
+ * it, one reject each:
+ * - #3 (§5.3.20.2): T3247, 5U3, the TA forbidden for roaming,
+ *   DEREGISTERED.LIMITED-SERVICE;
  * - #22 with T3346 (§5.5.1.2.5): T3346 from the default range (the IE of
  *   an unprotected reject is not used), the attempt counter reset,
  *   DEREGISTERED.ATTEMPTING-REGISTRATION, the request kept for its expiry;
@@ -5564,14 +5564,14 @@ static bool sc_update_settled(const struct loopback *lb)
  * Service Request) accepted, normal service, the IMS service told the
  * access is back. The update after a loss in 5GMM-CONNECTED names in its
  * Uplink data status the sessions whose user plane was active before the
- * failure (24501.txt:8037), and the core's Accept sets them up. With
+ * failure (TS 24.501 §5.5.1.3.2), and the core's Accept sets them up. With
  * `release`, the network then releases the connection after any update,
  * whatever it carried: a stand-in for a core that releases after an update,
- * chosen so that the UE is idle and uplink data it has asks for its user
- * plane with a Service Request. The IMS outcomes asserted hold on either
- * path. Without, the connection stays with the user planes the update set
- * up, and the next loss is one in 5GMM-CONNECTED again. Returns
- * test_now_ms() when the gNB answered again. */
+ * chosen so that the UE is idle and uplink data it has asks for its user plane
+ * with a Service Request. The IMS outcomes asserted hold on either path.
+ * Without, the connection stays with the user planes the update set up, and
+ * the next loss is one in 5GMM-CONNECTED again. Returns test_now_ms() when the
+ * gNB answered again. */
 static uint64_t sc_back_with(struct loopback *lb, bool release)
 {
     static const uint8_t rrc_release[] = { 0x10, 0x00 };
@@ -5663,10 +5663,10 @@ static void expect_key_absent(const void *p, size_t n, const uint8_t key[16])
 }
 
 /*
- * vlte ims status through the live bridge (S3-30): the IMS generation has
- * moved since the start, the status reads registered with the identity and
- * the binding's time left on the service's clock (at most what was
- * granted), and no K or OPc of the subscriber is in either view.
+ * vlte ims status through the live bridge: the IMS generation has moved since
+ * the start, the status reads registered with the identity and the binding's
+ * time left on the service's clock (at most what was granted), and no K or OPc
+ * of the subscriber is in either view.
  */
 static void expect_ims_status_live(unsigned granted_s)
 {
@@ -5741,14 +5741,14 @@ static void test_short_radio_loss_keeps_ims_registration(void)
  * (0..2 s), as a new transaction of the same registration (same Call-ID,
  * CSeq + 1); once, and nothing else follows. The registration never drops.
  *
- * The update after the connection failure (24501 §5.5.1.3.2 f) names in its
+ * The update after the connection failure (TS 24.501 §5.5.1.3.2 f) names in its
  * Uplink data status the sessions whose user plane was active before the
- * failure, both here (24501.txt:8037), and the core's Accept sets them up
- * (§5.5.1.3.4, 24501.txt:8483-8484). `release`: the core then releases the
- * connection anyway (sc_back), and the refresh's datagram asks for its user
- * plane with a Service Request; without, the connection stays and the
- * refresh leaves on the user plane the update set up, with no Service
- * Request and no wait for a release or T3540.
+ * failure, both here (TS 24.501 §5.5.1.3.2), and the core's Accept sets them
+ * up (§5.5.1.3.4). `release`: the core then releases the connection anyway
+ * (sc_back), and the refresh's datagram asks for its user plane with a Service
+ * Request; without, the connection stays and the refresh leaves on the user
+ * plane the update set up, with no Service Request and no wait for a release
+ * or T3540.
  */
 static void refresh_due_in_loss(bool release)
 {
@@ -5777,7 +5777,7 @@ static void refresh_due_in_loss(bool release)
     /* What the update after the connection failure carried: the PDU
      * session status, and an Uplink data status naming the sessions whose
      * user plane was active before the failure: the Internet one (PSI 1)
-     * and the IMS one, PSI 1 and 2 (24501.txt:8037). */
+     * and the IMS one, PSI 1 and 2 (TS 24.501 §5.5.1.3.2). */
     printf("  the update: type %d, PDU session status 0x%04x, Uplink data "
            "status %d\n", lb.last_rr.reg_type, lb.last_rr.pdu_status,
            lb.last_rr.ul_status);
@@ -5939,10 +5939,10 @@ static void test_binding_expired_in_loss_ims_disabled_nothing_restored(void)
 
 /*
  * A Modification Command whose P-CSCF list no longer holds the one in use
- * (P-CSCF restoration, 24229a.txt:23798-23803): an initial registration
- * (new Call-ID, CSeq 1) via the new list's first P-CSCF, at once; nothing
- * more to the old one (no de-REGISTER); the IMS PDU session and the
- * Internet session untouched.
+ * (P-CSCF restoration, TS 24.229 annex U.2.2.1C): an initial registration (new
+ * Call-ID, CSeq 1) via the new list's first P-CSCF, at once; nothing more to
+ * the old one (no de-REGISTER); the IMS PDU session and the Internet session
+ * untouched.
  */
 static void test_pcscf_change_through_the_bridge_registers_initially(void)
 {

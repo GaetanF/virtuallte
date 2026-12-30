@@ -230,13 +230,13 @@ static struct {
     /* the IMS registration's recovery (rec_rc != 0: the op reports none) */
     int rec_rc;
     struct at_ims_recovery rec;
-    /* the USIM state administration (S3-5e) */
+    /* the USIM state administration */
     bool usim_open;
     struct at_usim_info usim;
     int usim_rc;                    /* returned by usim_admin */
     const char *usim_why;
     int usim_calls; enum at_usim_op usim_op; char usim_arg[160]; bool usim_arg_null;
-    /* the IMS status (S3-30; ims_rc != 0: the ops report none) */
+    /* the IMS status (ims_rc != 0: the ops report none) */
     uint32_t ims_gen;
     int ims_rc;
     struct at_ims_status ims;
@@ -897,8 +897,8 @@ static void test_status_denied_cause(void)
     EXPECT_LACKS(r, "\"registration\":{\"state\":\"denied\",\"mm_state\":\"deregistered\",\"guti\":\"GUTI0001\",\"reject_cause\"");
 }
 
-/* No registration for want of the USIM state (S3-5d): the mm section names
- * the cause, as it names the others. */
+/* No registration for want of the USIM state: the mm section names the cause,
+ * as it names the others. */
 static void test_status_mm_cause_usim_state(void)
 {
     const char *r;
@@ -1220,9 +1220,9 @@ static void test_subscribe_snapshot_then_events(void)
     EXPECT_EQ(nth_event(0, 2), "{\"event\":\"sms\",\"seq\":3,\"data\":{\"index\":3}}");
 }
 
-/* The USIM state (S3-5d): `usim_state` in the sim section of status, and a
- * "usim" event (the sim section) when the bridge's usim generation moves:
- * at each opening, a refused one included. */
+/* The USIM state: `usim_state` in the sim section of status, and a "usim"
+ * event (the sim section) when the bridge's usim generation moves: at each
+ * opening, a refused one included. */
 static void test_usim_state_in_status_and_event(void)
 {
     const char *r;
@@ -1259,7 +1259,7 @@ static void test_usim_state_in_status_and_event(void)
     EXPECT_LACKS(nth_event(0, 1), "\"registration\"");
 }
 
-/* ---- vlte usim (S3-5e) ------------------------------------------------- */
+/* ---- vlte usim ------------------------------------------------- */
 
 static gid_t g_member_gid;
 static bool fake_in_group(uid_t uid, gid_t base, gid_t want)
@@ -1373,7 +1373,7 @@ static void test_usim_recover_requires_confirm(void)
     r = exec(0, "1", "usim recover");
     EXPECT_HAS(r, "\"code\":\"invalid\"");
     EXPECT_HAS(r, "confirm");
-    /* An operator SQN is not a recover source (amendment 2026-12-14). */
+    /* An operator SQN is not a recover source. */
     r = exec(0, "2", "usim recover 0000000012c0 confirm");
     EXPECT_HAS(r, "\"code\":\"invalid\"");
     EXPECT_HAS(r, "not a recover source");
@@ -1391,9 +1391,8 @@ static void test_usim_recover_requires_confirm(void)
     EXPECT_HAS(r, "reprovision --new-secrets");
 }
 
-/* Review I-2: provisioning is root's, by virtuallte-usim on the host; the
- * daemon refuses every form of it, root's peer included, and never reaches
- * the module. */
+/* Provisioning is root's, by virtuallte-usim on the host; the daemon refuses
+ * every form of it, root's peer included, and never reaches the module. */
 static void test_usim_provision_never_through_the_daemon(void)
 {
     const char *r;
@@ -1503,8 +1502,8 @@ static void test_no_event_without_change(void)
     assert(count_events(0) == 0);
 }
 
-/* A2: a change between `status` and `subscribe` is in the snapshot; the
- * change right after is exactly one event, seq 1. */
+/* A change between `status` and `subscribe` is in the snapshot; the change
+ * right after is exactly one event, seq 1. */
 static void test_change_between_requests_not_lost(void)
 {
     const char *r;
@@ -2095,8 +2094,8 @@ static void test_sms_send_client_gone_cancels(void)
     assert(m.cancel_calls == 1 && g_clients[0].ndone == 1);
 }
 
-/* A3: sms_cancel only abandons the tracking of an already submitted
- * message; the timeout text and the WARN line say so. */
+/* sms_cancel only abandons the tracking of an already submitted message; the
+ * timeout text and the WARN line say so. */
 static void test_sms_cancel_is_tracking_only(void)
 {
     reset();
@@ -2326,7 +2325,7 @@ static void test_sms_send_slots_full(void)
     assert(m.cancel_calls == 1);
 }
 
-/* ---- vlte ims (S3-30) --------------------------------------------------- */
+/* ---- vlte ims --------------------------------------------------- */
 
 #define IMS_STATUS_BODY                                                       \
     "\"enabled\":true,\"pdu_active\":true,\"registered\":true,"              \
@@ -2785,7 +2784,7 @@ static void test_status_and_event_key_free(void)
 }
 
 
-/* ---- ims ipsec export wireshark (S3-32, S3-A3) ---------------------------- */
+/* ---- ims ipsec export wireshark ---------------------------- */
 
 static void exp_reset(void)
 {
@@ -2911,9 +2910,9 @@ static void test_export_reply_not_logged(void)
     printf("test_export_reply_not_logged: ok\n");
 }
 
-/* S3-A3: the daemon never opens or writes a path for the export; the
- * request carries none (a fourth word is a usage error), and the handler
- * opens nothing (tests/open_spy.c counts every open of the binary). */
+/* The daemon never opens or writes a path for the export; the request carries
+ * none (a fourth word is a usage error), and the handler opens nothing
+ * (tests/open_spy.c counts every open of the binary). */
 static void test_export_never_written_by_daemon_at_user_path(void)
 {
     exp_reset();

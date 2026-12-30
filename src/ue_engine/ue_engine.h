@@ -83,9 +83,9 @@ int ue_engine_request_attach(struct ue_engine *e);
  * Test builds only: the UE deletes its 5G NAS security contexts, current
  * and non-current, and keeps its registration, 5G-GUTI and sessions. This
  * is the deletion a 5GMM procedure orders for the security context alone;
- * no procedure on this branch orders it yet, so tests reach that state
- * here. Nothing else (the last SMC) is touched; the SQN state is the
- * USIM state's, outside the engine.
+ * no procedure of this UE orders it yet, so tests reach that state here.
+ * Nothing else (the last SMC) is touched; the SQN state is the USIM state's,
+ * outside the engine.
  */
 void ue_engine_test_delete_security_context(struct ue_engine *engine);
 /*

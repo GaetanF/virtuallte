@@ -237,9 +237,9 @@ static void info(struct at_engine *at, const char *fmt, ...)
 
 /*
  * The numeric <err> of +CME ERROR for a 5GSM cause (27.007 table 9.2.2.2.3,
- * 27007.txt:8585: "Errors related to a failure to activate a context", 5GS)
- * and for a 5GMM cause that fails an attach (table 9.2.2.1.3). The value is
- * not always 100 + the cause (#67 is 205, #8 is 177): this is the table.
+ * §9.2.2.2.3: "Errors related to a failure to activate a context", 5GS) and
+ * for a 5GMM cause that fails an attach (table 9.2.2.1.3). The value is not
+ * always 100 + the cause (#67 is 205, #8 is 177): this is the table.
  */
 struct cme_row { uint8_t cause; uint16_t cme; const char *text; };
 
@@ -290,10 +290,10 @@ static const struct cme_row cme_5gsm[] = {
     { 61, 230, "PDU session type Ethernet only allowed" },
 };
 
-/* Table 9.2.2.1.3, "Errors related to a failure to perform an attach"
- * (27007.txt:8566-8568): every row of the table that carries a 24.501 cause
- * (the first rows are the registration reject causes, the later ones the
- * other 5GMM causes and the protocol errors); any other cause is 100. */
+/* Table 9.2.2.1.3, "Errors related to a failure to perform an attach": every
+ * row of the table that carries a 24.501 cause (the first rows are the
+ * registration reject causes, the later ones the other 5GMM causes and the
+ * protocol errors); any other cause is 100. */
 static const struct cme_row cme_5gmm[] = {
     { 3, 103, "Illegal UE" },
     { 5, 105, "PEI not accepted" },
@@ -339,7 +339,7 @@ static int cme_of_cause(const struct cme_row *t, size_t n, unsigned cause)
     for (size_t i = 0; i < n; i++)
         if (t[i].cause == cause)
             return t[i].cme;
-    return 100;                    /* unknown (27007.txt:8551) */
+    return 100;                    /* unknown (TS 27.007 §9.2.1) */
 }
 
 #define CME_OF_5GSM(c) cme_of_cause(cme_5gsm, sizeof(cme_5gsm) / sizeof(cme_5gsm[0]), (c))
@@ -347,8 +347,8 @@ static int cme_of_cause(const struct cme_row *t, size_t n, unsigned cause)
 
 /* The error of a denial that stands. An Authentication Reject carries no 5GMM
  * cause (the view gives 0): the UE treats the USIM as invalid for 5GS
- * services (24501 5.4.1.3.5), as it does for #3, whose error is 103 Illegal
- * UE (27007.txt:8568). */
+ * services (TS 24.501 §5.4.1.3.5), as it does for #3, whose error is 103
+ * Illegal UE (TS 27.007 §9.2.2.1.3). */
 static int cme_of_denial(unsigned cause)
 {
     return cause ? CME_OF_5GMM(cause) : CME_OF_5GMM(3);
@@ -1025,7 +1025,7 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
         /* Nothing can be activated with the radio off, and no wish is taken. */
         if (!v.radio_on)
             return cme(at, 30);
-        /* A MT that is not attached first attaches (27007.txt:9247); the
+        /* A MT that is not attached first attaches (TS 27.007 §10.1.10); the
          * registration is the attach wish, the session follows its own. */
         if (!v.attach_wanted && at->ops->request_attach &&
             at->ops->request_attach(at->user, true) < 0)
@@ -1075,9 +1075,9 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
 }
 
 /*
- * +CGATT=[<state>] (27.007 10.1.9, 27007.txt:9208-9231): 1 registered(5GS),
- * 0 deregistered(5GS). A request for the state the MT is in is ignored with
- * OK (9220): the state and the host's wish, since a registration under way
+ * +CGATT=[<state>] (TS 27.007 §10.1.9): 1 registered(5GS), 0
+ * deregistered(5GS). A request for the state the MT is in is ignored with OK
+ * (§10.1.9): the state and the host's wish, since a registration under way
  * (the wish held, not registered yet) is still to be ended by =0, and a
  * de-registration taken but not run (still registered, wish withdrawn) is
  * still to be reversed by =1. Else the command waits for the registration
@@ -2024,7 +2024,7 @@ static void complete_deferred(struct at_engine *at)
             r = R_OK;
         } else if (v.data_attempt != at->attempt && v.data_state == AT_DATA_INACTIVE) {
             /* The attempt ended without a session: the code of the 5GSM
-             * cause it was rejected with (27007.txt:8583-8585), 148 when no
+             * cause it was rejected with (TS 27.007 §9.2.2.2.3), 148 when no
              * cause came (a T3580 abort). */
             r = cme(at, v.data_rejected && v.data_nw_error
                             ? CME_OF_5GSM(v.data_nw_error) : 148);
@@ -2034,7 +2034,7 @@ static void complete_deferred(struct at_engine *at)
             r = cme(at, 30);
         } else if (!v.attached && v.reg == AT_REG_DENIED) {
             /* The attach the command made first failed: the failure-to-
-             * attach error (27007.txt:9247, table 9.2.2.1.3), at once. */
+             * attach error (TS 27.007 §10.1.10, table 9.2.2.1.3), at once. */
             r = cme(at, cme_of_denial(v.reject_cause));
         } else if (at->cgact_wish_seen && !v.data_desired) {
             /* Another host took the wish away: last writer wins. */

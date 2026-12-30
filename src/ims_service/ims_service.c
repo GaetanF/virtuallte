@@ -519,7 +519,7 @@ static void on_subscribe_response(void *ud, const struct ims_sip_result *res,
     bool lost;
 
     /* Sent from the registered contact: its end may lose the binding as
-     * any request's does (TS 24.229 §5.1.2A.1.6, 24229a.txt:5956-5985). */
+     * any request's does (TS 24.229 §5.1.2A.1.6). */
     lost = ims_service_request_ended(svc, svc->sub.binding, res, rsp);
     memset(&r, 0, sizeof(r));
     r.lost_binding = lost;
@@ -918,7 +918,7 @@ static void handle_sms_request(struct ims_service *svc,
 /*
  * What the document says of our binding: looked up for every public user
  * identity held, the one registered and each P-Associated-URI entry (the
- * S-CSCF lists only those not barred, 24229a.txt:8897), with the Contact as
+ * S-CSCF lists only those not barred, TS 24.229 §5.4.1.5), with the Contact as
  * the last REGISTER sent it. Recorded for the worker cycle (the first of a
  * cycle that removes the binding stands; a later shortening does not undo
  * it).
@@ -950,8 +950,8 @@ static void decide_regevent(struct ims_service *svc,
 /*
  * A NOTIFY body of the subscription (application/reginfo+xml, RFC 3680):
  * parsed into the service's document, then ordered by its version within
- * the subscription (rfc3680.txt:763-775). Malformed or over its bound: not
- * read, one warning without the body.
+ * the subscription (§5.2). Malformed or over its bound: not read, one warning
+ * without the body.
  */
 static void read_reginfo(struct ims_service *svc, const uint8_t *body,
                          size_t len)
@@ -1005,7 +1005,7 @@ static uint32_t cseq_number(const char *v)
  * its body (the reg event document), then its Subscription-State. A body
  * that cannot be read is still answered 200: the request itself was
  * received (an error answer would make the notifier end the subscription,
- * rfc6665.txt:1188-1192), the document is ignored.
+ * RFC 6665 §4.2.2), the document is ignored.
  */
 static void handle_notify(struct ims_service *svc, struct ims_sip_uas *uas,
                           const struct ims_sip_msg *req)
@@ -1262,13 +1262,12 @@ static int bind_transport(struct ims_service *svc)
 
 /*
  * The P-CSCF in use is no longer in the IMS session's list (P-CSCF
- * restoration, TS 24.229 annex U, 24229a.txt:23798): "the UE shall
- * acquire a different P-CSCF address" and, "not having an ongoing
- * session", perform an initial registration (23802), via the list's first
- * one not marked. The old P-CSCF is gone: nothing is sent to it, no
- * de-REGISTER. A REGISTER in flight to it is given up (one REGISTER at a
- * time). Nothing to do when a recovery already moved the registration to
- * a P-CSCF of the list.
+ * restoration, TS 24.229 annex U): "the UE shall acquire a different P-CSCF
+ * address" and, "not having an ongoing session", perform an initial
+ * registration (annex U.2.2.1C), via the list's first one not marked. The old
+ * P-CSCF is gone: nothing is sent to it, no de-REGISTER. A REGISTER in flight
+ * to it is given up (one REGISTER at a time). Nothing to do when a recovery
+ * already moved the registration to a P-CSCF of the list.
  */
 static void register_elsewhere(struct ims_service *svc)
 {
@@ -1289,11 +1288,11 @@ static void register_elsewhere(struct ims_service *svc)
 /*
  * With an ongoing session, "the UE may wait until the UE has detected that
  * the ongoing session has ended before performing an initial
- * registration" (24229a.txt:23801): the valid contexts are kept, the call
- * goes on via the old P-CSCF. The registration moves when the last call
- * ends (pcscf_change_after_calls), or earlier when a recovery of its own
- * (a re-REGISTER's Timer F, a request losing the binding, its expiry)
- * starts an initial registration, which goes via the new list.
+ * registration" (TS 24.229 annex U.2.2.1C): the valid contexts are kept, the
+ * call goes on via the old P-CSCF. The registration moves when the last call
+ * ends (pcscf_change_after_calls), or earlier when a recovery of its own (a
+ * re-REGISTER's Timer F, a request losing the binding, its expiry) starts an
+ * initial registration, which goes via the new list.
  */
 static void pcscf_left_the_list(struct ims_service *svc)
 {
@@ -1346,9 +1345,9 @@ static void apply_pdu_state(struct ims_service *svc,
     /* The session was released and established again between two pushes
      * (a new generation, the rest maybe unchanged): as for any new IMS
      * session, its registration is not the old one (TS 24.229 annex U,
-     * 24229a.txt:23784-23795: after the re-establishment, "the UE shall
-     * perform a new initial registration"). The old session's state goes
-     * first, as on a release seen apart. */
+     * annex U.2.2.1B: after the re-establishment, "the UE shall perform a new
+     * initial registration"). The old session's state goes first, as on a
+     * release seen apart. */
     if (was_usable && pdu->ims_session_gen != svc->bound.ims_session_gen) {
         struct ims_pdu_facts down;
 
@@ -1591,12 +1590,11 @@ static const char *recycle_answer(int rc)
 
 /*
  * N4: the one request to release the IMS PDU session and establish it again
- * (TS 24.229 annex U, 24229a.txt:23745-23755), from the worker with no IMS
- * lock held (the bridge waits for the engine). Its answer is the levels':
- * accepted, the recycle count and its back-off; refused (busy, nothing to
- * recycle), a wait: asked again only after the next cycle's end or fact.
- * The IMS asks for nothing else of the engine: no 5GMM procedure, nothing
- * of the Internet session.
+ * (TS 24.229 annex U), from the worker with no IMS lock held (the bridge waits
+ * for the engine). Its answer is the levels': accepted, the recycle count and
+ * its back-off; refused (busy, nothing to recycle), a wait: asked again only
+ * after the next cycle's end or fact. The IMS asks for nothing else of the
+ * engine: no 5GMM procedure, nothing of the Internet session.
  */
 static void recycle_serve(struct ims_service *svc, bool stopping)
 {
@@ -1705,7 +1703,7 @@ static const char *loss_name(enum ims_reg_loss_reason r)
 
 /*
  * A 504 asks for S-CSCF restoration only when it meets every condition of
- * 24229a.txt:5936-5946: asserted by a URI of the Service-Route or Path
+ * TS 24.229 §5.1.2A.1.6: asserted by a URI of the Service-Route or Path
  * received at registration, Content-Type application/3gpp-ims+xml (its
  * parameters and any Content-Disposition aside), and the body asking for
  * "restoration" by "initial-registration".
@@ -1854,14 +1852,14 @@ static void apply_access(struct ims_service *svc,
 }
 
 /*
- * The flow failed (a re-REGISTER's Timer F, TS 24.229 §5.1.1.4.1,
- * 24229a.txt:5359-5361): "stop processing of all ongoing dialogs and
- * transactions associated with that flow ... no further SIP signalling will
- * be sent by the UE on behalf of these transactions or dialogs", their
- * media released. Calls end locally (no BYE, no CANCEL) through the same
- * end as a lost IMS session; requests in flight are given up, an MO SMS
- * failed to its frontend at once. The registration already took its next
- * step (the initial registration through the retry delay).
+ * The flow failed (a re-REGISTER's Timer F, TS 24.229 §5.1.1.4.1): "stop
+ * processing of all ongoing dialogs and transactions associated with that flow
+ * ... no further SIP signalling will be sent by the UE on behalf of these
+ * transactions or dialogs", their media released. Calls end locally (no BYE,
+ * no CANCEL) through the same end as a lost IMS session; requests in flight
+ * are given up, an MO SMS failed to its frontend at once. The registration
+ * already took its next step (the initial registration through the retry
+ * delay).
  */
 static void stop_flow(struct ims_service *svc, bool stopping)
 {
@@ -1945,9 +1943,9 @@ static void wanted_on(struct ims_service *svc)
  * one registered (else a new registration already replaced it). Each
  * action as TS 24.229 §5.1.1.7 and RFC 3680 give it:
  *  - shortened: the binding ends sooner, re-REGISTER at its usual point;
- *  - deactivated: an initial registration at once (5700), the calls kept;
- *  - rejected: the dialogs released (5701: every call ends), then the
- *    registration removed, the next one at the retry delay's cap;
+ *  - deactivated: an initial registration at once (§5.1.1.7), the calls kept;
+ *  - rejected: the dialogs released (TS 24.229 §5.1.1.7: every call ends),
+ *    then the registration removed, the next one at the retry delay's cap;
  *  - unregistered: removed, at the cap too (the text orders no new one);
  *  - probation: removed, again after its retry-after (else at the cap);
  *  - expired, or a registration terminated without our contact: removed,

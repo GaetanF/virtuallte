@@ -43,4 +43,4 @@ Description: command-line tools for VirtualLTE UE instances
  events. Members of the "virtuallte" group can use it without root.
  .
  It also ships vlte-voice (MBIM voice service client on a cdc-wdm node) and
- vlte-audio (PCM socket client) for the Linux voice qualification.
+ vlte-audio (PCM socket client), to place calls and play or record their audio.

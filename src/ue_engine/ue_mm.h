@@ -38,7 +38,7 @@ enum {
 
 /* T3247, started by a Registration Reject that is not integrity protected
  * (§5.3.20.2): "a random value uniformly drawn from the range between 30
- * minutes and 60 minutes" (24501.txt:4343; TS 24.008 table 11.3, T3247,
+ * minutes and 60 minutes" (TS 24.501 §5.3.20.2; TS 24.008 table 11.3, T3247,
  * NOTE 4). */
 #define UE_MM_T3247_MIN_MS 1800000u
 #define UE_MM_T3247_MAX_MS 3600000u
@@ -88,15 +88,15 @@ enum ue_mm_action {
      * and nothing is answered. Returned alone by ue_mm_on_nw_deregistration. */
     UE_MM_ACT_NW_DEREG_IGNORED = 1u << 7,
     /* The UE deems that the network has failed the authentication check
-     * (§5.4.1.3.7 item g, 24501.txt:5182, 5198-5200): T3520 expired, or
-     * three consecutive challenges failed. The engine releases the RRC
-     * connection locally, treats the active cell as barred, then has MM
-     * restart the retransmission timers (ue_mm_auth_restart_timers). */
+     * (§5.4.1.3.7 item g): T3520 expired, or three consecutive challenges
+     * failed. The engine releases the RRC connection locally, treats the
+     * active cell as barred, then has MM restart the retransmission timers
+     * (ue_mm_auth_restart_timers). */
     UE_MM_ACT_AUTH_NETWORK_FAILED = 1u << 8,
 };
 
 /* The retransmission timers an Authentication Failure stopped
- * (24501.txt:5159, 5167, 5172, 5177), as a set. */
+ * (TS 24.501 §5.4.1.3.7), as a set. */
 enum {
     UE_MM_AUTH_HELD_T3510 = 1u << 0,
     UE_MM_AUTH_HELD_T3517 = 1u << 1,
@@ -121,14 +121,14 @@ enum ue_mm_reject_ctx { UE_MM_REJ_INITIAL, UE_MM_REJ_UPDATE, UE_MM_REJ_SERVICE,
  *
  * A reject that is not integrity protected, received before the network
  * established secure exchange on the N1 connection, with a cause listed by
- * §5.3.20.2 (24501.txt:4343) sets start_t3247 and follows that clause:
+ * §5.3.20.2 sets start_t3247 and follows that clause:
  * a tracking area it forbids is flagged ta_nonint, so that T3247's expiry
  * removes it; count_invalid_events asks for the counter of "SIM/USIM
  * considered invalid for GPRS services" events (#3, #6, #7: the row
  * applies only while the counter is below its maximum, the protected row
  * after); invalid_events_to_max for the protected row of those causes
- * (24501.txt:7489-7492, 8868-8870); count_n1_mode for the N1 mode attempt counter (#27); discard for
- * a message the UE discards (#62).
+ * (TS 24.501 §5.5.1.2.5, §5.5.1.3.5); count_n1_mode for the N1 mode attempt
+ * counter (#27); discard for a message the UE discards (#62).
  */
 struct ue_mm_cause_actions {
     bool del_guti, del_tai_list, del_ngksi, del_sec_ctx, usim_invalid_5gs;
@@ -180,17 +180,16 @@ struct ue_mm_ctx {
      * §5.5.1.3.7): failed attempts, at most 5; reset on power-on, SIM,
      * accept and T3502 expiry. */
     uint8_t attempt_counter;
-    /* The USIM state is not open (S3-5d): no registration is requested
-     * (no Registration Request is built), and a downlink Authentication
-     * Request is dropped by the AKA gate (ue_engine.c), so no NAS AKA runs;
-     * IMS needs a registration. Set by the state bridge
-     * (ue_engine_set_usim). */
+    /* The USIM state is not open: no registration is requested (no Registration
+     * Request is built), and a downlink Authentication Request is dropped by
+     * the AKA gate (ue_engine.c), so no NAS AKA runs; IMS needs a
+     * registration. Set by the state bridge (ue_engine_set_usim). */
     bool usim_refused;
     /* An initial registration was dropped by that gate and nothing has
-     * asked for one since (S3-5d, review I1): the host's CONNECT, once the
-     * USIM state is open, starts it (state_bridge.c). Cleared when a
-     * registration request passes the gate, on radio off and SIM not ready;
-     * never set by a network reject or a timeout. */
+     * asked for one since: the host's CONNECT, once the USIM state is open,
+     * starts it (state_bridge.c). Cleared when a registration request passes
+     * the gate, on radio off and SIM not ready; never set by a network reject
+     * or a timeout. */
     bool usim_dropped_register;
     uint32_t registration_attempt_id;
     char last_assigned_guti[32];
@@ -207,7 +206,7 @@ struct ue_mm_ctx {
     bool usim_invalid_5gs;
     /* The serving PLMN is in the forbidden PLMN list, as the engine keeps
      * it (ue_mm_set_plmn_forbidden). Outside REGISTERED no registration is
-     * recorded or started on it (§5.3.13A, 24501.txt:3231). */
+     * recorded or started on it (§5.3.13A). */
     bool plmn_forbidden;
     /* The serving cell's tracking area is in one of the lists of 5GS
      * forbidden tracking areas (ue_mm_set_ta_forbidden): no registration,
@@ -222,7 +221,7 @@ struct ue_mm_ctx {
     bool forbidden_refusal_noted;
     /* The counter for "SIM/USIM considered invalid for GPRS services"
      * events (§5.3.20.1 e), at most UE_MM_INVALID_EVENTS_MAX; reset only
-     * when the USIM is removed (24501.txt:4337). */
+     * when the USIM is removed. */
     uint8_t invalid_for_gprs_events;
     /* The N1 mode attempt counter (§5.3.20.1) of the PLMN served: this UE
      * serves one PLMN at a time and keeps one entry. Reset with the USIM. */
@@ -256,12 +255,12 @@ struct ue_mm_ctx {
      * the request is still to leave (it waits for an N1 connection). */
     uint8_t t3521_expiries;
     /*
-     * Authentication failures (§5.4.1.3.7, 24501.txt:5159-5200): the
-     * consecutive challenges refused so far (T3520 running means the next
-     * failure is the next of the sequence), the retransmission timers the
-     * first failure stopped (UE_MM_AUTH_HELD_*), and the set owed after the
-     * network was deemed to have failed the check, taken by
-     * ue_mm_auth_restart_timers once the connection is released.
+     * Authentication failures (§5.4.1.3.7): the consecutive challenges refused
+     * so far (T3520 running means the next failure is the next of the
+     * sequence), the retransmission timers the first failure stopped
+     * (UE_MM_AUTH_HELD_*), and the set owed after the network was deemed to
+     * have failed the check, taken by ue_mm_auth_restart_timers once the
+     * connection is released.
      */
     uint8_t auth_failures;
     /* An Authentication Request stopped a running T3520 and has not been
@@ -410,7 +409,7 @@ unsigned ue_mm_on_registration_reject(struct ue_mm_ctx *mm, uint8_t gmm_cause,
  * discarded, as if it had not arrived. */
 bool ue_mm_registration_reject_discarded(uint8_t gmm_cause,
                                          bool integrity_protected);
-/* §5.6.1.5 (24501.txt:10176, and §4.4.4.2 g): a Service Reject with #76 or
+/* §5.6.1.5 (and §4.4.4.2 g): a Service Reject with #76 or
  * #78 received without integrity protection is discarded; #81 and #82 are
  * causes of a Registration Reject only. */
 bool ue_mm_service_reject_discarded(uint8_t gmm_cause,
@@ -469,15 +468,15 @@ void ue_mm_on_user_plane_set_up(struct ue_mm_ctx *mm);
 void ue_mm_start_t3540(struct ue_mm_ctx *mm, uint64_t now_ms);
 /* The same after a Registration Accept (§5.3.1.3 b): then a DL NAS
  * TRANSPORT or a network-initiated 5GMM common procedure stops it
- * (24501.txt:3671-3674). */
+ * (TS 24.501 §5.3.1.3). */
 void ue_mm_start_t3540_after_accept(struct ue_mm_ctx *mm, uint64_t now_ms);
 /* T3540 runs after an Accept (§5.3.1.3 b): the UE initiates no NAS
  * signalling, not even a de-registration or a 5GSM request, until T3540
- * expires or stops (24501.txt:3681). */
+ * expires or stops (TS 24.501 §5.3.1.3). */
 bool ue_mm_n1_signalling_held(const struct ue_mm_ctx *mm);
 /* A message of a network-initiated 5GMM common procedure (§5.4) other
  * than a Configuration Update Command that asks no acknowledgement and a
- * 5GMM STATUS: T3540 started after an Accept stops (24501.txt:3671). */
+ * 5GMM STATUS: T3540 started after an Accept stops (TS 24.501 §5.3.1.3). */
 void ue_mm_on_network_common_procedure(struct ue_mm_ctx *mm);
 /* A network Deregistration Request (§5.5.2.3), for 3GPP access, as
  * decoded: the 5GMM cause IE and the T3346 value IE (ms, UINT32_MAX for
@@ -493,9 +492,9 @@ struct ue_mm_nw_dereg {
  * The network de-registers the UE (§5.5.2.3.2); the engine sends the
  * Deregistration Accept and releases the PDU sessions locally
  * (UE_MM_ACT_RELEASE_PDU_LOCAL_ALL, always returned). A T3540 started
- * after an Accept stops (24501.txt:3671). "Re-registration required": the
- * cause IE is ignored, T3346 stops, the UE enters DEREGISTERED.NORMAL-
- * SERVICE with the 5G-GUTI and security context kept, T3540 starts (§5.3.1.3
+ * after an Accept stops (TS 24.501 §5.3.1.3). "Re-registration required": the
+ * cause IE is ignored, T3346 stops, the UE enters DEREGISTERED.NORMAL- SERVICE
+ * with the 5G-GUTI and security context kept, T3540 starts (§5.3.1.3
  * l) and an initial registration starts once N1 is released. "Not
  * required": the row of the cause (ue_mm_cause_lookup, UE_MM_REJ_DEREG);
  * #22 with a T3346 neither zero nor deactivated restarts T3346, starts
@@ -528,14 +527,13 @@ void ue_mm_test_set_random(uint32_t (*fn)(void));
 #endif
 struct ue_forbidden;
 /*
- * T3247 expired (24501.txt:4396-4410): the tracking areas stored for a
- * reject that was not integrity protected leave both forbidden lists; the
- * USIM is valid for 5GS services again while the invalid-events counter is
- * below its maximum; a request whose answer was discarded and that still
- * waits ends, its N1 connection released locally; then a registration if
- * still needed: one wanted restarts, and in DEREGISTERED.LIMITED-SERVICE
- * an initial registration starts (§5.2.2.3.2). Returns the ue_mm_action
- * bits.
+ * T3247 expired (TS 24.501 §5.3.20.2): the tracking areas stored for a reject
+ * that was not integrity protected leave both forbidden lists; the USIM is
+ * valid for 5GS services again while the invalid-events counter is below its
+ * maximum; a request whose answer was discarded and that still waits ends, its
+ * N1 connection released locally; then a registration if still needed: one
+ * wanted restarts, and in DEREGISTERED.LIMITED-SERVICE an initial registration
+ * starts (§5.2.2.3.2). Returns the ue_mm_action bits.
  */
 unsigned ue_mm_on_t3247_expiry(struct ue_mm_ctx *mm, struct ue_forbidden *f);
 /* The UE is switched off: T3247 stops (TS 24.008 table 11.3, T3247). */
@@ -546,15 +544,15 @@ bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm);
 
 /*
  * T3520 and the supervision of Authentication Failures (TS 24.501
- * §5.4.1.3.7, 24501.txt:5159-5200).
+ * §5.4.1.3.7).
  *
  * ue_mm_on_auth_request_received: an AUTHENTICATION REQUEST arrived: T3520
- * stops (24501.txt:5167, 5172, 5177), whatever the challenge turns out to
- * be; the window stays open for the failure it may end in.
- * ue_mm_on_auth_request_dropped: the request ended with no answer (an early
- * check that sends nothing): the window closes, the sequence ends and the
- * held timers start again, so nothing is left waiting on a stopped timer.
- * ue_mm_on_auth_failure_sent: an AUTHENTICATION FAILURE (#20, #21, #26,
+ * stops (§5.4.1.3.7), whatever the challenge turns out to be; the window stays
+ * open for the failure it may end in. ue_mm_on_auth_request_dropped: the
+ * request ended with no answer (an early check that sends nothing): the window
+ * closes, the sequence ends and the held timers start again, so nothing is
+ * left waiting on a stopped timer. ue_mm_on_auth_failure_sent: an
+ * AUTHENTICATION FAILURE (#20, #21, #26,
  * #71) has left. The retransmission timers that run (T3510, T3517, T3521)
  * stop and are remembered, T3520 starts (15 s). The failure is the second
  * or third of a sequence when T3520 runs from the previous one; the third
@@ -564,9 +562,9 @@ bool ue_mm_answer_awaited(const struct ue_mm_ctx *mm);
  * failure stopped start again. ue_mm_auth_restart_timers: after item g's
  * release, the timers UE_MM_ACT_AUTH_NETWORK_FAILED left owed start.
  * ue_mm_auth_stop: T3520 stops with what it counted and held, for 5GMM-IDLE
- * (24501.txt:5197), 5GMM-DEREGISTERED and a lower layer failure.
- * ue_mm_auth_holds_t3510: T3510 is stopped for it; the request it
- * supervised is still unanswered.
+ * (TS 24.501 §5.4.1.3.7), 5GMM-DEREGISTERED and a lower layer failure.
+ * ue_mm_auth_holds_t3510: T3510 is stopped for it; the request it supervised
+ * is still unanswered.
  */
 void ue_mm_on_auth_request_received(struct ue_mm_ctx *mm, uint64_t now_ms);
 void ue_mm_on_auth_request_dropped(struct ue_mm_ctx *mm, uint64_t now_ms);

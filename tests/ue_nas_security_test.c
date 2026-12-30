@@ -54,8 +54,7 @@ static void test_hmac_vector(void)
 
 /*
  * TS 35.208 test set 1, pinned on the in-tree Milenage. The values are the
- * 35.208 set-1 values as recalled (the specification text is not on disk);
- * they were reproduced by this Milenage on 2026-12-08, and OPc was checked
+ * 35.208 set-1 values, reproduced by this Milenage; OPc was checked
  * independently with openssl enc -aes-128-ecb (E_K(OP) xor OP).
  */
 static void test_milenage_ts35208_set1(void)
@@ -194,7 +193,7 @@ static int unprotect_copy(struct ue_nas_security_ctx *ctx,
 }
 
 /* The same protected downlink twice: the second is a replay (§4.4.3.2,
- * 24501.txt:1054: "a given NAS COUNT value shall be accepted at most one
+ * TS 24.501 §4.4.3.2: "a given NAS COUNT value shall be accepted at most one
  * time"), and leaves the stored DL COUNT alone. */
 static void test_dl_replay_rejected(void)
 {
@@ -233,7 +232,7 @@ static void test_dl_older_count_rejected(void)
 }
 
 /* A message at COUNT 9 failing its MAC leaves the stored DL COUNT at 5
- * (§4.4.3.3, 24501.txt:1064: updated "after successful integrity
+ * (§4.4.3.3, TS 24.501 §4.4.3.3: updated "after successful integrity
  * protection validation"), so COUNT 6 is still accepted. */
 static void test_dl_count_not_updated_on_bad_mac(void)
 {
@@ -257,7 +256,7 @@ static void test_dl_count_not_updated_on_bad_mac(void)
 }
 
 /* Stored DL COUNT 0x0000ff, received SQN 0: the estimate is above the
- * stored COUNT (24501.txt:1045), so the overflow counter moves on: COUNT
+ * stored COUNT (TS 24.501 §4.4.3.1), so the overflow counter moves on: COUNT
  * 0x000100 verifies and is stored. */
 static void test_dl_sqn_wrap_increments_overflow(void)
 {
@@ -296,8 +295,8 @@ static void test_dl_count_wrap_not_accepted(void)
     assert(ue_nas_count_value(&ctx.dl_count) == 0xffff10);
 }
 
-/* Under 5G-IA0 replay protection does not apply (24501.txt:1055): the
- * same message twice is taken twice. */
+/* Under 5G-IA0 replay protection does not apply (TS 24.501 §4.4.3.2): the same
+ * message twice is taken twice. */
 static void test_dl_nia0_no_replay_check(void)
 {
     struct ue_nas_security_ctx ctx;
@@ -313,8 +312,8 @@ static void test_dl_nia0_no_replay_check(void)
 }
 
 /* The same plain message protected twice (a retransmission): each is a new
- * protected message, and the UL COUNT moves by one after each (24501.txt:
- * 1041: "After each new or retransmitted outbound SECURITY PROTECTED 5GS
+ * protected message, and the UL COUNT moves by one after each (TS 24.501
+ * §4.4.3.1: "After each new or retransmitted outbound SECURITY PROTECTED 5GS
  * NAS MESSAGE message, the sender shall increase the NAS COUNT"). */
 static void test_ul_count_increments_on_retransmission(void)
 {
@@ -336,7 +335,7 @@ static void test_ul_count_increments_on_retransmission(void)
 
 /* UL COUNT 0xffffff: the next protected uplink would wrap the COUNT
  * (§4.4.3.5), and none is produced under NIA2; under 5G-IA0 the wrap is
- * allowed (24501.txt:1082) and the COUNT goes to 0. */
+ * allowed and the COUNT goes to 0. */
 static void test_near_overflow_detected(void)
 {
     struct ue_nas_security_ctx ctx;

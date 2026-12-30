@@ -1,7 +1,7 @@
 /*
  * The IMS service with ipsec = required (test build, IMS_IPSEC_TESTING):
- * what leaves protected, what is refused, what is taken (TS 33.203 §7.1,
- * 33203.txt:1379; §7.4, :1563-1575), against sip_test_peer in ESP mode.
+ * what leaves protected, what is refused, what is taken (TS 33.203 §7.1;
+ * §7.4), against sip_test_peer in ESP mode.
  *
  * The sets are made either on the worker by the test seam
  * (ims_service_test_ipsec), or by the registration itself: the security
@@ -382,9 +382,9 @@ static unsigned contact_port_of(const char *text)
 
 /*
  * ipsec = required: the initial REGISTER offers the security agreement
- * (TS 24.229 §5.1.1.2.2, 24229a.txt:5179; RFC 3329): a Security-Client,
- * "Require: sec-agree", "Proxy-Require: sec-agree", sec-agree in Supported,
- * and no Security-Verify (no Security-Server known yet).
+ * (TS 24.229 §5.1.1.2.2; RFC 3329): a Security-Client, "Require: sec-agree",
+ * "Proxy-Require: sec-agree", sec-agree in Supported, and no Security-Verify
+ * (no Security-Server known yet).
  */
 static void test_required_initial_register_headers(void)
 {
@@ -404,7 +404,7 @@ static void test_required_initial_register_headers(void)
     assert(sip_hdr(m.text, "Security-Verify", v, sizeof(v)) != 0);
     assert(sip_hdr_count(m.text, "Security-Client") == 1);
     /* The initial REGISTER's Authorization: empty nonce and response
-     * (24229a.txt:5169-5174), as without IPsec. */
+     * (TS 24.229 §5.1.1.2.2), as without IPsec. */
     assert(sip_hdr(m.text, "Authorization", v, sizeof(v)) == 0 &&
            strstr(v, "nonce=\"\", response=\"\""));
     finish(svc, NULL);
@@ -413,8 +413,8 @@ static void test_required_initial_register_headers(void)
 
 /*
  * Its Contact names the protected server port port_us of the offer
- * (24229a.txt:5177; the REGISTER answering the challenge repeats it,
- * :5473), chosen in [ims] ipsec_port_range, never 5062.
+ * (TS 24.229 §5.1.1.2.2; the REGISTER answering the challenge repeats it),
+ * chosen in [ims] ipsec_port_range, never 5062.
  */
 static void test_required_contact_port_us(void)
 {
@@ -438,9 +438,9 @@ static void test_required_contact_port_us(void)
 }
 
 /*
- * The initial REGISTER is the unprotected bootstrap (33203.txt:1379):
+ * The initial REGISTER is the unprotected bootstrap (TS 33.203 §7.1):
  * plaintext from 5062 to 5060, its Via sent-by 5062 (port_us only once the
- * REGISTER is protected, 24229a.txt:5178), the offer pending, no set.
+ * REGISTER is protected, TS 24.229 §5.1.1.2.2), the offer pending, no set.
  */
 static void test_required_initial_register_unprotected_from_5062(void)
 {
@@ -583,7 +583,7 @@ static bool same_offer(const struct peer_msg *a, const struct peer_msg *b)
 }
 
 /* A fresh offer: new spi_uc, spi_us and port_uc, port_us kept
- * (24229a.txt:5499, 33203.txt:1350). */
+ * (TS 24.229 §5.1.1.5.3, TS 33.203 §7.1). */
 static void fresh_offer(const struct peer_msg *a, const struct peer_msg *b)
 {
     char x[512], y[512];
@@ -646,11 +646,10 @@ static unsigned count_of(const char *text, const char *what)
 }
 
 /*
- * A 401 without Security-Server (24229a.txt:5464-5467): the
- * authentication is abandoned, a new REGISTER with a new Call-ID and a new
- * Security-Client, initial (empty response), at once. Nothing of the
- * challenge is recorded; an authentication failure, the P-CSCF not
- * blamed.
+ * A 401 without Security-Server (TS 24.229 §5.1.1.5.1): the authentication is
+ * abandoned, a new REGISTER with a new Call-ID and a new Security-Client,
+ * initial (empty response), at once. Nothing of the challenge is recorded; an
+ * authentication failure, the P-CSCF not blamed.
  */
 static void test_401_without_security_server_new_call_id(void)
 {
@@ -672,10 +671,9 @@ static void test_401_without_security_server_new_call_id(void)
 }
 
 /*
- * A second failure in a row: no third REGISTER at once, the retry delay
- * (the NR5 rule), counted once, at N1 of the authentication class, no
- * P-CSCF tried; the IPsec state FAILED with the reason. The retry then
- * offers again.
+ * A second failure in a row: no third REGISTER at once, the retry delay,
+ * counted once, at N1 of the authentication class, no P-CSCF tried; the IPsec
+ * state FAILED with the reason. The retry then offers again.
  */
 static void test_second_failure_backoff_and_failed_reason(void)
 {
@@ -820,9 +818,9 @@ static void test_421_abandons(void)
 }
 
 /*
- * A MAC failure on the initial registration (24229a.txt:5493-5499): the
- * same Call-ID, an empty response, and a new Security-Client (new spi_uc,
- * spi_us, port_uc), no temporary set; plaintext (no set exists).
+ * A MAC failure on the initial registration (TS 24.229 §5.1.1.5.3): the same
+ * Call-ID, an empty response, and a new Security-Client (new spi_uc, spi_us,
+ * port_uc), no temporary set; plaintext (no set exists).
  */
 static void test_mac_failure_initial_has_fresh_offer(void)
 {
@@ -841,8 +839,8 @@ static void test_mac_failure_initial_has_fresh_offer(void)
     printf("test_mac_failure_initial_has_fresh_offer: ok\n");
 }
 
-/* SQN out of range: AUTS, and a new Security-Client too (24229a.txt:
- * 5495-5499); nothing recorded, no set. */
+/* SQN out of range: AUTS, and a new Security-Client too (TS 24.229
+ * §5.1.1.5.3); nothing recorded, no set. */
 static void test_auts_initial_has_fresh_offer(void)
 {
     static struct sip_peer peer;
@@ -872,7 +870,7 @@ static void test_auts_initial_has_fresh_offer(void)
 
 /* The MAC first: a 401 with a bad MAC and no usable Security-Server takes
  * the MAC failure's path (same Call-ID, empty response), not the
- * agreement's (24229a.txt:5462-5464). */
+ * agreement's (TS 24.229 §5.1.1.5.1). */
 static void test_mac_checked_before_security_server(void)
 {
     static struct sip_peer peer;
@@ -936,10 +934,10 @@ static struct ims_service *sec_register(struct sip_peer *peer, struct esp_peer *
 
 /*
  * The REGISTER answering the challenge goes on the temporary set, from
- * port_uc to port_ps (TS 33.203 §7.4, 33203.txt:1563-1571), with the same
- * Call-ID and Security-Client as the challenged one and a Security-Verify
- * mirroring the Security-Server verbatim (24229a.txt:5473-5481); its 200
- * on that set registers.
+ * port_uc to port_ps (TS 33.203 §7.4), with the same Call-ID and
+ * Security-Client as the challenged one and a Security-Verify mirroring the
+ * Security-Server verbatim (TS 24.229 §5.1.1.5.1); its 200 on that set
+ * registers.
  */
 static void test_authorised_register_on_sa(void)
 {
@@ -1059,7 +1057,7 @@ static void test_accept_failure_installs_nothing(void)
  * The 401 again (its RAND the temporary set's) as the answer to the
  * REGISTER on that set: ignored, nothing reinstalled (the set, its
  * counters as they were), nothing answered; no 200 within the set's
- * lifetime then fails the attempt (24229a.txt:5489): a new REGISTER, a
+ * lifetime then fails the attempt (TS 24.229 §5.1.1.5.1): a new REGISTER, a
  * new Call-ID.
  */
 static void test_duplicate_401_ignored_no_reinstall(void)
@@ -1138,7 +1136,7 @@ static void test_aes_gcm_common_salt_never_selected(void)
 /*
  * The peer's 200 to the REGISTER on the temporary set fails the UE's
  * integrity check: dropped and counted; the transaction times out, the
- * state failed with reason icv_on_register (review M11).
+ * state failed with reason icv_on_register.
  */
 static void test_icv_error_on_protected_register_fails_with_reason(void)
 {
@@ -1188,7 +1186,7 @@ static void test_icv_error_on_protected_register_fails_with_reason(void)
     printf("test_icv_error_on_protected_register_fails_with_reason: ok\n");
 }
 
-/* The temporary set lives reg-await-auth (24229a.txt:5476): the engine's
+/* The temporary set lives reg-await-auth (TS 24.229 §5.1.1.5.1): the engine's
  * Timer F doubled. */
 static void test_temporary_lifetime_reg_await_auth(void)
 {
@@ -1282,8 +1280,8 @@ static unsigned crypto_values(const char *log, const char *key, char (*out)[80],
     return n;
 }
 
-/* [diag] crypto on: the derivation's steps are logged (A22), the four
- * salts of the aes-gcm-us set distinct (RFC 4106 §10). */
+/* [diag] crypto on: the derivation's steps are logged, the four salts of the
+ * aes-gcm-us set distinct (RFC 4106 §10). */
 static void test_ipsec_keys_present_with_diag_crypto(void)
 {
     char *log = registered_log(LOG_LVL_DEBUG, true);
@@ -1352,8 +1350,8 @@ static void test_ipsec_keys_absent_from_logs_at_trace(void)
 
 /*
  * A set alive when the initial registration starts: its REGISTER goes on
- * cur (24229a.txt:5021; 33203.txt:1567), not in plaintext; the sent-by
- * of its Via is port_us (24229a.txt:5178).
+ * cur (TS 24.229 §5.1.1.2.1; TS 33.203 §7.4.1a), not in plaintext; the sent-by
+ * of its Via is port_us (TS 24.229 §5.1.1.2.2).
  */
 static void test_initial_register_on_live_set(void)
 {
@@ -1607,7 +1605,7 @@ static void test_required_plain_401_accepted_in_offered(void)
 
     peer_activate(&peer);
     assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0 && m.esp_set == -1);
-    /* The initial REGISTER: an empty response (24229a.txt:5174). */
+    /* The initial REGISTER: an empty response (TS 24.229 §5.1.1.2.2). */
     assert(sip_hdr(m.text, "Authorization", auth, sizeof(auth)) != 0 ||
            strstr(auth, "response=\"\""));
     assert(peer_wait(&peer, "REGISTER", 2000, &m) == 0);
@@ -1818,11 +1816,10 @@ static void big_request(char *out, size_t len, const char *method, unsigned k)
 #define LAB_SIP 2314u
 
 /*
- * NR6: an INVITE whose ESP packet, 2376 bytes, comes in fragments of 1756
- * and 640 bytes rings; reassembled before ESP is opened (RFC 4303
- * §3.4.1). ESP's checks see the datagram as sent whole: a changed octet
- * fails the ICV, a replay under a new IP identification is refused, half a
- * packet is nothing.
+ * An INVITE whose ESP packet, 2376 bytes, comes in fragments of 1756 and 640
+ * bytes rings; reassembled before ESP is opened (RFC 4303 §3.4.1). ESP's
+ * checks see the datagram as sent whole: a changed octet fails the ICV, a
+ * replay under a new IP identification is refused, half a packet is nothing.
  */
 static void test_esp_fragmented_invite(void)
 {
@@ -2321,16 +2318,15 @@ static void test_pcscf_change_wipes_sets(void)
 }
 
 /*
- * The initial REGISTER on a live set (sent on it, 24229a.txt:5021) meets
- * Timer F: the flow
- * failed with its sets, and the REGISTER sent at once after is the
- * bootstrap, its Via on the plain port: never a new transaction on the
+ * The initial REGISTER on a live set (sent on it, TS 24.229 §5.1.1.2.1) meets
+ * Timer F: the flow failed with its sets, and the REGISTER sent at once after
+ * is the bootstrap, its Via on the plain port: never a new transaction on the
  * dead flow's set.
  *
  * Judged on the REGISTERs the peer received, in their order (each one
  * dequeued), never on its running count: the bootstrap's plaintext 200 is
  * refused (no set) and the next REGISTER leaves at once, so the count can
- * already be 3 when the bootstrap is read (nr-flaky.md, 2026-12-21 L6).
+ * already be 3 when the bootstrap is read.
  */
 static void test_initial_register_timer_f_bootstraps(void)
 {
@@ -2575,13 +2571,12 @@ static void respond_on(struct sip_peer *peer, const struct peer_msg *m, int code
 /*
  * SM1 unprotected (no cur), the temporary set made by its 401: a failure
  * response to the authentication REGISTER comes unprotected
- * (33203.txt:1577), a response of an unprotected registration
- * (:1383-1387). Taken: the REGISTER ends on it (not on Timer F), no flow
- * failure, the set kept. 500, 504 and 503 with Retry-After alike; not a
- * 403 (the user authentication failure, 33203.txt:1577) or a 401 (sent on
- * its REGISTER's set, 24229a.txt:7034), which come on the new set:
- * dropped in plaintext. The set kept is this file's view only: the
- * registration deletes it on a failure (33203.txt:1577).
+ * (TS 33.203 §7.4.1a), a response of an unprotected registration. Taken: the
+ * REGISTER ends on it (not on Timer F), no flow failure, the set kept. 500,
+ * 504 and 503 with Retry-After alike; not a 403 (the user authentication
+ * failure, §7.4.1a) or a 401 (sent on its REGISTER's set, TS 24.229 §5.2.2.2),
+ * which come on the new set: dropped in plaintext. The set kept is this file's
+ * view only: the registration deletes it on a failure (TS 33.203 §7.4.1a).
  */
 static void test_plain_failure_to_auth_register_taken(void)
 {
@@ -2686,9 +2681,9 @@ static void test_stray_plain_200_keeps_offer(void)
 /*
  * A re-authentication (cur and its temporary set): the authentication
  * REGISTER goes on the temporary set (pick), its 200 is taken only there
- * (33203.txt:1573); on the old set it is a message on the incorrect SA,
- * discarded and counted (:1563). The set the 200 came on is in the result.
- * A plaintext failure response is not taken while there is a cur.
+ * (TS 33.203 §7.4.1a); on the old set it is a message on the incorrect SA,
+ * discarded and counted. The set the 200 came on is in the result. A plaintext
+ * failure response is not taken while there is a cur.
  */
 static void test_auth_register_200_only_on_its_set(void)
 {
@@ -2712,7 +2707,7 @@ static void test_auth_register_200_only_on_its_set(void)
     assert(ims_service_test_ipsec(svc, auth_send_fn, &a) == 0 && a.rc == 0);
     assert(peer_wait(&peer, "REGISTER", 1000, &m) == 0 && m.esp_set == s1.peer_set);
     /* SM1 was protected (a cur): a failure response in plaintext is not
-     * taken, it comes on the old set (33203.txt:1577). */
+     * taken, it comes on the old set (TS 33.203 §7.4.1a). */
     respond_on(&peer, &m, 500, "Server Internal Error", NULL, -1);
     WAIT_INFO(svc, i.rx_refused_unprotected == 1);
     respond_on(&peer, &m, 200, "OK", NULL, 0);          /* on old (cur) */
@@ -3108,9 +3103,9 @@ static const char k_peer_sdp[] =
 
 /*
  * An MO call over the set: INVITE, the peer's 200, ACK, then BYE, all ESP
- * uc -> ps; the INVITE's Contact and Via sent-by on port_us (24229a.txt:
- * 5730-5738). The peer's RTP hook takes every non-SIP datagram: protected
- * SIP is never taken for RTP.
+ * uc -> ps; the INVITE's Contact and Via sent-by on port_us (TS 24.229
+ * §5.1.2A). The peer's RTP hook takes every non-SIP datagram: protected SIP is
+ * never taken for RTP.
  */
 static void test_call_on_sa(void)
 {
@@ -3231,7 +3226,7 @@ static void test_required_call_refused_unprotected(void)
 }
 
 /* An MT MESSAGE on the set (pc -> us): its 200 leaves on the same set,
- * uc -> ps (33203.txt:1369). */
+ * uc -> ps (TS 33.203 §7.1). */
 static void test_incoming_message_on_sa_answered_uc_to_ps(void)
 {
     static struct sip_peer peer;
@@ -3253,7 +3248,7 @@ static void test_incoming_message_on_sa_answered_uc_to_ps(void)
  * SM1 unprotected (no cur), a plaintext failure to the
  * REGISTER on the temporary set reaches the registration (no Timer F),
  * a Retry-After honoured, never N2; the new set deleted then
- * (33203.txt:1577).
+ * (TS 33.203 §7.4.1a).
  */
 static void plain_failure_to_sm7(int code, const char *reason, const char *extra,
                                  bool pcscf_failure, unsigned min_delay_ms)
@@ -3277,8 +3272,8 @@ static void plain_failure_to_sm7(int code, const char *reason, const char *extra
     printf("  plaintext %d to the protected REGISTER: level %d, c2 %u, next attempt "
            "in %lld ms\n", code, (int)ri.levels.level, ri.levels.c2,
            (long long)(ri.next_attempt_ms - ims_service_now_ms()));
-    /* As the same answer on the set would be (NR5's rules: a 500 or 503
-     * marks the P-CSCF, a 504 is its failure, N2). */
+    /* As the same answer on the set would be (a 500 or 503 marks the P-CSCF, a 504
+     * is its failure, N2). */
     if (pcscf_failure)
         assert(ri.levels.level >= IMS_LEVEL_N2);
     else
@@ -3392,8 +3387,8 @@ static void test_cur_expiry_starts_initial_registration(void)
 /*
  * A REGISTER pending on the set when every set goes (the sweep abandons
  * it): the REGISTER never got an answer from the P-CSCF and no transport
- * failed, so it is not a P-CSCF failure: no N2, no failure counted (the
- * NR5 rule for a REGISTER that did not leave, kept).
+ * failed, so it is not a P-CSCF failure: no N2, no failure counted (the rule
+ * for a REGISTER that did not leave).
  */
 static void test_sweep_abandoned_register_not_n2(void)
 {
@@ -3481,8 +3476,8 @@ static void test_plain_2xx_to_bootstrap_abandons_without_n2(void)
 /*
  * A second 401 (a new RAND) to the REGISTER on the temporary set, its
  * Security-Server refused: the earlier authentication ends, its set
- * deleted (33203.txt:1561), nothing accepted for the new one; a new
- * attempt with a new Call-ID.
+ * deleted (TS 33.203 §7.4.1a), nothing accepted for the new one; a new attempt
+ * with a new Call-ID.
  */
 static void test_second_401_refused_deletes_temporary_set(void)
 {
@@ -3575,10 +3570,10 @@ static void test_reg_event_over_sa(void)
 
 /*
  * A 423 to the REGISTER on the temporary set (on it, or in plaintext as a
- * failure to an unprotected registration may come, 33203.txt:1577): the
- * same registration goes again (24229a.txt:5123-5124) on the temporary
- * set, with the same Call-ID, the same Security-Client, the
- * Security-Verify and the new Expires; never in plaintext (33203.txt:1477).
+ * failure to an unprotected registration may come, TS 33.203 §7.4.1a): the
+ * same registration goes again (TS 24.229 §5.1.1.2.1) on the temporary set,
+ * with the same Call-ID, the same Security-Client, the Security-Verify and the
+ * new Expires; never in plaintext (TS 33.203 §7.2).
  */
 static void reg_423_to_sm7(bool on_set)
 {
@@ -3615,7 +3610,7 @@ static void test_423_to_sm7_again_on_the_temporary_set(void)
  * The authentication REGISTER's hold on its set ends once, with its end:
  * not again at its Timer K. With T4 at 300 ms, an unanswered MESSAGE on
  * the set made cur keeps it pending (1) past the REGISTER's and the
- * SUBSCRIBE's Timer K, then 0 once the MESSAGE is over (33203.txt:1575:
+ * SUBSCRIBE's Timer K, then 0 once the MESSAGE is over (TS 33.203 §7.4.1a:
  * the pending count is what keeps a set from being retired).
  */
 static int set_pending(struct ims_service *svc)
@@ -3659,10 +3654,10 @@ static void test_auth_hold_released_once(void)
 
 /*
  * Registered over the set, a refresh refused (403): an initial
- * registration on cur, keeping it (24229a.txt:5021). A refused second 401
+ * registration on cur, keeping it (TS 24.229 §5.1.1.2.1). A refused second 401
  * then, or a 494: the attempt's new state goes, cur stays and the next
- * REGISTER still goes on it (33203.txt:1577, 24229a.txt:5489: the old set
- * is used).
+ * REGISTER still goes on it (TS 33.203 §7.4.1a, TS 24.229 §5.1.1.5.1: the old
+ * set is used).
  */
 static void sec_failure_keeps_cur(bool second_401)
 {
@@ -3830,9 +3825,9 @@ static void test_stale_auth_register_recovers(void)
 }
 
 /*
- * A mixed run (D-6): a P-CSCF's own failures, then failures of the
- * security agreement: these count as failures in a row (c1, N1) but
- * neither as failed REGISTERs for the recycle (N4) nor as P-CSCF tries.
+ * A mixed run: a P-CSCF's own failures, then failures of the security
+ * agreement: these count as failures in a row (c1, N1) but neither as failed
+ * REGISTERs for the recycle (N4) nor as P-CSCF tries.
  */
 struct lv_probe { struct ims_service *svc; unsigned reg_failures, c1, n_tried; };
 
@@ -3919,11 +3914,11 @@ static void sec_agree_tags(const struct peer_msg *m)
 /*
  * A protected refresh offers anew: new spi_uc, spi_us and port_uc, port_us
  * kept, none of them the set in use's (TS 24.229 §5.1.1.4.2,
- * 24229a.txt:5402: "new parameter values needed for the setup of two new
- * pairs"), with the Security-Verify of the last successful
- * authentication's Security-Server (:5403), Contact and Via sent-by on
- * port_us (:5400-5401), the sec-agree option tags; the same Call-ID and an
- * Authorization answering the stored challenge.
+ * §5.1.1.4.2: "new parameter values needed for the setup of two new pairs"),
+ * with the Security-Verify of the last successful authentication's
+ * Security-Server (§5.1.1.4.2), Contact and Via sent-by on port_us, the
+ * sec-agree option tags; the same Call-ID and an Authorization answering the
+ * stored challenge.
  */
 static void test_refresh_offers_new_params_keeps_port_us(void)
 {
@@ -3953,8 +3948,8 @@ static void test_refresh_offers_new_params_keeps_port_us(void)
 
 /*
  * The refresh goes on the set in use, from its port_uc to its port_ps
- * (33203.txt:1563, :1571: SM1 protected with the old outbound SA), its 200
- * taken there: still registered on the same set, nothing in plaintext.
+ * (TS 33.203 §7.4.1a: SM1 protected with the old outbound SA), its 200 taken
+ * there: still registered on the same set, nothing in plaintext.
  */
 static void test_refresh_on_current_set(void)
 {
@@ -3981,7 +3976,7 @@ static void test_refresh_on_current_set(void)
 /*
  * The refresh's 200 without a challenge: the offer it carried is spent
  * (no set made of it), cur's lifetime extended to the registration's plus
- * 30 s (33203.txt:1579, 24229a.txt:5406), never shortened.
+ * 30 s (TS 33.203 §7.4.1a, TS 24.229 §5.1.1.4.2), never shortened.
  */
 static void test_refresh_200_extends_lifetime_drops_offer(void)
 {
@@ -4145,9 +4140,9 @@ static const char k_ok_600[] =
  * temporary set alongside cur, built from the refresh's Security-Client
  * and the new Security-Server; the answer on it (uc -> the new port_ps),
  * same Call-ID, same Security-Client, Security-Verify mirroring the new
- * Security-Server (24229a.txt:5473-5481); cur kept for everything else
- * (33203.txt:1571). On the 200 the new set is cur, the old one retiring
- * (24229a.txt:5485-5487).
+ * Security-Server (§5.1.1.5.1); cur kept for everything else (TS 33.203
+ * §7.4.1a). On the 200 the new set is cur, the old one retiring (TS 24.229
+ * §5.1.1.5.1).
  */
 static void test_reaka_overlap_old_and_new_sets(void)
 {
@@ -4186,7 +4181,7 @@ static void test_reaka_overlap_old_and_new_sets(void)
     printf("test_reaka_overlap_old_and_new_sets: ok\n");
 }
 
-/* Between the 401 and the 200, an SMS goes on the old set (33203.txt:1571:
+/* Between the 401 and the 200, an SMS goes on the old set (TS 33.203 §7.4.1a:
  * the old SAs for messages other than the authentication's). */
 static void test_reaka_sms_stays_on_old_set(void)
 {
@@ -4211,7 +4206,7 @@ static void test_reaka_sms_stays_on_old_set(void)
 }
 
 /* A request on the temporary set before its 200: dropped and counted
- * (33203.txt:1563: the new SAs carry the authentication only), never
+ * (TS 33.203 §7.4.1a: the new SAs carry the authentication only), never
  * answered. */
 static void test_non_auth_message_on_temporary_set_dropped(void)
 {
@@ -4234,7 +4229,7 @@ static void test_non_auth_message_on_temporary_set_dropped(void)
     printf("test_non_auth_message_on_temporary_set_dropped: ok\n");
 }
 
-/* After the 200, new requests on the new set (33203.txt:1575). */
+/* After the 200, new requests on the new set (TS 33.203 §7.4.1a). */
 static void test_reaka_sms_after_200_on_new_set(void)
 {
     static struct sip_peer peer;
@@ -4253,8 +4248,8 @@ static void test_reaka_sms_after_200_on_new_set(void)
     printf("test_reaka_sms_after_200_on_new_set: ok\n");
 }
 
-/* The new Security-Server's port_ps (6203, not 6201): new requests go
- * there, from the new port_uc (24229a.txt:5485). */
+/* The new Security-Server's port_ps (TS 24.229 §5.1.4.2, not 6201): new
+ * requests go there, from the new port_uc. */
 static void test_reaka_accepts_changed_port_ps(void)
 {
     static struct sip_peer peer;
@@ -4278,8 +4273,8 @@ static void test_reaka_accepts_changed_port_ps(void)
 }
 
 /* Old retires once a message came on the new set and none of its
- * transactions is pending (24229a.txt:5487, 33203.txt:1575): not before
- * that message, at once after it. */
+ * transactions is pending (TS 24.229 §5.1.1.5.1, TS 33.203 §7.4.1a): not
+ * before that message, at once after it. */
 static void test_reaka_old_set_deleted_when_idle_after_first_on_new(void)
 {
     static struct sip_peer peer;
@@ -4303,16 +4298,16 @@ static void test_reaka_old_set_deleted_when_idle_after_first_on_new(void)
 }
 
 /* A second re-authentication while the first's old set still retires: the
- * old set goes at its 401 (at most two sets; D-S3-3), cur and the new
- * temporary one held. */
+ * old set goes at its 401 (at most two sets), cur and the new temporary one
+ * held. */
 /*
  * A second valid 401, to the re-authentication's answer (SM7, on the
  * temporary set): the earlier temporary set deleted, a new one built from
- * the same Security-Client (24229a.txt:5480) and the new Security-Server,
- * the answer on it only (33203.txt:1569): uc -> the new port_ps, the new
- * nonce, Security-Verify mirroring the new Security-Server. The peer holds
- * two sets: it drops its side of cur to make room, so the set the answer
- * goes on is seen.
+ * the same Security-Client (TS 24.229 §5.1.1.5.1) and the new Security-Server,
+ * the answer on it only (TS 33.203 §7.4.1a): uc -> the new port_ps, the new
+ * nonce, Security-Verify mirroring the new Security-Server. The peer holds two
+ * sets: it drops its side of cur to make room, so the set the answer goes on
+ * is seen.
  */
 static void test_reaka_second_401_answer_on_new_temporary_set(void)
 {
@@ -4420,10 +4415,10 @@ static void test_reaka_second_reauth_deletes_retiring_set(void)
 
 /*
  * A 403 to the re-authentication's answer (on the old set, SM1 having been
- * protected, 33203.txt:1577): the registration failed, the temporary set
- * deleted, the old one kept and used (24229a.txt:5489-5490); the refresh's
- * 403 rule (:5350): an initial registration on a new Call-ID, at once, the
- * binding kept, on cur with a fresh Security-Client (D-5(a)).
+ * protected, TS 33.203 §7.4.1a): the registration failed, the temporary set
+ * deleted, the old one kept and used (TS 24.229 §5.1.1.5.1); the refresh's 403
+ * rule: an initial registration on a new Call-ID, at once, the binding kept,
+ * on cur with a fresh Security-Client.
  */
 static void test_403_keeps_old_sa_set(void)
 {
@@ -4450,10 +4445,10 @@ static void test_403_keeps_old_sa_set(void)
 /*
  * No 200 within the temporary set's lifetime (reg-await-auth): the
  * registration failed, the temporary set deleted, the old one used
- * (24229a.txt:5489). Reached when the answer's only reply is the 401 it
- * answered, sent again (ignored: nothing more sent); a silent P-CSCF ends
- * the flow at Timer F first (the dead-SA case). Then the initial
- * registration on cur, the binding kept.
+ * (TS 24.229 §5.1.1.5.1). Reached when the answer's only reply is the 401 it
+ * answered, sent again (ignored: nothing more sent); a silent P-CSCF ends the
+ * flow at Timer F first (the dead-SA case). Then the initial registration on
+ * cur, the binding kept.
  */
 static void test_temporary_set_expiry(void)
 {
@@ -4497,7 +4492,7 @@ static void test_temporary_set_expiry(void)
 /*
  * A refresh's 401 with a bad MAC, or an SQN out of range: answered on the
  * existing set, with a new Security-Client (new spi_uc, spi_us, port_uc),
- * an empty response or auts, and no temporary set (24229a.txt:5493-5500).
+ * an empty response or auts, and no temporary set (TS 24.229 §5.1.1.5.3).
  */
 static void mac_sqn_failure_over_old_sa(struct sip_peer *pp, struct esp_peer *ep, bool sqn)
 {
@@ -4601,9 +4596,9 @@ static void test_423_to_reauth_register_again_on_the_temporary_set(void)
 
 /*
  * A second 401 to the re-authentication's answer whose Security-Server is
- * refused: the earlier authentication ends (33203.txt:1561), its temporary
- * set deleted; cur kept (the registration's new REGISTER on it, a new
- * Call-ID, 24229a.txt:5467).
+ * refused: the earlier authentication ends (TS 33.203 §7.4.1a), its temporary
+ * set deleted; cur kept (the registration's new REGISTER on it, a new Call-ID,
+ * TS 24.229 §5.1.1.5.1).
  */
 static void test_reauth_second_401_refused_keeps_cur(void)
 {
@@ -4754,9 +4749,9 @@ static bool call_reaches(struct ims_service *svc, uint32_t id, enum ims_call_sta
 
 /*
  * A call ringing on the old set across a re-authentication: its INVITE
- * transaction (the 180, the 200) stays on the old set (33203.txt:1571,
- * :1575); a message come on the new set, the old set still goes only once
- * that transaction has ended (24229a.txt:5487).
+ * transaction (the 180, the 200) stays on the old set (TS 33.203 §7.4.1a); a
+ * message come on the new set, the old set still goes only once that
+ * transaction has ended (TS 24.229 §5.1.1.5.1).
  */
 static void test_reaka_ringing_invite_keeps_old_set(void)
 {
@@ -4810,9 +4805,9 @@ static void test_reaka_ringing_invite_keeps_old_set(void)
 
 /*
  * A de-REGISTER challenged (re-authentication on de-registration,
- * 24229a.txt:5453): its answer on the temporary set, Expires 0, the same
- * Security-Client, Security-Verify the new Security-Server; on its 200
- * every set removed (24229a.txt:5649).
+ * TS 24.229 §5.1.1.4.6): its answer on the temporary set, Expires 0, the same
+ * Security-Client, Security-Verify the new Security-Server; on its 200 every
+ * set removed (§5.1.1.6.2).
  */
 static void test_dereg_reauth_on_temporary_set(void)
 {
@@ -4859,8 +4854,8 @@ static bool set_held(struct ims_service *svc, ims_ipsec_set_id id)
  * A stop during the overlap (the answer on the temporary set unanswered):
  * the answer given up, the de-REGISTER on the set in use (cur), Expires 0,
  * a new Security-Client, the Security-Verify of the last successful
- * authentication (SRV_OK, not the pending one's, 24229a.txt:5649); its 200
- * ends the stop at once, every set removed.
+ * authentication (SRV_OK, not the pending one's, TS 24.229 §5.1.1.6.2); its
+ * 200 ends the stop at once, every set removed.
  */
 static void test_dereg_during_overlap_on_cur(void)
 {
@@ -4891,8 +4886,8 @@ static void test_dereg_during_overlap_on_cur(void)
     assert(d.esp_set == ra.sm7.esp_set && d.dst_port == P_PORT_PS);
     hdr_of(&d, "Security-Verify", v, sizeof(v));
     assert(!strcmp(v, SRV_OK));
-    /* The answer to the pending challenge is not in it (33203.txt:1561,
-     * :1569): no response, not that nonce. */
+    /* The answer to the pending challenge is not in it (TS 33.203 §7.4.1a): no
+     * response, not that nonce. */
     hdr_of(&d, "Authorization", v, sizeof(v));
     assert(empty_response(&d) && !strstr(v, ra.v.nonce));
     fresh_offer(&ra.ref, &d);
@@ -4903,10 +4898,10 @@ static void test_dereg_during_overlap_on_cur(void)
 
 /*
  * A short 503 to the re-authentication's answer (SM7, on the temporary
- * set; 24229a.txt:5377-5384): the binding kept, the temporary set
- * deleted, the refresh again after the Retry-After, on cur. That
- * authentication is incomplete (33203.txt:1561): the refresh carries no
- * answer to its challenge (:1569).
+ * set; TS 24.229 §5.1.1.4.1): the binding kept, the temporary set deleted, the
+ * refresh again after the Retry-After, on cur. That authentication is
+ * incomplete (TS 33.203 §7.4.1a): the refresh carries no answer to its
+ * challenge.
  */
 static void test_refresh_after_503_to_reauth_answer_carries_no_answer(void)
 {
@@ -4936,10 +4931,9 @@ static void test_refresh_after_503_to_reauth_answer_carries_no_answer(void)
 }
 
 /*
- * The same with the initial registration replacing the binding (the
- * refresh's 403, D-5(a): on cur, a new Call-ID): challenged, its answer
- * pending on the temporary set, a stop. The de-REGISTER on cur carries
- * no answer to that challenge.
+ * The same with the initial registration replacing the binding (the refresh's
+ * 403: on cur, a new Call-ID): challenged, its answer pending on the temporary
+ * set, a stop. The de-REGISTER on cur carries no answer to that challenge.
  */
 static void test_dereg_during_replacement_auth_on_cur(void)
 {
@@ -5020,10 +5014,10 @@ static void test_dereg_reauth_refused_ends(void)
 }
 
 /*
- * L4 item 10, D-5(b), R5-PCSCF-CALL over IPsec: the P-CSCF list loses the
- * one in use during a protected call: the call goes on, on its set; the
- * change waits for its end; then the sets go with the transport's rebind
- * and the bootstrap goes to the new P-CSCF with a Security-Client.
+ * The P-CSCF list loses the one in use during a protected call: the call goes
+ * on, on its set; the change waits for its end; then the sets go with the
+ * transport's rebind and the bootstrap goes to the new P-CSCF with a
+ * Security-Client.
  */
 static void test_protected_call_through_pcscf_list_change(void)
 {
@@ -5114,7 +5108,7 @@ static const struct peer_rule k_accept_all[] = {
 };
 
 /* The bootstrap after every set went: plaintext, a Security-Client offered
- * anew (NR-A17), a new Call-ID, no Security-Verify, no response in it. */
+ * anew, a new Call-ID, no Security-Verify, no response in it. */
 static void bootstrap_after(const struct peer_msg *before, const struct peer_msg *sm1,
                             const struct peer_msg *b)
 {
@@ -5133,9 +5127,9 @@ static void bootstrap_after(const struct peer_msg *before, const struct peer_msg
 }
 
 /*
- * De-registration over the set in use (24229a.txt:5648-5649): Expires 0,
- * on cur, a new Security-Client, the Security-Verify of the last
- * authentication; on its 200 every set removed.
+ * De-registration over the set in use (TS 24.229 §5.1.1.6.2): Expires 0, on
+ * cur, a new Security-Client, the Security-Verify of the last authentication;
+ * on its 200 every set removed.
  */
 /* Called under the service's lock at each publish: the sets gone while
  * the state still counts its packets (a wipe; the worker's free publishes
@@ -5216,8 +5210,7 @@ static void test_pdu_loss_wipes_sadb_and_keys(void)
 
 /*
  * A new IP address on the IMS session (the P-CSCF the same): the sets go
- * (bound to the old address), the bootstrap from the new one (IMS-6's S3
- * part).
+ * (bound to the old address), the bootstrap from the new one.
  */
 static void test_new_ip_wipes_and_bootstraps(void)
 {
@@ -5245,8 +5238,7 @@ static void test_new_ip_wipes_and_bootstraps(void)
 
 /*
  * The P-CSCF list without the P-CSCF in use: the sets go with the
- * transport's rebind (D-5(b)), the bootstrap to the new one (IMS-6's S3
- * part).
+ * transport's rebind, the bootstrap to the new one.
  */
 static void test_pcscf_change_wipes_and_bootstraps(void)
 {
@@ -5291,10 +5283,9 @@ static void test_stop_wipes(void)
 }
 
 /*
- * NR5-24, IMS-1's S3 part: a radio loss with the IMS PDU session and its
- * address kept leaves the sets as they are: same SPIs, the outbound
- * sequence numbers continue, the anti-replay windows unchanged, the ESP
- * counters unchanged across the loss.
+ * A radio loss with the IMS PDU session and its address kept leaves the sets
+ * as they are: same SPIs, the outbound sequence numbers continue, the
+ * anti-replay windows unchanged, the ESP counters unchanged across the loss.
  */
 static void test_sa_spi_seq_antireplay_kept_across_radio_loss_same_ip(void)
 {
@@ -5350,10 +5341,10 @@ static void test_sa_spi_seq_antireplay_kept_across_radio_loss_same_ip(void)
 }
 
 /*
- * D-12 / D-5(c): Timer F on a protected flow (the re-authentication's
- * answer, on the temporary set, unanswered) is a dead flow: both sets
- * destroyed (cur and the temporary one), then the bootstrap, plaintext,
- * with a Security-Client offered anew (NR-A17).
+ * Timer F on a protected flow (the re-authentication's answer, on the
+ * temporary set, unanswered) is a dead flow: both sets destroyed (cur and the
+ * temporary one), then the bootstrap, plaintext, with a Security-Client
+ * offered anew.
  */
 static void test_sa_dead_bootstrap_with_security_client(void)
 {
@@ -5381,9 +5372,9 @@ static void test_sa_dead_bootstrap_with_security_client(void)
     assert(test_now_ms() - t0 >= 3000);
     bootstrap_after(&ra.ref, &ra.sm1, &b);
     WAIT_INFO(ra.svc, i.status.n_sets == 0);
-    /* The flow's failure as NR5 counts it, no new level (D-5(c)): one
-     * P-CSCF known, so every known one used at once (N3, c2=1/1); with two,
-     * IMS-8's reference N2 (test_pcscf_restart_bootstrap_with_security_client). */
+    /* The flow's failure as without IPsec, no new level: one P-CSCF known, so every
+     * known one used at once (N3, c2=1/1); with two, as without IPsec, N2
+     * (test_pcscf_restart_bootstrap_with_security_client). */
     assert(ra.svc->reg.flows_failed >= 1 && ri.levels.level == IMS_LEVEL_N3 &&
            ri.levels.c1 == 1 && ri.levels.c2 == 1 && ri.levels.c3 == 0 && ri.levels.c4 == 0);
     assert(peer_esp_plain_requests(&peer) == 0);
@@ -5392,11 +5383,10 @@ static void test_sa_dead_bootstrap_with_security_client(void)
 }
 
 /*
- * NR5-23 / IMS-8's S3 part: P-CSCF A restarted (its sets gone with it)
- * never answers the protected refresh; at its Timer F the sets are
- * destroyed and the bootstrap goes to B, plaintext with a Security-Client
- * (NR-A17), at level N2 (c1=1 c2=1 c3=0 c4=0, IMS-8's reference); no SMS
- * leaves unprotected; B's registration on its own set.
+ * P-CSCF A restarted (its sets gone with it) never answers the protected
+ * refresh; at its Timer F the sets are destroyed and the bootstrap goes to B,
+ * plaintext with a Security-Client, at level N2 (c1=1 c2=1 c3=0 c4=0, as
+ * without IPsec); no SMS leaves unprotected; B's registration on its own set.
  */
 static void test_pcscf_restart_bootstrap_with_security_client(void)
 {
@@ -5460,7 +5450,7 @@ static void test_pcscf_restart_bootstrap_with_security_client(void)
 }
 
 /* A new service (a restart): no set restored, the registration begins
- * with the bootstrap (NR-A9, S3-A2). */
+ * with the bootstrap. */
 static void test_restart_keeps_no_sa(void)
 {
     static struct sip_peer peer, peer2;
@@ -5483,9 +5473,9 @@ static void test_restart_keeps_no_sa(void)
 }
 
 /*
- * IMS-4's S3 part: the binding expired during a radio loss; at the
- * return, the initial registration (new Call-ID) carries a Security-Client
- * (NR-A17); its set still alive, on it (D-5(a), 24229a.txt:5021).
+ * The binding expired during a radio loss; at the return, the initial
+ * registration (new Call-ID) carries a Security-Client; its set still alive,
+ * on it (TS 24.229 §5.1.1.2.1).
  */
 static void test_binding_expired_in_loss_initial_register_with_security_client(void)
 {
@@ -5523,9 +5513,9 @@ static void test_binding_expired_in_loss_initial_register_with_security_client(v
 }
 
 /*
- * IMS-5: the sets' lifetime ends during a radio loss: removed at their
- * expiry, nothing sent meanwhile; at the return, the bootstrap
- * (plaintext, a Security-Client offered anew).
+ * The sets' lifetime ends during a radio loss: removed at their expiry,
+ * nothing sent meanwhile; at the return, the bootstrap (plaintext, a
+ * Security-Client offered anew).
  */
 static void test_sa_expiry_in_loss_bootstraps(void)
 {
@@ -5622,9 +5612,9 @@ static void test_call_ends_on_sa_gone(void)
  * The flow's failures that are not a REGISTER's own Timer F, with
  * ipsec = required: the set in use is kept, and so is an active call on
  * it, as without IPsec (test_call_kept_through_request_loss,
- * test_pcscf_change_with_call_recovery_trigger_first; NR5: only a
- * re-REGISTER's Timer F ends the calls). The next initial REGISTER goes
- * on that set with a fresh offer (24229a.txt:5021).
+ * test_pcscf_change_with_call_recovery_trigger_first; only a re-REGISTER's
+ * Timer F ends the calls). The next initial REGISTER goes on that set with a
+ * fresh offer (TS 24.229 §5.1.1.2.1).
  */
 
 struct pcall {
@@ -5693,8 +5683,8 @@ static void pcall_registers_on_cur(struct pcall *c, struct sip_peer *peer, unsig
     assert(peer_count(peer, "BYE") == 0 && peer_esp_plain_requests(peer) == 0);
 }
 
-/* A MESSAGE's Timer F (24229a.txt:5951-5958): the contact not bound, the
- * set and the call kept. */
+/* A MESSAGE's Timer F (TS 24.229 §5.1.2A.1.6): the contact not bound, the set
+ * and the call kept. */
 static void test_call_kept_on_message_timer_f_protected(void)
 {
     static struct sip_peer peer;
@@ -5722,8 +5712,8 @@ static void test_call_kept_on_message_timer_f_protected(void)
     printf("test_call_kept_on_message_timer_f_protected: ok\n");
 }
 
-/* A protected 503 without Retry-After to a MESSAGE (24229a.txt:
- * 5969-5975): the same. */
+/* A protected 503 without Retry-After to a MESSAGE (TS 24.229 §5.1.2A.1.6):
+ * the same. */
 static void test_call_kept_on_message_503_protected(void)
 {
     static struct sip_peer peer;
@@ -5750,8 +5740,8 @@ static void test_call_kept_on_message_503_protected(void)
     printf("test_call_kept_on_message_503_protected: ok\n");
 }
 
-/* The refresh answered 503 with a Retry-After above Timer F (24229a.txt:
- * 5372-5381: whether the dialogs stop is the UE's choice; kept, as without
+/* The refresh answered 503 with a Retry-After above Timer F (TS 24.229
+ * §5.1.1.4.1: whether the dialogs stop is the UE's choice; kept, as without
  * IPsec). One P-CSCF: nothing before the Retry-After. */
 static void test_call_kept_on_refresh_503_long_retry_after_protected(void)
 {
@@ -5776,9 +5766,9 @@ static void test_call_kept_on_refresh_503_long_retry_after_protected(void)
     printf("test_call_kept_on_refresh_503_long_retry_after_protected: ok\n");
 }
 
-/* The refresh answered 305 (24229a.txt:5351-5358) with no other P-CSCF
- * known: the set and the call kept; the initial REGISTER after the retry
- * delay goes on the set. */
+/* The refresh answered 305 (TS 24.229 §5.1.1.4.1) with no other P-CSCF known:
+ * the set and the call kept; the initial REGISTER after the retry delay goes
+ * on the set. */
 static void test_call_kept_on_refresh_305_protected(void)
 {
     static struct sip_peer peer;
@@ -5802,8 +5792,8 @@ static void test_call_kept_on_refresh_305_protected(void)
     printf("test_call_kept_on_refresh_305_protected: ok\n");
 }
 
-/* The reg-event SUBSCRIBE's Timer F (24229a.txt:5951-5958): the same as
- * the MESSAGE's. */
+/* The reg-event SUBSCRIBE's Timer F (TS 24.229 §5.1.2A.1.6): the same as the
+ * MESSAGE's. */
 static void test_call_kept_on_subscribe_timer_f_protected(void)
 {
     static struct sip_peer peer;
@@ -5828,9 +5818,9 @@ static void test_call_kept_on_subscribe_timer_f_protected(void)
 }
 
 /* Two P-CSCFs: after a MESSAGE's Timer F the initial registration goes to
- * the other one at once (24229a.txt:5958-5960); the transport's rebind to
- * it removes the sets of the first, and the call on them ends then
- * (sa_gone, nothing sent): its protected ports are gone. */
+ * the other one at once (TS 24.229 §5.1.2A.1.6); the transport's rebind to it
+ * removes the sets of the first, and the call on them ends then (sa_gone,
+ * nothing sent): its protected ports are gone. */
 static void test_call_ends_at_pcscf_switch_after_message_timer_f_protected(void)
 {
     static struct sip_peer peer;
@@ -6702,7 +6692,7 @@ static void test_status_and_event_key_free(void)
 
 
 /* ------------------------------------------------------------------------ */
-/* the inner capture (A23)                                                   */
+/* the inner capture                                                   */
 /* ------------------------------------------------------------------------ */
 
 struct pcap_rec { size_t len; uint8_t b[2048]; };
@@ -6835,8 +6825,8 @@ static void assert_all_plain_udp(const struct pcap_rec *r, int n)
 /*
  * The SIP in clear on both sides of ESP: the MESSAGE as it enters ESP,
  * with the ports the set sends it from and to (port_uc -> port_ps,
- * 33203.txt:1357), and its answer as ESP releases it, with the ports of
- * the SA it came on; every record plain UDP.
+ * TS 33.203 §7.1), and its answer as ESP releases it, with the ports of the SA
+ * it came on; every record plain UDP.
  */
 static void test_inner_pcap_plain_sip_both_directions(void)
 {
@@ -7036,7 +7026,7 @@ static void test_main_pcap_still_esp(void)
 
 
 /* ------------------------------------------------------------------------ */
-/* the Wireshark export (A24, S3-A3)                                         */
+/* the Wireshark export                                         */
 /* ------------------------------------------------------------------------ */
 
 /* One esp_sa line split at its quoted fields; the number of fields. */
@@ -7082,7 +7072,7 @@ static int export_lines(const char *buf, size_t len, const char *line[8], size_t
 /*
  * The export of a set a registration made: four lines, one per SA, its
  * SPI, its direction's addresses (the UE's and the P-CSCF's), and its key
- * (A22's exception): CK_ESP then the SA's own salt (aes-gcm-us, RFC 4106
+ * (this export only): CK_ESP then the SA's own salt (aes-gcm-us, RFC 4106
  * §8.1), no authentication key; the values the P-CSCF's side derived.
  */
 static void test_export_lines_match_sa(void)
@@ -7145,7 +7135,7 @@ static void test_export_lines_match_sa(void)
  * Never the USIM's permanent key K, nor OPc, raw or as hex; IK absent
  * too (aes-gcm-us has no integrity key). CK does appear, once per line:
  * it is the ESP encryption key itself (CK_ESP = CK_IM, TS 33.203 Annex I,
- * 33203.txt:1884), the key the export exists to give.
+ * annex I), the key the export exists to give.
  */
 static void test_export_never_has_usim_key(void)
 {
@@ -7186,7 +7176,7 @@ static void test_export_never_has_usim_key(void)
 }
 
 /* TRACE on every domain and the crypto diagnostic on (the export's own
- * condition): what the export call logs holds none of its keys (the A22
+ * condition): what the export call logs holds none of its keys (the diagnostic
  * lines of the install, before it, do, by design). */
 static void test_export_reply_not_logged(void)
 {

@@ -678,7 +678,7 @@ class Streaming(CliTest):
         self.assertIn("voice answer 5", srv.requests)
 
     def test_shell_legacy_grammar_script(self):
-        """Task 1's shell script: the same lines as vlte-voice's golden."""
+        """The shell script: the same lines as vlte-voice's golden."""
         dialing = {"id": 1, "state": "dialing", "direction": "mo", "number": NUM}
         active = dict(dialing, state="active")
         srv = self.server("ue1", {
@@ -842,7 +842,7 @@ EXPORT_CMD = "ims ipsec export wireshark"
 
 
 class Export(CliTest):
-    """vlte ims ipsec export --wireshark FILE (S3-32, S3-A3)."""
+    """vlte ims ipsec export --wireshark FILE."""
 
     def setUp(self):
         CliTest.setUp(self)

@@ -129,7 +129,7 @@ static void test_decide(void)
     /* The same while the session is being established or released: the
      * second context is refused, not relabelled: MAX_ACTIVATED_CONTEXTS is the
      * text's answer when the maximum of IP data streams is active
-     * (mbim10-errata1.txt:6043); one stream, another DNN is our reading. */
+     * (MBIM 1.0 errata 1, 10.5.12.1); one stream, another DNN is our reading. */
     r.access_string[0] = '\0';
     strcpy(r.access_string, "other");
     base_state(&st, MODEM_DATA_ACTIVATING);
@@ -471,10 +471,10 @@ static void test_connect_waits_for_the_user_path(void)
 
 /*
  * Transactions of one SessionId: a second Set for the SessionId a Set is
- * still processing fails BUSY and the original goes on (errata 10.5.12,
- * mbim10-errata1.txt:6072-6074); another SessionId is a different context and
- * meets the rules of one data session (MAX_ACTIVATED_CONTEXTS for an
- * activation, nothing of ours to deactivate).
+ * still processing fails BUSY and the original goes on (MBIM 1.0 errata 1,
+ * 10.5.12.1); another SessionId is a different context and meets the rules of
+ * one data session (MAX_ACTIVATED_CONTEXTS for an activation, nothing of ours
+ * to deactivate).
  */
 static void test_second_set_for_a_session_is_busy(void)
 {
@@ -510,7 +510,7 @@ static void test_second_set_for_a_session_is_busy(void)
 /*
  * A Set's COMMAND_DONE never carries Activating or Deactivating: the
  * functions use the transient states only for Queries and events
- * (mbim10-errata1.txt:6064-6067). A failure at the deadline says what the
+ * (MBIM 1.0 errata 1, 10.5.12.1). A failure at the deadline says what the
  * session is not yet: not Activated, for an Activate; still Activated, for a
  * Deactivate.
  */

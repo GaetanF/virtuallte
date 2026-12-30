@@ -206,8 +206,8 @@ static void tree_new(struct tree *t)
     mkdir_shared(t->reg);
     mkdir_shared(t->locks);
     if (geteuid() == 0) {
-        /* Root mode never creates a state directory (review M-5): the
-         * instance's daemon does; here, root's own (0700). */
+        /* Root mode never creates a state directory: the instance's daemon does; here,
+         * root's own (0700). */
         if (mkdir(t->sd, 0700) != 0 || mkdir(t->sd2, 0700) != 0)
             abort();
     }
@@ -668,8 +668,7 @@ static char *snap_tree(const struct tree *t)
     snap_dir(&s, t->locks, "locks");
     snap_dir(&s, t->sd, "sd1");
     snap_dir(&s, t->sd2, "sd2");
-    /* sd3: the third instance directory some tests aim refused verbs at
-     * (review M-7). */
+    /* sd3: the third instance directory some tests aim refused verbs at. */
     char sd3[PATH_MAX];
     PATHF(sd3, "%s/sd3", t->root);
     snap_dir(&s, sd3, "sd3");
@@ -912,7 +911,7 @@ static void test_state_registry_missing_with_states_refuses_all(void)
     capture_start(&t);
     CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
     const char *out = capture_end();
-    /* Case 3 (amendment 2026-12-14): rebuilt from the valid entries. */
+    /* Rebuilt from the valid entries. */
     CHECK(strstr(out, "vlte usim recover --rebuild-registry") != NULL);
     CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
     CHECK_EQ(prov(&t.p2, IMSI2, ID2, USIM_PROV_MIGRATE, sqn, "hss"), USIM_ST_REGISTRY);
@@ -978,7 +977,7 @@ static void test_state_registry_corrupt_refuses_all(void)
     tree_free(&u);
 
     /* registry.meta invalid and no USIM state at all: nothing proves this
-     * USIM's status (case 5). */
+     * USIM's status. */
     struct tree v;
     tree_new(&v);
     tree_host(&v);
@@ -990,8 +989,8 @@ static void test_state_registry_corrupt_refuses_all(void)
     capture_start(&v);
     CHECK_EQ(usim_state_open(&st, &v.p, IMSI1, ID1), USIM_ST_REGISTRY);
     out = capture_end();
-    /* Review I-3: reprovision is refused while registry.meta is invalid;
-     * the rebuild first, then reprovision. */
+    /* Reprovision is refused while registry.meta is invalid; the rebuild first,
+     * then reprovision. */
     const char *rb = strstr(out, "vlte usim recover --rebuild-registry");
     CHECK(rb && strstr(rb, "then vlte usim reprovision --new-secrets"));
     tree_free(&v);
@@ -1088,7 +1087,7 @@ static void test_reprovision_requires_changed_identity(void)
         usim_state_get_info(st, &info);
         CHECK_EQ(info.origin, USIM_ORIGIN_REPROVISIONED);
         CHECK_EQ(info.n_rand, 0);
-        /* A new array, seeded from the lease (adversarial review A-I2):
+        /* A new array, seeded from the lease:
          * never lowered; the network resyncs by AUTS. */
         CHECK_EQ(chk(st, 2, 1, 4), USIM_CHAL_SYNC_FAILURE);
         CHECK_EQ(chk(st, 2, USIM_LEASE_STEP + 1, 4), USIM_CHAL_FRESH);
@@ -1141,9 +1140,9 @@ static void test_recover_extends_lease_beyond_jump(void)
     usim_test_reset();
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
     CHECK_EQ(lease_of(&t, IMSI1), b + USIM_LEASE_STEP);
-    /* The state first, then the lease (fix round 4, as transfer): the
-     * slots are at the old lease, so a stop in between leaves a state the
-     * open finds at its lease and extends before any AKA. */
+    /* The state first, then the lease (as transfer): the slots are at the old
+     * lease, so a stop in between leaves a state the open finds at its lease
+     * and extends before any AKA. */
     CHECK(trace_index(UT_STATE_DIR_SYNC) < trace_index(UT_ENTRY_TMP));
     st = open_ok(&t.p, IMSI1, ID1);
     if (st) {
@@ -1155,10 +1154,9 @@ static void test_recover_extends_lease_beyond_jump(void)
     tree_free(&t);
 }
 
-/* Name kept from the plan. Superseded 2026-12-14 (owner ruling 2, plan
- * amendment): no source restores a lost lease, so without a valid entry
- * recover is refused, an operator SQN_MS included, and nothing changes;
- * the way back is reprovision --new-secrets. */
+/* No source restores a lost lease, so without a valid entry recover is
+ * refused, an operator SQN_MS included, and nothing changes; the way back is
+ * reprovision --new-secrets. */
 static void test_recover_registry_lost_needs_a_source(void)
 {
     struct tree t;
@@ -1199,8 +1197,7 @@ static void test_recover_registry_lost_needs_a_source(void)
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_REGISTRY);
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_RECOVER, sqn, NULL), USIM_ST_REGISTRY);
     CHECK_TREE_SAME(&t, before);
-    /* registry.meta knows IMSI1 (review I-2): case 4, never "never
-     * provisioned". */
+    /* registry.meta knows IMSI1: its entry is lost, never "never provisioned". */
     capture_start(&t);
     CHECK_EQ(usim_state_open(&st, &t.p, IMSI1, ID1), USIM_ST_REGISTRY);
     out = capture_end();
@@ -1470,9 +1467,9 @@ static void test_entry_create_atomic_link(void)
     char e2[PATH_MAX];
     entry_path(e2, &t, IMSI2);
     CHECK(!file_exists(e2));
-    /* registry.meta recorded IMSI2 before its entry (review I-2): nothing
-     * tells this crash from an entry lost after use, so the old secrets
-     * stay refused (case 4); the root statement of reprovision passes. */
+    /* registry.meta recorded IMSI2 before its entry: nothing tells this crash from
+     * an entry lost after use, so the old secrets stay refused; the root
+     * statement of reprovision passes. */
     CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_REGISTRY);
     CHECK_EQ(prov(&t.p2, IMSI2, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
              USIM_ST_OK);
@@ -1546,7 +1543,7 @@ static void test_registry_tmp_left_over_removed(void)
     tree_free(&t);
 }
 
-/* ---------------------------------------------------- qualification list */
+/* ------------------------------------------------------ file validity */
 
 static void test_two_instances_same_usim_second_refused(void)
 {
@@ -1635,9 +1632,9 @@ static int child_prov(void *arg)
     return (int)usim_state_provision(&a->p, a->imsi, a->id, &pr);
 }
 
-/* The provisioning of uid's instance: provision --new-usim is root's
- * (review I-2), so root runs it into the instance's own directory (root
- * mode: the instance's uid owns what it writes); recover runs as uid. */
+/* The provisioning of uid's instance: provision --new-usim is root's, so root
+ * runs it into the instance's own directory (root mode: the instance's uid
+ * owns what it writes); recover runs as uid. */
 static int prov_for(uid_t uid, bool member, struct as_args *a)
 {
     if (a->how != USIM_PROV_NEW_DECLARED)
@@ -2123,8 +2120,8 @@ static void check_no_answer(struct usim_state *st, uint32_t r, uint64_t seq)
 }
 
 /* The replacement detected by the lease write of a challenge beyond the
- * lease: fail closed, no AKA answer at all until restart (design :1148),
- * not even the AUTS of a replayed old challenge. */
+ * lease: fail closed, no AKA answer at all until restart, not even the AUTS of
+ * a replayed old challenge. */
 static void test_lock_replaced_at_lease_no_verdict(void)
 {
     struct tree t;
@@ -2513,9 +2510,8 @@ static void test_state_dir_created_0700_and_open_dir_refused(void)
     tree_free(&t);
 }
 
-/* Review M-5: root mode never creates an instance's state directory (it
- * would be root's): every root verb into a missing one is refused, and
- * nothing is created. */
+/* Root mode never creates an instance's state directory (it would be root's):
+ * every root verb into a missing one is refused, and nothing is created. */
 static void test_root_never_creates_state_dir(void)
 {
     if (!need_root())
@@ -2908,8 +2904,7 @@ static void test_accept_write_failure_returns_io(void)
 
 /* Name kept from the plan. With the entry valid, recover starts from
  * max(B, the state's highest SEQ_MS when it is readable and this USIM's);
- * an operator SQN_MS is not a source (owner ruling 2026-12-14) and changes
- * nothing. */
+ * an operator SQN_MS is not a source and changes nothing. */
 static void test_recover_with_sqn_ms_takes_max_with_lease(void)
 {
     struct tree t;
@@ -3196,8 +3191,8 @@ static void test_entry_squatting_is_foreign_owner_not_modification(void)
     CHECK_EQ(usim_registry_evict(&a.p, IMSI1, IDX), USIM_ST_REGISTERED);
     CHECK_EQ(usim_registry_evict(&a.p, IMSI1, ID1), USIM_ST_OK);
     CHECK(!file_exists(ep));
-    /* The lease is unknown (owner ruling 2026-12-14): recover is refused
-     * and changes nothing; the way back is reprovision --new-secrets. */
+    /* The lease is unknown: recover is refused and changes nothing; the way back
+     * is reprovision --new-secrets. */
     CHECK_EQ(prov_for(TUID_A, true, &a), USIM_ST_REGISTRY);   /* recover */
     CHECK(!file_exists(ep));
     na = read_file(sp, after, sizeof(after));
@@ -3373,7 +3368,7 @@ static void test_accept_record_before_write(void)
     tree_free(&t);
 }
 
-/* ------------------------------------------------ fix round 2026-12-14 */
+/* ------------------------------------------------ owners, links, locks */
 
 /* Runs fn(arg) in a child under alarm(10): a hang is 128 + SIGALRM. */
 static int run_guarded(int (*fn)(void *), void *arg)
@@ -3587,8 +3582,8 @@ static void test_transfer_root_checks_owner_and_links(void)
     char lp[PATH_MAX], alias[PATH_MAX];
     lock_path(lp, &t, IMSI1);
     PATHF(alias, "%s/lock-alias", t.root);
-    /* Root provisioned it (review I-2), so root made lock-<h>; the old
-     * owner's here, as when its daemon made it first. */
+    /* Root provisioned it, so root made lock-<h>; the old owner's here, as when
+     * its daemon made it first. */
     CHECK_EQ(chown(lp, TUID_A, (gid_t)-1), 0);
     CHECK_EQ(link(lp, alias), 0);
     CHECK_EQ(usim_registry_transfer(&a.p, IMSI1, ID1, TUID_B), USIM_ST_PERM);
@@ -3729,8 +3724,8 @@ static int child_lab_zero_crash(void *arg)
 static void test_release_then_crash_needs_new_secrets(void)
 {
     /* A crash after the release, before the entry: no entry, so no AKA.
-     * registry.meta knows the hash without an entry: case 4 (review I-2,
-     * controller ruling), so neither zero path runs again; reprovision
+     * registry.meta knows the hash without an entry: a USIM once
+     * provisioned here, so neither zero path runs again; reprovision
      * --new-secrets does (test_reprovision_after_interrupted_release_completes). */
     struct tree t;
     tree_blocked(&t);
@@ -4166,7 +4161,7 @@ static void test_evict_root_orphan_lock_and_matching_identity(void)
     tree_free(&t);
 }
 
-/* ------------------------------------- S3-5e: amendment 2026-12-14 cases */
+/* ------------------------------------- lost or invalid files */
 
 static void meta_file(char *out, const struct tree *t)
 {
@@ -4212,12 +4207,11 @@ static enum usim_st_err rebuild2(const struct tree *t, struct usim_rebuild_repor
 static void unlink_state(const char *sd, const char *imsi);
 static void unlink_entry(const struct tree *t, const char *imsi);
 
-/* Re-review R-I1 (its X1, inverted): a USIM migrated from SEQ 500 and
- * authenticated at SEQ 1000 before migration is done, whose entry and
- * state are both lost, is case 4. A migrate from the same old SQN file is
- * refused, writes nothing, and SEQ 1000 is never fresh again; the only exit
- * is reprovision --new-secrets. */
-static void test_migrated_entry_lost_is_case_4(void)
+/* A USIM migrated from SEQ 500 and authenticated at SEQ 1000 before migration
+ * is done, whose entry and state are both lost, needs new secrets. A migrate
+ * from the same old SQN file is refused, writes nothing, and SEQ 1000 is never
+ * fresh again; the only exit is reprovision --new-secrets. */
+static void test_migrated_entry_lost_needs_new_secrets(void)
 {
     struct tree t;
     tree_new(&t);
@@ -4257,9 +4251,9 @@ static void test_migrated_entry_lost_is_case_4(void)
     tree_free(&t);
 }
 
-/* Re-review R-M6: the check pass gives the refusal provisioning would give,
- * from the durable state, and writes nothing, the OK case included (no
- * entry, no state, no record in registry.meta). */
+/* The check pass gives the refusal provisioning would give, from the durable
+ * state, and writes nothing, the OK case included (no entry, no state, no
+ * record in registry.meta). */
 static void test_provision_check_writes_nothing(void)
 {
     struct tree t;
@@ -4301,10 +4295,10 @@ static void test_provision_check_writes_nothing(void)
     tree_free(&t);
 }
 
-/* Re-review R-M5: a migrate commit excluding IMSI2 lands while a root
- * provision --new-usim of IMSI2 has read registry.meta and not yet locked
- * it. The provisioning reads the fate again under the registry lock: it is
- * refused (blocked), nothing is written, and the exclusion stays. */
+/* A migrate commit excluding IMSI2 lands while a root provision --new-usim of
+ * IMSI2 has read registry.meta and not yet locked it. The provisioning reads
+ * the fate again under the registry lock: it is refused (blocked), nothing is
+ * written, and the exclusion stays. */
 struct race_commit { const struct tree *t; enum usim_st_err r; bool ran; };
 
 static void hook_commit_exclude(int op, void *arg)
@@ -4343,9 +4337,8 @@ static void test_provision_reads_the_fate_under_the_registry_lock(void)
     tree_free(&t);
 }
 
-/* Re-review R-M8: a failure to record the USIM in registry.meta is
- * diagnosed (it returned without a line), and names what to check and the
- * exit if the record landed. */
+/* A failure to record the USIM in registry.meta is diagnosed (it returned
+ * without a line), and names what to check and the exit if the record landed. */
 static void test_record_failure_is_diagnosed(void)
 {
     struct tree t;
@@ -4519,7 +4512,7 @@ static void test_rebuild_then_migrate_refused(void)
 static void test_rebuild_unknown_status_new_usim_refused(void)
 {
     /* IMSI3 has no entry: a rebuilt registry cannot tell a new USIM from
-     * one excluded, blocked or migrated before the loss (case 5). */
+     * one excluded, blocked or migrated before the loss. */
     struct tree t;
     tree_two(&t);
     meta_remove(&t);
@@ -4581,8 +4574,8 @@ static void test_previously_excluded_not_reprovisionable_after_rebuild(void)
 
 static void test_previously_blocked_not_reprovisionable_after_rebuild(void)
 {
-    /* IMSI2's entry lost (its lease unknown: blocked, case 4) together with
-     * registry.meta: the old secrets stay refused; only new ones pass. */
+    /* IMSI2's entry lost (its lease unknown: blocked) together with registry.meta:
+     * the old secrets stay refused; only new ones pass. */
     struct tree t;
     tree_two(&t);
     unlink_entry(&t, IMSI2);
@@ -4612,8 +4605,8 @@ static void test_previously_blocked_not_reprovisionable_after_rebuild(void)
 
 static void test_rebuild_meta_and_some_states_lost(void)
 {
-    /* IMSI1: state lost, entry valid -> case 2 (recover). IMSI2: entry and
-     * state lost -> case 4 (new secrets only). */
+    /* IMSI1: state lost, entry valid -> recover. IMSI2: entry and state lost ->
+     * new secrets only. */
     struct tree t;
     tree_two(&t);
     unlink_state(t.sd, IMSI1);
@@ -4680,8 +4673,7 @@ static void test_recover_lease_unknown_refused_needs_new_secrets(void)
 static void test_recover_sqn_ms_hex_not_a_source(void)
 {
     /* An operator SQN_MS far above the lease: the slots follow the lease
-     * only, the value is never taken (a mutant taking it is caught by the
-     * slots and by the lease). */
+     * only, the value is never taken: both the slots and the lease are checked. */
     struct tree t;
     tree_two(&t);
     uint64_t b = lease_of(&t, IMSI1);
@@ -4779,8 +4771,8 @@ static void test_rebuild_write_or_sync_failure_refused_no_partial(void)
         if (steps[i] == UT_META_DIR_SYNC) {
             /* Renamed, then the directory sync failed: the new file is in
              * place (rename is atomic), rebuilt with migration done; the
-             * refusal says so (review M-7), and a retry is refused as
-             * sound, nothing written. */
+             * refusal says so, and a retry is refused as sound, nothing
+             * written. */
             struct usim_meta m;
             CHECK_EQ(meta_of(&t, &m), USIM_ST_OK);
             CHECK(m.rebuilt && m.migration_done);
@@ -4826,14 +4818,14 @@ static void test_recover_provision_aka_concurrent_serialised(void)
     tree_free(&t);
 }
 
-/* Review M-7: a real race through the registry lock. Processes released
- * together by one pipe write: (A) six USIMs provisioned at once (two more
- * processes contend for the first one): every USIM is recorded in
- * registry.meta, none lost by a concurrent update, one entry each; (B)
- * registry.meta lost, then three rebuilds, three recovers of a USIM whose
- * state is gone and two --new-usim of an unconfigured USIM at once: one
- * rebuild writes, the others find it sound or wait; the --new-usim never
- * succeeds; the result is a sound rebuilt registry with every USIM proven. */
+/* A real race through the registry lock. Processes released together by one
+ * pipe write: (A) six USIMs provisioned at once (two more processes contend
+ * for the first one): every USIM is recorded in registry.meta, none lost by a
+ * concurrent update, one entry each; (B) registry.meta lost, then three
+ * rebuilds, three recovers of a USIM whose state is gone and two --new-usim of
+ * an unconfigured USIM at once: one rebuild writes, the others find it sound
+ * or wait; the --new-usim never succeeds; the result is a sound rebuilt
+ * registry with every USIM proven. */
 #define RACE_N 6
 struct race_usim {
     char imsi[16];
@@ -5039,12 +5031,10 @@ static void test_rebuild_lost_akav2_marks_unknown_no_downgrade(void)
     tree_free(&t);
 }
 
-/* Review M-7: there is no aka_policy on this branch; what exists is the
- * learned AKAv2 preference, in the USIM state. A rebuild and a recover of
- * a readable state keep it (no downgrade, no akav2_unknown), and neither
- * writes outside registry.meta, the entries and the state directories: an
- * instance configuration beside them is untouched (same inode, size, mtime
- * and bytes). */
+/* The learned AKAv2 preference is in the USIM state. A rebuild and a recover of
+ * a readable state keep it (no downgrade, no akav2_unknown), and neither writes
+ * outside registry.meta, the entries and the state directories: an instance
+ * configuration beside them is untouched (same inode, size, mtime and bytes). */
 static void test_rebuild_recover_keep_learned_akav2_touch_no_config(void)
 {
     struct tree t;
@@ -5076,12 +5066,12 @@ static void test_rebuild_recover_keep_learned_akav2_touch_no_config(void)
     tree_free(&t);
 }
 
-/* Review I-2: provision --new-usim records the USIM in registry.meta,
- * durably, before its entry; the entry and the state lost afterwards on an
- * intact registry, the USIM is case 4: the old secrets stay refused (its
- * accepted SEQ 300 would be fresh again from SEQ 0), only reprovision
- * --new-secrets passes, and not while a state still holds the identity. */
-static void test_new_usim_entry_lost_is_case_4(void)
+/* provision --new-usim records the USIM in registry.meta, durably, before its
+ * entry; the entry and the state lost afterwards on an intact registry, its
+ * entry is lost: the old secrets stay refused (its accepted SEQ 300 would be
+ * fresh again from SEQ 0), only reprovision --new-secrets passes, and not
+ * while a state still holds the identity. */
+static void test_new_usim_entry_lost_needs_new_secrets(void)
 {
     struct tree t;
     tree_two(&t);
@@ -5140,9 +5130,8 @@ static void test_reprovision_without_entry_records_statement(void)
     unlink_entry(&t, IMSI1);
     unlink_state(t.sd, IMSI1);
     /* Entry and state gone, registry intact: registry.meta knows IMSI1
-     * (provision --new-usim recorded it, review I-2), so this is case 4,
-     * and reprovision --new-secrets is its exit (inverted from the S3-5e
-     * round, where it was refused as never provisioned). */
+     * (provision --new-usim recorded it), so its entry is lost, and
+     * reprovision --new-secrets is its exit. */
     CHECK_EQ(prov(&t.p, IMSI1, IDX, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL),
              USIM_ST_OK);
     struct usim_entry e0;
@@ -5253,7 +5242,7 @@ static void test_error_never_names_the_refused_verb(void)
 static void test_usim_evict_then_recover_refused_needs_new_secrets(void)
 {
     /* A squatted entry of another identity, evicted: the USIM's lease is
-     * unknown (case 4), recover stays refused, new secrets pass. */
+     * unknown, recover stays refused, new secrets pass. */
     struct tree t;
     tree_two(&t);
     set_entry_id(&t, IMSI1, ID3);       /* the entry now names another USIM */
@@ -5268,9 +5257,9 @@ static void test_usim_evict_then_recover_refused_needs_new_secrets(void)
     tree_free(&t);
 }
 
-/* Review I-1 (the review's E8, module side): a USIM provisioned before
- * the migration holds an entry; excluding it is refused, so it is never
- * blocked with an entry, and a rebuild never lifts a block. */
+/* A USIM provisioned before the migration holds an entry; excluding it is
+ * refused, so it is never blocked with an entry, and a rebuild never lifts a
+ * block. */
 static void test_excluding_a_provisioned_usim_refused(void)
 {
     struct tree t;
@@ -5310,10 +5299,9 @@ static void test_excluding_a_provisioned_usim_refused(void)
     tree_free(&t);
 }
 
-/* Review M-1: no registry.meta and no entry is a host never set up: the
- * rebuild is refused and names setup-host, unless a configured USIM still
- * has its state file (then the registry was lost: rebuilt, every status
- * unknown). */
+/* No registry.meta and no entry is a host never set up: the rebuild is refused
+ * and names setup-host, unless a configured USIM still has its state file
+ * (then the registry was lost: rebuilt, every status unknown). */
 static void test_rebuild_never_set_up_host_refused(void)
 {
     struct tree t;
@@ -5342,9 +5330,9 @@ static void test_rebuild_never_set_up_host_refused(void)
     tree_free(&t);
 }
 
-/* Review M-2: an entry whose state directory is gone is still a valid
- * entry (its lease is the bound): the rebuild proves it, and recover, which
- * accepts it, agrees with the report. */
+/* An entry whose state directory is gone is still a valid entry (its lease is
+ * the bound): the rebuild proves it, and recover, which accepts it, agrees
+ * with the report. */
 static void test_rebuild_proves_entry_whose_state_dir_is_gone(void)
 {
     struct tree t;
@@ -5367,10 +5355,9 @@ static void test_rebuild_proves_entry_whose_state_dir_is_gone(void)
     tree_free(&t);
 }
 
-/* Review I-3: for every diagnosis these tests can reach, the commands it
- * names are parsed from its text, and none of them is refused in that
- * state: run in the order given ("then"), each alternative ("or") from
- * the same state. */
+/* For every diagnosis these tests can reach, the commands it names are parsed
+ * from its text, and none of them is refused in that state: run in the order
+ * given ("then"), each alternative ("or") from the same state. */
 enum dx_cmd { DX_SETUP, DX_REBUILD, DX_REPROV, DX_RECOVER, DX_NEWUSIM, DX_LABZERO,
               DX_MIGRATE, DX_EVICT, DX_TRANSFER, DX__N };
 
@@ -5689,7 +5676,7 @@ static void test_root_verbs_chown_to_instance_uid(void)
     tree_free(&t);
 }
 
-/* --------------------------- fix round 3 (S3-5e adversarial review, A-*) */
+/* --------------------------- no sequence of verbs replays an SQN */
 
 /* One AKA at seq on the USIM state at p: its accept result, or the open's
  * refusal. */
@@ -5736,11 +5723,11 @@ static void check_seeded(const struct usim_paths *p, const char *imsi, const uin
     usim_state_close(st);
 }
 
-/* Adversarial review A-I1 (its T1, inverted): the instance moves to sd2
- * (transfer, then recover there: lost), authenticates at SEQ 70000, moves
- * back to sd1, which still holds the state it left. The transfer back
- * seeds that state as recover does (every slot max(slot, B), lease
- * B + 2^16, AKAv2 unknown): SEQ 70000 is never fresh again. */
+/* The instance moves to sd2 (transfer, then recover there: lost),
+ * authenticates at SEQ 70000, moves back to sd1, which still holds the state
+ * it left. The transfer back seeds that state as recover does (every slot
+ * max(slot, B), lease B + 2^16, AKAv2 unknown): SEQ 70000 is never fresh
+ * again. */
 static void test_transfer_back_never_replays(void)
 {
     struct tree t;
@@ -5767,9 +5754,8 @@ static void test_transfer_back_never_replays(void)
     tree_free(&t);
 }
 
-/* A-I1 (its T1b, inverted): two instances configured with the same USIM
- * (sd1, sd2) started in turn, each moved refusal resolved by the verbs its
- * hint names, recover first. */
+/* Two instances configured with the same USIM (sd1, sd2) started in turn, each
+ * moved refusal resolved by the verbs its hint names, recover first. */
 static void test_two_instances_same_usim_never_replay(void)
 {
     struct tree t;
@@ -5799,7 +5785,7 @@ static void test_two_instances_same_usim_never_replay(void)
     tree_free(&t);
 }
 
-/* A-I1: a step of the transfer back fails (each durable step in turn):
+/* A step of the transfer back fails (each durable step in turn):
  * SEQ 70000 is never fresh, whatever is left; a retry completes. */
 static void test_transfer_back_failure_at_each_step_never_replays(void)
 {
@@ -5841,10 +5827,10 @@ static void test_transfer_back_failure_at_each_step_never_replays(void)
     }
 }
 
-/* A-I1: what transfer leaves as it is: an unreadable state, or another
- * USIM's, is not adopted (the instance's open refuses it, recover
- * follows); a bound with no SEQ left above it is refused before any change,
- * and the lease never passes 2^43. */
+/* What transfer leaves as it is: an unreadable state, or another USIM's, is
+ * not adopted (the instance's open refuses it, recover follows); a bound with
+ * no SEQ left above it is refused before any change, and the lease never
+ * passes 2^43. */
 static void test_transfer_adopts_only_this_usims_state_and_respects_2_43(void)
 {
     struct tree t;
@@ -5900,10 +5886,9 @@ static void test_transfer_adopts_only_this_usims_state_and_respects_2_43(void)
     tree_free(&t);
 }
 
-/* Adversarial review A-I2 (its R1, inverted): reprovision A -> X (a K
- * typo, following the identity refusal) -> A (the typo fixed, the same
- * exit). With a valid entry a reprovision never lowers the array: it seeds
- * from the lease as recover does, the network resyncs by AUTS. */
+/* Reprovision A -> X (a K typo, following the identity refusal) -> A (the typo
+ * fixed, the same exit). With a valid entry a reprovision never lowers the
+ * array: it seeds from the lease as recover does, the network resyncs by AUTS. */
 static void test_reprovision_aba_never_replays(void)
 {
     struct tree t;
@@ -5928,11 +5913,10 @@ static void test_reprovision_aba_never_replays(void)
     tree_free(&t);
 }
 
-/* A-I2: the array is never lowered by a reprovision with an entry: a state
- * above the lease (restored entry) keeps its highest slot; only case 4 (no
- * entry, lease unknown) starts from 0, and it marks AKAv2 unknown too
- * (A-M3). */
-static void test_reprovision_seeds_from_lease_only_case_4_from_zero(void)
+/* The array is never lowered by a reprovision with an entry: a state above the
+ * lease (restored entry) keeps its highest slot; only a lost entry (lease
+ * unknown) starts from 0, and it marks AKAv2 unknown too. */
+static void test_reprovision_seeds_from_lease_only_lost_entry_from_zero(void)
 {
     struct tree t;
     tree_new(&t);
@@ -5963,13 +5947,12 @@ static void test_reprovision_seeds_from_lease_only_case_4_from_zero(void)
 
 static void id_of(unsigned n, uint8_t id[16]);
 
-/* A-I2, exhaustion as elsewhere: a reprovision with an entry whose bound
- * leaves no SEQ is refused, nothing changed, and names the exit that is
- * not refused there (evict the old identity's entry, then reprovision:
- * case 4). Close to the bound, the lease saturates at 2^43. Fix round 5
- * (A2-I1): that exit taken with the old secrets ID1 (retired with their
- * lease) never brings SEQ 1 back; taken with genuinely new secrets, they
- * start from 0 (fix round 6: the state they find is of an identity whose
+/* Exhaustion as elsewhere: a reprovision with an entry whose bound leaves no
+ * SEQ is refused, nothing changed, and names the exit that is not refused
+ * there (evict the old identity's entry, then reprovision). Close to the
+ * bound, the lease saturates at 2^43. That exit taken with the old secrets ID1
+ * (retired with their lease) never brings SEQ 1 back; taken with genuinely new
+ * secrets, they start from 0 (the state they find is of an identity whose
  * lease evict recorded). */
 static void test_reprovision_exhausted_names_evict_then_reprovision(void)
 {
@@ -5989,14 +5972,14 @@ static void test_reprovision_exhausted_names_evict_then_reprovision(void)
     const char *ev = strstr(out, "vlte usim evict"), *rp = strstr(out, "first, then retry");
     CHECK(ev != NULL && rp != NULL && ev < rp);
     /* The path it names: evict (the entry is the old identity's), then
-     * reprovision, case 4. With the old secrets ID1: seeded from their
-     * recorded lease, SEQ 1 stays refused. */
+     * reprovision. With the old secrets ID1: seeded from their recorded lease,
+     * SEQ 1 stays refused. */
     CHECK_EQ(usim_registry_evict(&t.p, IMSI1, ID1), USIM_ST_OK);
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
     CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 1, 0), USIM_ST_BASE);
     CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, USIM_SEQ_LIMIT - 5, 0), USIM_ST_OK);
     /* With genuinely new secrets: evict recorded ID1's lease, so they do
-     * not inherit its state (fix round 6): from 0. */
+     * not inherit its state: from 0. */
     uint8_t k3[16];
     id_of(3, k3);
     CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k3), USIM_ST_OK);
@@ -6019,10 +6002,9 @@ static void test_reprovision_exhausted_names_evict_then_reprovision(void)
     tree_free(&t);
 }
 
-/* Adversarial review A-M1: the module's migrate commit never excludes a
- * hash registry.meta already records as known or migrated (its entry lost:
- * case 4); blocked, lab-zero would release it from SEQ 0. Refused before
- * any write, migration not done. */
+/* The module's migrate commit never excludes a hash registry.meta already
+ * records as known or migrated (its entry lost); blocked, lab-zero would
+ * release it from SEQ 0. Refused before any write, migration not done. */
 static void test_migrate_commit_never_excludes_known_or_migrated(void)
 {
     struct tree t;
@@ -6068,9 +6050,8 @@ static void test_migrate_commit_never_excludes_known_or_migrated(void)
     tree_free(&t);
 }
 
-/* Adversarial review A-M2: evict refuses until registry.meta is sound
- * (missing or invalid), names the rebuild and changes nothing; after the
- * rebuild it runs. */
+/* evict refuses until registry.meta is sound (missing or invalid), names the
+ * rebuild and changes nothing; after the rebuild it runs. */
 static void test_evict_refused_until_meta_sound(void)
 {
     struct tree t;
@@ -6105,7 +6086,7 @@ static void test_evict_refused_until_meta_sound(void)
     tree_free(&t);
 }
 
-/* ------------------------------ fix round 4 (recover: order and AKAv2) */
+/* ------------------------------ recover: order and AKAv2 */
 
 /* Every durable step of a recover with a valid entry (an update: no link). */
 static const int recover_ops[] = { UT_STATE_TMP, UT_STATE_SYNC, UT_STATE_CLOSE,
@@ -6140,14 +6121,13 @@ static void check_no_replay_at(const struct usim_paths *p, uint64_t old, uint64_
     }
 }
 
-/* Fix round 4 (fix round 3's open point 4): recover writes the state
- * before the entry, as transfer does. The instance moves to sd2 by
- * recover, accepts SEQ 70000 there, and recovers back into sd1, which
- * still holds the state it left. That recover is stopped at each durable
- * step, by a real crash (a child killed there) and by a failed step: SEQ
- * 70000 is never fresh again at sd1, whatever is left, and a retry
- * completes. The entry first, a stop before the state left the entry on
- * sd1 over the old state. */
+/* recover writes the state before the entry, as transfer does. The instance
+ * moves to sd2 by recover, accepts SEQ 70000 there, and recovers back into
+ * sd1, which still holds the state it left. That recover is stopped at each
+ * durable step, by a real crash (a child killed there) and by a failed step:
+ * SEQ 70000 is never fresh again at sd1, whatever is left, and a retry
+ * completes. The entry first, a stop before the state left the entry on sd1
+ * over the old state. */
 static void test_recover_back_stopped_at_each_step_never_replays(void)
 {
     for (int crash = 1; crash >= 0; crash--) {
@@ -6191,8 +6171,8 @@ static void test_recover_back_stopped_at_each_step_never_replays(void)
     }
 }
 
-/* Fix round 4: the order itself, in the trace: the state is durable (its
- * rename and directory sync) before the entry's first step. */
+/* The order itself, in the trace: the state is durable (its rename and
+ * directory sync) before the entry's first step. */
 static void test_recover_writes_state_before_entry(void)
 {
     struct tree t;
@@ -6214,10 +6194,10 @@ static void test_recover_writes_state_before_entry(void)
     tree_free(&t);
 }
 
-/* Fix round 4: a recover in place (the state lost) stopped at each step,
- * by a real crash: the state written first, at the lease, and the entry
- * not yet, the open finds the slots at the lease and extends it before any
- * AKA; SEQ 1000 is never fresh again. */
+/* A recover in place (the state lost) stopped at each step, by a real crash:
+ * the state written first, at the lease, and the entry not yet, the open finds
+ * the slots at the lease and extends it before any AKA; SEQ 1000 is never
+ * fresh again. */
 static void test_recover_in_place_crash_at_each_step_never_replays(void)
 {
     for (size_t i = 0; i < sizeof(recover_ops) / sizeof(recover_ops[0]); i++) {
@@ -6254,13 +6234,12 @@ static void test_recover_in_place_crash_at_each_step_never_replays(void)
     }
 }
 
-/* Fix round 4 (fix round 3's open point 5, its probe as a test): recover
- * back into sd1, which still holds an older state of this USIM, after a
- * realm was learned at sd2. The learned table found at sd1 is older than
- * what was learned since: recover marks AKAv2 unknown (every realm counts
- * as learned until aka-reset) and says so, never a silent fall back to
- * AKAv1. A recover in place (the entry names this directory) keeps what it
- * reads, as before. */
+/* recover back into sd1, which still holds an older state of this USIM, after
+ * a realm was learned at sd2. The learned table found at sd1 is older than
+ * what was learned since: recover marks AKAv2 unknown (every realm counts as
+ * learned until aka-reset) and says so, never a silent fall back to AKAv1. A
+ * recover in place (the entry names this directory) keeps what it reads, as
+ * before. */
 static void test_recover_from_another_dir_marks_akav2_unknown(void)
 {
     struct tree t;
@@ -6311,7 +6290,7 @@ static void test_recover_from_another_dir_marks_akav2_unknown(void)
     tree_free(&t);
 }
 
-/* ------------------- fix round 5 (adversarial re-check A2-I1: identities) */
+/* ------------------- identity history */
 
 /* Identity n of IMSI1 (K1 with its second byte changed to n; n 0 is ID1's
  * K1): distinct secrets of the same USIM, as an operator may configure in
@@ -6345,12 +6324,10 @@ static void check_old_secrets_refused(struct tree *t, const struct usim_paths *p
     CHECK_TREE_SAME(t, before);
 }
 
-/* A2-I1, the review's I2c: the renewal the exhausted refusal documents (new
- * secrets K3 in the configuration, evict, reprovision: case 4), then the
- * old K1 back. evict records K1's lease (its entry's, or a higher SEQ_MS of
- * the state) before the entry is gone; the K1 reprovision seeds from it:
- * SEQ 70000 is never fresh again. The case-4 K3 reprovision itself seeds
- * from the USIM state it finds (K1's). */
+/* The renewal the exhausted refusal documents (new secrets K3 in the
+ * configuration, evict, reprovision), then the old K1 back. evict records K1's
+ * lease (its entry's, or a higher SEQ_MS of the state) before the entry is
+ * gone; the K1 reprovision seeds from it: SEQ 70000 is never fresh again. */
 static void test_renewal_then_old_secrets_seeded_above(void)
 {
     struct tree t;
@@ -6363,8 +6340,8 @@ static void test_renewal_then_old_secrets_seeded_above(void)
     uint64_t b = lease_of(&t, IMSI1);
     CHECK(b > 70000);
     CHECK_EQ(usim_registry_evict(&t.p, IMSI1, k3), USIM_ST_OK);
-    /* Fix round 6: evict recorded K1's lease, so K3 (case 4) does not
-     * inherit K1's state: it starts from 0. */
+    /* evict recorded K1's lease, so K3 does not inherit K1's state: it starts from
+     * 0. */
     CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
     CHECK_EQ(lease_of(&t, IMSI1), USIM_LEASE_STEP);
     CHECK_EQ(use_at(&t.p, IMSI1, k3, 2, 1, 0), USIM_ST_OK);
@@ -6377,9 +6354,9 @@ static void test_renewal_then_old_secrets_seeded_above(void)
     tree_free(&t);
 }
 
-/* A2-I1, the review's I2c as it ran: K1 at the limit (recover and
- * reprovision exhausted), evict and the case-4 K3 pass, K1 back: its
- * recorded lease leaves no SEQ: exhausted, nothing changed. */
+/* K1 at the limit (recover and reprovision exhausted), evict and the
+ * reprovision with K3 pass, K1 back: its recorded lease leaves no SEQ:
+ * exhausted, nothing changed. */
 static void test_renewal_at_the_limit_then_old_secrets_exhausted(void)
 {
     struct tree t;
@@ -6407,10 +6384,10 @@ static void test_renewal_at_the_limit_then_old_secrets_exhausted(void)
     tree_free(&t);
 }
 
-/* Fix round 6 (controller's ruling on fix round 5's open point): after a
+/* After a
  * real exhaustion (K1 accepted SEQ 2^43 - 2, the last one), the documented
  * exit (new secrets K3, evict, reprovision) renews the USIM: evict records
- * K1's lease, so case 4 does not inherit K1's state, K3 starts from 0. K1
+ * K1's lease, so K3 does not inherit K1's state, K3 starts from 0. K1
  * brought back is refused (exhausted: its record is at the limit); below
  * the limit, it is seeded above its record (test_renewal_*). */
 static long long kept_lease(const struct tree *t, const uint8_t *id);
@@ -6445,11 +6422,11 @@ static void test_real_exhaustion_renewal_from_0(void)
     tree_free(&t);
 }
 
-/* Fix round 6, fail-closed: case 4 still inherits the floor of another
- * identity's readable state when registry.meta does not bound that
- * identity: its lease unknown (its entry lost without evict), or no record
- * of it. The state identity is recorded unknown when it has no record. */
-static void test_case_4_inherits_when_the_other_lease_is_unknown(void)
+/* Fail-closed: a reprovision after a lost entry still inherits the floor of
+ * another identity's readable state when registry.meta does not bound that
+ * identity: its lease unknown (its entry lost without evict), or no record of
+ * it. The state identity is recorded unknown when it has no record. */
+static void test_lost_entry_inherits_when_the_other_lease_is_unknown(void)
 {
     uint8_t k3[16];
     id_of(3, k3);
@@ -6512,11 +6489,10 @@ static void test_lab_zero_and_migrate_mark_their_target_unknown(void)
     }
 }
 
-/* A2-I1, the review's I2b: K1's entry is lost (a file loss), genuinely new
- * K3 is reprovisioned (case 4: seeded from the state it finds, K1's), then
- * K1 comes back through the identity refusal's exit: K1 was provisioned
- * here and its lease is unknown (its entry was lost while it was current):
- * refused, new secrets are needed. */
+/* K1's entry is lost (a file loss), genuinely new K3 is reprovisioned (seeded
+ * from the state it finds, K1's), then K1 comes back through the identity
+ * refusal's exit: K1 was provisioned here and its lease is unknown (its entry
+ * was lost while it was current): refused, new secrets are needed. */
 static void test_entry_lost_new_secrets_then_old_secrets_refused(void)
 {
     struct tree t;
@@ -6546,9 +6522,9 @@ static void test_entry_lost_new_secrets_then_old_secrets_refused(void)
 
 /* The lease recorded when a reprovision retires an identity: A is replaced
  * by X (a valid entry: A's lease recorded), X's entry and state are lost,
- * Y is new (case 4, from 0: nothing readable), then A comes back over Y's
- * small lease: seeded from A's recorded lease, SEQ 70000 never fresh. X,
- * lost while current, is refused. */
+ * Y is new (from 0: nothing readable), then A comes back over Y's small lease:
+ * seeded from A's recorded lease, SEQ 70000 never fresh. X, lost while
+ * current, is refused. */
 static void test_reprovision_records_the_retired_lease(void)
 {
     struct tree t;
@@ -6600,15 +6576,15 @@ static void test_identity_history_overflow_refused(void)
     const char *out = capture_end();
     CHECK(strstr(out, "16 identities") != NULL);
     CHECK(strstr(out, "nothing changed") != NULL);
-    /* R3-3 (fix round 7): the refusal names the exit. */
+    /* The refusal names the exit. */
     CHECK(strstr(out, "new IMSI") != NULL);
     CHECK_TREE_SAME(&t, before);
     /* An identity already kept comes back (no new record). */
     CHECK_EQ(prov(&t.p, IMSI1, ID1, USIM_PROV_REPROVISION_NEW_SECRETS, NULL, NULL), USIM_ST_OK);
     /* Another USIM keeps its own. */
     CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
-    /* Fix round 7: the bound survives the loss of registry.meta (the
-     * rebuild restores the 16 records from the copies). */
+    /* The bound survives the loss of registry.meta (the rebuild restores the 16
+     * records from the copies). */
     struct usim_rebuild_report rep;
     rebuild_with(&t, ID1, &rep);
     id_of(16, id);
@@ -6624,13 +6600,13 @@ static void test_identity_history_overflow_refused(void)
  * entry, the state, registry.meta again), then the worst continuation: the
  * identity whose entry stands keeps running, accepts a SEQ above its lease
  * (a new lease written), its entry and its state are lost, a genuinely new
- * K is reprovisioned (case 4), and A comes back, then X: no SEQ either
- * accepted is ever fresh again (seeded above it, or refused: new secrets).
- * Four starts: A new (K1 -> X); a rebuild with X already configured (the
- * entry of K1 is not proven, its identity kept unknown); the return leg
- * (K1 -> X done, X used, then X -> K1, K1 with a recorded lease); A
- * without a record in registry.meta (drop_record: from the first
- * registry.meta rename on; before it nothing changed). */
+ * K is reprovisioned, and A comes back, then X: no SEQ either accepted is ever
+ * fresh again (seeded above it, or refused: new secrets). Four starts: A new
+ * (K1 -> X); a rebuild with X already configured (the entry of K1 is not
+ * proven, its identity kept unknown); the return leg (K1 -> X done, X used,
+ * then X -> K1, K1 with a recorded lease); A without a record in registry.meta
+ * (drop_record: from the first registry.meta rename on; before it nothing
+ * changed). */
 struct rp_crash { const struct usim_paths *p; int op, nth; const uint8_t *id; };
 
 static int child_rp_crash(void *arg)
@@ -6642,7 +6618,8 @@ static int child_rp_crash(void *arg)
     return 2;
 }
 
-/* id back over a case-4 entry: refused, or seeded above every SEQ in old. */
+/* id back over the entry of a renewal: refused, or seeded above every SEQ in
+ * old. */
 static void check_back_never_fresh(struct tree *t, const uint8_t *id, const uint64_t *old,
                                    size_t n_old)
 {
@@ -6771,7 +6748,7 @@ static void test_reprovision_crash_at_each_step_never_replays(void)
  * registry directory sync, the lease record), with K1 recorded (new, or
  * kept unknown by a rebuild with K3 configured) and without a record
  * (drop_record: two registry.meta writes, from the first rename on); and
- * for the case-4 reprovision that follows. */
+ * for the reprovision that follows. */
 struct ev_crash { const struct usim_paths *p; int op, nth; const uint8_t *id; bool evict; };
 
 static int child_ev_crash(void *arg)
@@ -6786,7 +6763,7 @@ static int child_ev_crash(void *arg)
     return 2;
 }
 
-static void test_evict_and_case_4_crash_at_each_step_never_replays(void)
+static void test_evict_and_renewal_crash_at_each_step_never_replays(void)
 {
     static const struct { int op, nth; } ev_ops[] = {
         { UT_REG_DIR_SYNC, 1 }, { UT_META_TMP, 1 }, { UT_META_SYNC, 1 }, { UT_META_RENAME, 1 },
@@ -6829,7 +6806,7 @@ static void test_evict_and_case_4_crash_at_each_step_never_replays(void)
                 fprintf(stderr, "start %d op %d #%d: no crash (rc %d)\n", start, op, nth, rc);
             CHECK_EQ(rc, 77);
             /* K1 runs on if its entry stands; then everything is lost and
-             * a genuinely new K comes (case 4). */
+             * a genuinely new K comes. */
             struct usim_entry e;
             bool k1 = entry_of(&t, IMSI1, &e) == USIM_ST_OK && vlte_crypto_equal(e.id, ID1, 16);
             uint64_t hi = k1 ? lease_of(&t, IMSI1) + 10 : 0;
@@ -6849,11 +6826,11 @@ static void test_evict_and_case_4_crash_at_each_step_never_replays(void)
     }
 }
 
-/* Fix round 6: the renewal itself (evict K1, case-4 reprovision with new
- * secrets, its state left in place) crashed at each durable step, then
- * completed: K1 running on while its entry stands, the exit taken again
- * (with other new secrets when the crashed ones are burned), the new
- * secrets used, then K1 brought back: none of its SEQs is ever fresh. */
+/* The renewal itself (evict K1, reprovision with new secrets, its state left
+ * in place) crashed at each durable step, then completed: K1 running on while
+ * its entry stands, the exit taken again (with other new secrets when the
+ * crashed ones are burned), the new secrets used, then K1 brought back: none
+ * of its SEQs is ever fresh. */
 static void test_renewal_crash_at_each_step_never_replays(void)
 {
     static const struct { int op, nth; bool evict; } ops[] = {
@@ -6866,15 +6843,15 @@ static void test_renewal_crash_at_each_step_never_replays(void)
     uint8_t k3[16], k4[16];
     id_of(3, k3);
     id_of(4, k4);
-    /* lost (fix round 7): registry.meta is lost right after the crash and
-     * rebuilt, the identity whose entry stands (else K3) configured. */
+    /* lost: registry.meta is lost right after the crash and rebuilt, the identity
+     * whose entry stands (else K3) configured. */
     for (int lost = 0; lost < 2; lost++)
     for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
         struct tree t;
         tree_new(&t);
         tree_host(&t);
         fprintf(stderr, "renewal case: op %d #%d %s%s\n", ops[i].op, ops[i].nth,
-                ops[i].evict ? "evict" : "case 4", lost ? ", registry.meta lost" : "");
+                ops[i].evict ? "evict" : "reprovision", lost ? ", registry.meta lost" : "");
         CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
         CHECK_EQ(use_at(&t.p, IMSI1, ID1, 1, 70000, 0), USIM_ST_OK);
         if (!ops[i].evict)
@@ -6886,8 +6863,8 @@ static void test_renewal_crash_at_each_step_never_replays(void)
         if (lost) {
             struct usim_rebuild_report rep;
             rebuild_with(&t, have ? e.id : k3, &rep);
-            /* Fix round 8 (A4-I2): without its entry, the state found is
-             * not trusted: the history is lost (fail-closed). */
+            /* Without its entry, the state found is not trusted: the history is lost
+             * (fail-closed). */
             CHECK_EQ(rep.history_lost, have ? 0u : 1u);
         }
         bool k1 = have && vlte_crypto_equal(e.id, ID1, 16);
@@ -6898,8 +6875,7 @@ static void test_renewal_crash_at_each_step_never_replays(void)
         }
         const uint8_t *nk = k3;
         if (have && vlte_crypto_equal(e.id, k3, 16)) {
-            /* The case-4 entry stands: K3 runs (recovered if its state is
-             * not there). */
+            /* The renewed entry stands: K3 runs (recovered if its state is not there). */
             if (open_err(&t.p, IMSI1, k3) != USIM_ST_OK)
                 CHECK_EQ(prov(&t.p, IMSI1, k3, USIM_PROV_RECOVER, NULL, NULL), USIM_ST_OK);
         } else {
@@ -6979,7 +6955,7 @@ static void test_identity_history_records(void)
     meta_remove(&t);
     CHECK_EQ(rebuild2(&t, NULL), USIM_ST_OK);
     CHECK_EQ(kept_lease(&t, ID1), -1);
-    /* Fix round 7: restored from the copies of the entry and the state. */
+    /* Restored from the copies of the entry and the state. */
     CHECK_EQ(kept_lease(&t, x), (long long)bx);
     /* Nothing secret in registry.meta. */
     char meta[PATH_MAX];
@@ -7087,7 +7063,7 @@ static void test_meta_format_1_refused_then_rebuilt(void)
     tree_free(&t);
 }
 
-/* ------------------------------------------- fix round 7: history copies */
+/* ------------------------------------------- History copies */
 
 /* registry.meta lost, then rebuilt with IMSI1 configured as id. */
 static void rebuild_with(struct tree *t, const uint8_t *id, struct usim_rebuild_report *rep)
@@ -7098,11 +7074,10 @@ static void rebuild_with(struct tree *t, const uint8_t *id, struct usim_rebuild_
     CHECK_EQ(usim_registry_rebuild(&t->p, &c, 1, rep), USIM_ST_OK);
 }
 
-/* R3-1, the review's RB2 (module): K1 accepts SEQ 300000; the documented
- * renewal (evict, K3 case 4 from 0); registry.meta lost; the documented
- * rebuild; K1 back through the identity exit. The rebuild restores K1's
- * record from the copies K3's entry and state carry: K1 is seeded above
- * it, SEQ 300000 is never fresh again. */
+/* K1 accepts SEQ 300000; the documented renewal (evict, K3 from 0);
+ * registry.meta lost; the documented rebuild; K1 back through the identity
+ * exit. The rebuild restores K1's record from the copies K3's entry and state
+ * carry: K1 is seeded above it, SEQ 300000 is never fresh again. */
 static void test_rebuild_restores_history_from_copies(void)
 {
     struct tree t;
@@ -7191,10 +7166,9 @@ static void test_rebuild_after_a_direct_renewal(void)
 }
 
 /* The same with only the state file surviving (registry.meta and K3's
- * entry lost). Fix round 8 (A4-I2, inverted from fix round 7): without
- * its entry nothing proves this state current (it may be a copy a
- * transfer or recover left behind): its records count as unknown and the
- * history as lost; K1 and K3 are refused, with the warning; new secrets
+ * entry lost). Without its entry nothing proves this state current (it may be
+ * a copy a transfer or recover left behind): its records count as unknown and
+ * the history as lost; K1 and K3 are refused, with the warning; new secrets
  * (K4) only. */
 static void test_rebuild_from_the_state_alone(void)
 {
@@ -7236,9 +7210,9 @@ static void test_rebuild_from_the_state_alone(void)
     tree_free(&t);
 }
 
-/* Several renewals (reprovision with an entry, evict then case 4), then
- * registry.meta lost and rebuilt: each old identity is restored with its
- * lease and comes back seeded above every SEQ it accepted. */
+/* Several renewals (reprovision with an entry, evict then reprovision), then
+ * registry.meta lost and rebuilt: each old identity is restored with its lease
+ * and comes back seeded above every SEQ it accepted. */
 static void test_rebuild_after_several_renewals(void)
 {
     struct tree t;
@@ -7373,8 +7347,8 @@ static void test_triple_loss_warns(void)
     tree_free(&t);
 }
 
-/* A file of the earlier format (entry and state before fix round 7): still
- * read for its lease and SEQs, its history unknown, never empty. */
+/* A file of the earlier format (entry and state of format 1): still read for
+ * its lease and SEQs, its history unknown, never empty. */
 static void downgrade(const char *path)
 {
     uint8_t buf[16384];
@@ -7431,11 +7405,11 @@ static void test_old_format_copies_mean_history_unknown(void)
     }
 }
 
-/* ------------------------------------------------------- fix round 8 */
+/* ------------------------------------------------------- copies of the history */
 
-/* A4-N1: the instance uid puts back its entry and state from before a
- * renewal (K1 retired, registry.meta records its lease): the open refuses
- * them, naming evict and reprovision; SEQ 300000 never fresh again. */
+/* The instance uid puts back its entry and state from before a renewal (K1
+ * retired, registry.meta records its lease): the open refuses them, naming
+ * evict and reprovision; SEQ 300000 never fresh again. */
 static void test_open_refuses_a_retired_entry_put_back(void)
 {
     struct tree t;
@@ -7473,10 +7447,10 @@ static void test_open_refuses_a_retired_entry_put_back(void)
     tree_free(&t);
 }
 
-/* A4-M1 (root: the test uids): IMSI1's registry.meta, entry and state lost
- * (the triple loss), another member of the group (TUID_B) plants an entry
- * of IMSI1 built from the public format (another identity, an empty copy):
- * the rebuild does not count its copy, IMSI1's history stays named lost. */
+/* Root (the test uids): IMSI1's registry.meta, entry and state lost (the
+ * triple loss), another member of the group (TUID_B) plants an entry of IMSI1
+ * built from the public format (another identity, an empty copy): the rebuild
+ * does not count its copy, IMSI1's history stays named lost. */
 struct plant {
     char path[PATH_MAX];
     uint8_t buf[16384];
@@ -7533,8 +7507,8 @@ static void plant_leg(bool plant, bool keep_state)
     struct usim_rebuild_report rep;
     CHECK_EQ(usim_registry_rebuild(&t.p, c, 2, &rep), USIM_ST_OK);
     CHECK_EQ(rep.history_lost, 1);
-    /* Fix round 8 (A4-I2): the planted entry does not vouch for the state
-     * kept either: K1's finite record there counts as unknown. */
+    /* The planted entry does not vouch for the state kept either: K1's finite
+     * record there counts as unknown. */
     if (keep_state)
         CHECK_EQ(kept_lease(&t, ID1), -1);
     struct usim_meta m;
@@ -7590,12 +7564,11 @@ static int child_transfer_crash(void *arg)
     return 2;
 }
 
-/* A4-I2 (the review's adv4_stale_dir): K0 (ID1) at sd, renewed to K5 at
- * sd, moved to sd2 (transfer, recover), K0 back at sd2 and used up to SEQ
- * 2000000; registry.meta, the entry and sd2's state lost; the rebuild
- * with the configuration back on sd. The state left in sd was neutralised
- * by the transfer (op < 0), or that write crashed at op (fix round 8: the
- * neutralising write, last): either way the rebuild does not trust it
+/* K0 (ID1) at sd, renewed to K5 at sd, moved to sd2 (transfer, recover), K0
+ * back at sd2 and used up to SEQ 2000000; registry.meta, the entry and sd2's
+ * state lost; the rebuild with the configuration back on sd. The state left in
+ * sd was neutralised by the transfer (op < 0), or that write crashed at op
+ * (the neutralising write, last): either way the rebuild does not trust it
  * without its entry, K0 is refused with the warning, never fresh. */
 static void stale_dir_leg(int op, bool configured)
 {
@@ -7608,7 +7581,7 @@ static void stale_dir_leg(int op, bool configured)
     id_of(5, k5);
     fprintf(stderr, "stale dir: neutralising write %s %d, IMSI1 %sconfigured at the rebuild\n",
             op < 0 ? "done" : "crashed at", op, configured ? "" : "not ");
-    /* Not configured (fix round 8, A4-I1): another USIM on the host. */
+    /* Not configured: another USIM on the host. */
     if (!configured)
         CHECK_EQ(prov_new(&t.p2, IMSI2, ID2), USIM_ST_OK);
     CHECK_EQ(prov_new(&t.p, IMSI1, ID1), USIM_ST_OK);
@@ -7661,9 +7634,9 @@ static void test_stale_state_dir_never_replays(void)
             stale_dir_leg(ops[i], configured);
 }
 
-/* A4-I2: a recover that moves the USIM (its configuration now names sd2)
- * neutralises the state left in sd; the one it writes in sd2 carries the
- * records as they are. */
+/* A recover that moves the USIM (its configuration now names sd2) neutralises
+ * the state left in sd; the one it writes in sd2 carries the records as they
+ * are. */
 static void test_moving_recover_neutralises_what_it_leaves(void)
 {
     struct tree t;
@@ -7684,14 +7657,13 @@ static void test_moving_recover_neutralises_what_it_leaves(void)
     tree_free(&t);
 }
 
-/* A4-I1 (the review's adv4_unconfigured): K1 at SEQ 300000, the
- * documented renewal to K3 (evict, reprovision), K3 at 10, another USIM on
- * the host, K1 configured again and K3 evicted (its state stays, its copy
- * records K1's lease); registry.meta lost and rebuilt with IMSI1 not
- * configured (or configured). K1 back by reprovision reads that state:
- * without its entry nothing proves it current, K1 counts as unknown (the
- * history marked lost): refused, with the warning; SEQ 300000 never fresh.
- * New secrets (K4) are taken, with the warning. */
+/* K1 at SEQ 300000, the documented renewal to K3 (evict, reprovision), K3 at
+ * 10, another USIM on the host, K1 configured again and K3 evicted (its state
+ * stays, its copy records K1's lease); registry.meta lost and rebuilt with
+ * IMSI1 not configured (or configured). K1 back by reprovision reads that
+ * state: without its entry nothing proves it current, K1 counts as unknown
+ * (the history marked lost): refused, with the warning; SEQ 300000 never
+ * fresh. New secrets (K4) are taken, with the warning. */
 static void unconfigured_leg(bool configured)
 {
     struct tree t;
@@ -7737,14 +7709,13 @@ static void test_unconfigured_at_rebuild_never_replays(void)
     unconfigured_leg(true);
 }
 
-/* A5-1 (root: the test uids; the review's adv5_plant_unconfigured): K1 at
- * SEQ 300000, the renewal to K3 (records K1 393216, K3 at its lease), K3
- * evicted; registry.meta lost. Another member of the group (TUID_B) plants
- * an entry of IMSI1 naming its own state directory (so it passes the
- * owner check) with finite low records for K1 and K3, and IMSI1 is not
- * configured at the rebuild. Fix round 9: an unconfigured USIM's entry not
- * owned by root has its leases read as unknown and the history marked
- * lost: K1 stays refused (identity, with the warning), never fresh. */
+/* Root (the test uids): K1 at SEQ 300000, the renewal to K3 (records K1
+ * 393216, K3 at its lease), K3 evicted; registry.meta lost. Another member of
+ * the group (TUID_B) plants an entry of IMSI1 naming its own state directory
+ * (so it passes the owner check) with finite low records for K1 and K3, and
+ * IMSI1 is not configured at the rebuild. An unconfigured USIM's entry not
+ * owned by root has its leases read as unknown and the history marked lost: K1
+ * stays refused (identity, with the warning), never fresh. */
 static void put64le(uint8_t *p, uint64_t v)
 {
     for (int i = 0; i < 8; i++)
@@ -7987,8 +7958,8 @@ int main(void)
     RUN(test_meta_lock_real_race);
     RUN(test_rebuild_lost_akav2_marks_unknown_no_downgrade);
     RUN(test_rebuild_recover_keep_learned_akav2_touch_no_config);
-    RUN(test_new_usim_entry_lost_is_case_4);
-    RUN(test_migrated_entry_lost_is_case_4);
+    RUN(test_new_usim_entry_lost_needs_new_secrets);
+    RUN(test_migrated_entry_lost_needs_new_secrets);
     RUN(test_provision_check_writes_nothing);
     RUN(test_provision_reads_the_fate_under_the_registry_lock);
     RUN(test_record_failure_is_diagnosed);
@@ -8008,7 +7979,7 @@ int main(void)
     RUN(test_transfer_back_failure_at_each_step_never_replays);
     RUN(test_transfer_adopts_only_this_usims_state_and_respects_2_43);
     RUN(test_reprovision_aba_never_replays);
-    RUN(test_reprovision_seeds_from_lease_only_case_4_from_zero);
+    RUN(test_reprovision_seeds_from_lease_only_lost_entry_from_zero);
     RUN(test_reprovision_exhausted_names_evict_then_reprovision);
     RUN(test_migrate_commit_never_excludes_known_or_migrated);
     RUN(test_evict_refused_until_meta_sound);
@@ -8023,11 +7994,11 @@ int main(void)
     RUN(test_reprovision_records_the_retired_lease);
     RUN(test_identity_history_overflow_refused);
     RUN(test_reprovision_crash_at_each_step_never_replays);
-    RUN(test_evict_and_case_4_crash_at_each_step_never_replays);
+    RUN(test_evict_and_renewal_crash_at_each_step_never_replays);
     RUN(test_meta_format_1_refused_then_rebuilt);
     RUN(test_identity_history_records);
     RUN(test_evict_is_roots);
-    RUN(test_case_4_inherits_when_the_other_lease_is_unknown);
+    RUN(test_lost_entry_inherits_when_the_other_lease_is_unknown);
     RUN(test_lab_zero_and_migrate_mark_their_target_unknown);
     RUN(test_renewal_crash_at_each_step_never_replays);
     RUN(test_rebuild_restores_history_from_copies);

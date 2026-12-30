@@ -1,7 +1,7 @@
 /*
- * PJMEDIA stream loopback over the internal IP path (the step the PoC did not
- * cover: it moved raw RTP bytes, not a codec stream). Two ims_media sessions
- * are wired back to back through ims_ip datagrams:
+ * PJMEDIA stream loopback over the internal IP path (a codec stream, not raw
+ * RTP bytes). Two ims_media sessions are wired back to back through ims_ip
+ * datagrams:
  *   - SDP offer/answer negotiates PCMA (+ telephone-event);
  *   - a 1 kHz tone encoded by A comes out of B's decoder as a 1 kHz tone;
  *   - an RFC 4733 digit sent by A is reported by B;

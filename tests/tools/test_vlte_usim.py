@@ -1,11 +1,11 @@
-"""vlte usim (S3-5e): the CLI and virtuallte-usim, the host-side verbs.
+"""vlte usim: the CLI and virtuallte-usim, the host-side verbs.
 
 The host-side verbs run the test build of virtuallte-usim
 (tests/virtuallte-usim-test): the real module on a registry and locks
 injected under a scratch root (VLTE_USIM_TEST_ROOT), root's uid injected
 (VLTE_USIM_TEST_META_UID), so every test here runs unprivileged. The
 canonical paths, the group and root itself are checked in the Lima VM
-(tests/ue_usim_state_test as root, plan S3-5e)."""
+(tests/ue_usim_state_test as root)."""
 
 import hashlib
 import os
@@ -24,7 +24,7 @@ TOP = os.path.normpath(os.path.join(HERE, "..", ".."))
 TOOL = os.path.join(TOP, "tools", "vlte")
 # As real root (the VM), vlte would run another virtuallte-usim on
 # /etc/virtuallte: this wrapper keeps it on the test build and the scratch
-# configurations (re-review R-M9: the --resume tests run as root).
+# configurations (the --resume tests run as root).
 TOOL_AS_ROOT = os.path.join(HERE, "vlte_as_test_root.py")
 ADMIN = os.path.join(TOP, "tests", "virtuallte-usim-test")
 sys.path.insert(0, os.path.join(TOP, "tools", "python"))
@@ -57,10 +57,9 @@ class UsimHost(unittest.TestCase):
         self.env = dict(os.environ, VLTE_CONF_DIR=self.conf, VLTE_USIM_ADMIN=ADMIN,
                         VLTE_USIM_TEST_ROOT=self.reg, XDG_STATE_HOME=self.state,
                         VLTE_RUNTIME_DIR=self.run_dir, VLTE_USIM_TEST_CONF_DIR=self.conf)
-        # The test build's liveness probes (G5) answer "none" unless a test
-        # injects a unit or a process name: a daemon running on the test
-        # host must not decide these tests; the control sockets stay real,
-        # under VLTE_RUNTIME_DIR.
+        # The test build's liveness probes answer "none" unless a test injects a unit or a process
+        # name: a daemon running on the test host must not decide these tests;
+        # the control sockets stay real, under VLTE_RUNTIME_DIR.
         for var in ("VLTE_USIM_TEST_META_UID", "VLTE_USIM_TEST_UNITS", "VLTE_USIM_TEST_PROC"):
             self.env.pop(var, None)
         self.env.pop("STATE_DIRECTORY", None)
@@ -188,7 +187,7 @@ class UsimHost(unittest.TestCase):
     def test_identity_is_the_daemons_reading_of_the_conf(self):
         """A conf with no [sim] keys (the daemon's default SIM) and one with
         op=: vlte usim and virtuallte-usim see the IMSI the daemon sees, so
-        migrate's coverage (G4) cannot skip them."""
+        migrate's coverage cannot skip them."""
         with open(os.path.join(self.conf, "ue3.conf"), "w") as fh:
             fh.write("[network]\nmcc=208\nmnc=01\n")
         with open(os.path.join(self.conf, "ue4.conf"), "w") as fh:
@@ -358,7 +357,7 @@ class UsimHost(unittest.TestCase):
             proc = self.refused_unchanged(*self.migrate_words(), code=1)
         self.assertIn("control socket", proc.stderr)
 
-    # ---- G5's probes (re-review R-M1, R-M2, R-M3) ------------------------------
+    # ---- migrate's checks that no instance runs ------------------------------
 
     def fake_tool(self, name, body):
         path = os.path.join(self.root, name)
@@ -383,7 +382,7 @@ class UsimHost(unittest.TestCase):
         return False
 
     def probe_migrate(self, env, limit=20):
-        """migrate with G5 given env; (proc, seconds). A probe that hangs
+        """migrate with its probes given env; (proc, seconds). A probe that hangs
         fails the test at limit instead of hanging it."""
         self.setup_host()
         self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
@@ -396,7 +395,7 @@ class UsimHost(unittest.TestCase):
                                   stderr=subprocess.PIPE, universal_newlines=True,
                                   timeout=limit)
         except subprocess.TimeoutExpired:
-            self.fail("migrate did not end within %d s: a G5 probe hangs" % limit)
+            self.fail("migrate did not end within %d s: a probe hangs" % limit)
         took = time.monotonic() - t0
         if proc.returncode != 0:
             self.assertEqual(self.tree(), before, "a refused migrate changed the tree")
@@ -409,8 +408,8 @@ class UsimHost(unittest.TestCase):
         return {"VLTE_USIM_TEST_SYSTEMCTL": path, "VLTE_USIM_TEST_SYSTEMD_RUN": run,
                 "VLTE_USIM_TEST_PROBE_MS": "700"}
 
-    def test_g5_systemctl_that_never_answers_is_stopped_and_refuses(self):
-        """R-M1: a systemctl that never answers, or that closes its output
+    def test_migrate_probe_systemctl_that_never_answers_is_stopped_and_refuses(self):
+        """A systemctl that never answers, or that closes its output
         and stays: migrate refuses at the bound, and the child it spawned
         (its process group) is killed and reaped."""
         pid1 = os.path.join(self.root, "hang.pid")
@@ -431,8 +430,8 @@ class UsimHost(unittest.TestCase):
         self.assertIn("systemctl gave no answer", proc.stderr)
         self.assertTrue(self.pid_dead(pid2), "the child of systemctl survived")
 
-    def test_g5_systemctl_lists_units_absent_or_not_executable(self):
-        """R-M2: an active unit refuses; systemctl absent: no unit to list
+    def test_migrate_probe_systemctl_lists_units_absent_or_not_executable(self):
+        """An active unit refuses; systemctl absent: no unit to list
         (macOS), migrate goes on; present but not executable: refused."""
         unit = self.fake_tool("systemctl-unit", "echo 'virtuallte@ue9.service loaded "
                               "activating start VirtualLTE'\n")
@@ -453,8 +452,8 @@ class UsimHost(unittest.TestCase):
         proc, _ = self.probe_migrate(self.systemctl_env(os.path.join(self.root, "none")))
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-    def test_g5_systemctl_output_over_its_buffer_names_the_units(self):
-        """Re-review D4: systemctl lists more than the probe reads (400
+    def test_migrate_probe_systemctl_output_over_its_buffer_names_the_units(self):
+        """systemctl lists more than the probe reads (400
         active units): the units read are named, and the probe says it read
         only part; output that names no unit within the buffer (a unit past
         it) still refuses. The fake is stopped at once, not at 10 s."""
@@ -480,8 +479,8 @@ class UsimHost(unittest.TestCase):
         self.assertLess(took, 8, "the probe waited for its deadline")
         self.assertTrue(self.pid_dead(pidfile), "the fake systemctl survived")
 
-    def test_g5_systemd_not_running_is_named(self):
-        """R-M3: systemctl installed, systemd not running (no
+    def test_migrate_probe_systemd_not_running_is_named(self):
+        """systemctl installed, systemd not running (no
         /run/systemd/system): the refusal names that cause."""
         empty = self.fake_tool("systemctl-empty", "exit 0\n")
         proc, _ = self.probe_migrate(self.systemctl_env(empty, booted=False))
@@ -496,8 +495,8 @@ class UsimHost(unittest.TestCase):
     @unittest.skipIf(sys.platform == "darwin",
                      "macOS refuses a connect to a full backlog at once (ECONNREFUSED): "
                      "no wait to bound; runs on Linux (the VM)")
-    def test_g5_control_socket_with_a_full_backlog_refuses_in_time(self):
-        """R-M1: a listener whose backlog is full and that never accepts
+    def test_migrate_probe_control_socket_with_a_full_backlog_refuses_in_time(self):
+        """A listener whose backlog is full and that never accepts
         (a blocked daemon, or anyone who can create a control.sock): the
         connect is bounded, and refuses."""
         import socket
@@ -527,9 +526,9 @@ class UsimHost(unittest.TestCase):
     def partial_migrate(self, lines=None, fail="lock_instance:2"):
         """Every check passes, then a seeding step fails (the test build
         injects an I/O error, VLTE_USIM_TEST_SEED_FAIL, so this runs as root
-        too, re-review R-M9). By default the second USIM's instance lock
-        fails, before the module records it: ue1 is migrated, ue2 is not,
-        migration is not done."""
+        too). By default the second USIM's instance lock fails, before the
+        module records it: ue1 is migrated, ue2 is not, migration is not
+        done."""
         self.setup_host()
         self.migrate_file(lines or {IMSI1: "000000001000", IMSI2: "000000002000"})
         proc = self.vlte(*self.migrate_words(), env={"VLTE_USIM_TEST_SEED_FAIL": fail},
@@ -560,7 +559,7 @@ class UsimHost(unittest.TestCase):
         return proc.returncode, (proc.stdout + proc.stderr).strip()
 
     def migrated_then_lost(self, resume):
-        """Re-review R-I1 through the CLI: ue1 migrated at SEQ 500 (and ue3
+        """ue1 migrated at SEQ 500 (and ue3
         with --resume, so that a migrated USIM is skipped), ue2 not; ue1
         authenticates at SEQ 1000, then loses its entry and its state."""
         lines = {IMSI1: "000000003e80", IMSI2: "000000002000"}
@@ -592,7 +591,7 @@ class UsimHost(unittest.TestCase):
         return proc
 
     def test_usim_migrate_never_reseeds_a_migrated_usim_whose_entry_is_lost(self):
-        """Re-review R-I1, plain migrate: refused before any write (case 4),
+        """Refused before any write,
         the durable tree unchanged; both exits it names are accepted."""
         self.migrated_then_lost(resume=False)
         proc = self.check_lost_refused(resume=False)
@@ -612,7 +611,7 @@ class UsimHost(unittest.TestCase):
         self.assertIn("migration done", proc.stdout)
 
     def test_usim_migrate_never_seeds_a_known_usim_whose_entry_is_lost(self):
-        """Re-review R-I1, "or known": a USIM provisioned here (--new-usim),
+        """A USIM provisioned here (--new-usim),
         authenticated at SEQ 1000, its entry and state lost: migrate refuses
         it before any write, listed or excluded."""
         self.setup_host()
@@ -628,7 +627,7 @@ class UsimHost(unittest.TestCase):
         self.assertEqual(self.aka("ue1", 1000)[0], 1)
 
     def test_usim_migrate_resume_never_reseeds_a_migrated_usim_whose_entry_is_lost(self):
-        """Re-review R-I1, --resume (another migrated USIM is skipped):
+        """--resume (another migrated USIM is skipped):
         refused before any write; then the other exit, new secrets."""
         self.migrated_then_lost(resume=True)
         proc = self.check_lost_refused(resume=True)
@@ -645,10 +644,10 @@ class UsimHost(unittest.TestCase):
                       proc.stdout)
         self.assertEqual(self.aka("ue1", 1), (0, "fresh: accepted"))
 
-    def test_usim_migrate_failed_after_the_record_is_case_4(self):
+    def test_usim_migrate_failed_after_the_record_needs_new_secrets(self):
         """A seeding that fails after the module recorded the USIM migrated
-        (its entry write fails): that USIM is case 4, never resumed (the
-        fix report's deviation, true since R-I1); its exit is accepted."""
+        (its entry write fails): that USIM has lost its entry and is never
+        resumed; its exit (new secrets) is accepted."""
         self.partial_migrate(fail="entry_tmp:2")
         self.assertEqual(len(self.entries()), 1)
         proc = self.refused_unchanged(*self.migrate_words("--resume"), code=1)
@@ -660,7 +659,7 @@ class UsimHost(unittest.TestCase):
         self.assertIn("migration done", proc.stdout)
 
     def test_usim_migrate_prechecks_every_usim_before_any_write(self):
-        """Re-review R-M6: what the module would refuse for a USIM to seed,
+        """What the module would refuse for a USIM to seed,
         read from the durable state, refuses migrate before the first USIM
         is seeded (ue1 first in the file, ue2 the refused one): a state file
         without an entry, its lock-<h> or its instance lock held, and, not
@@ -706,7 +705,7 @@ class UsimHost(unittest.TestCase):
         self.assertIn("migration done", proc.stdout)
 
     def test_root_ignores_state_directory(self):
-        """Re-review R-M7: as root, STATE_DIRECTORY (a root shell's or a
+        """As root, STATE_DIRECTORY (a root shell's or a
         root unit's) never names the instances' state directories: migrate
         seeds each USIM into its own, and a root verb on one instance looks
         there too."""
@@ -726,7 +725,7 @@ class UsimHost(unittest.TestCase):
         self.assertTrue(self.state_files("ue1"))
 
     def test_rebuild_takes_the_state_dir_of_one_instance(self):
-        """Re-review R-M4: registry.meta and every entry lost, the only
+        """registry.meta and every entry lost, the only
         state file in a directory that is not its instance's default: the
         rebuild's "never set up" refusal names -i NAME --state-dir DIR,
         which vlte passes to that instance (it was ignored), and the
@@ -758,7 +757,7 @@ class UsimHost(unittest.TestCase):
                   "confirm", ok=True)
 
     def test_usim_migrate_partial_then_resume(self):
-        """Review M-3: a partial migrate is completed by --resume (the
+        """A partial migrate is completed by --resume (the
         migrated USIM skipped, the other seeded, migration done last); a
         plain re-run stays refused, naming --resume."""
         self.partial_migrate()
@@ -775,13 +774,13 @@ class UsimHost(unittest.TestCase):
             self.assertIn("already done", proc.stderr)
 
     def test_usim_migrate_resume_refused_when_a_guard_fails(self):
-        """Review I-4: --resume passes G4, G5 and G11 again, in
+        """--resume passes every guard again, in
         virtuallte-usim; each refusal leaves the durable tree as it was."""
         self.partial_migrate()
-        # G11: no note for unverified semantics.
+        # No note for unverified semantics.
         proc = self.refused_unchanged(*self.migrate_words("--resume", note=None), code=2)
         self.assertIn("--semantics-verified-by", proc.stderr)
-        # G4: ue2 neither listed nor excluded; an unconfigured IMSI.
+        # ue2 neither listed nor excluded; an unconfigured IMSI.
         self.migrate_file({IMSI1: "000000001000"})
         proc = self.refused_unchanged(*self.migrate_words("--resume"), code=2)
         self.assertIn(IMSI2, proc.stderr)
@@ -789,7 +788,7 @@ class UsimHost(unittest.TestCase):
                            "001010000000009": "000000001000"})
         self.refused_unchanged(*self.migrate_words("--resume"), code=2)
         self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
-        # G5: an active unit, a live process (this test's own sleep, its
+        # An active unit, a live process (this test's own sleep, its
         # name given to the probe in place of virtuallte), an answering
         # control socket.
         live = subprocess.Popen(["/bin/sleep", "60"])
@@ -835,7 +834,7 @@ class UsimHost(unittest.TestCase):
         self.assertIn("no partial migrate", proc.stderr)
 
     def test_usim_migrate_checks_every_state_dir_before_any_write(self):
-        """Review I-4: a missing state directory (the second one) refuses
+        """A missing state directory (the second one) refuses
         before the first USIM is seeded."""
         self.setup_host()
         rmtree(self.state_dir("ue2"))
@@ -843,13 +842,13 @@ class UsimHost(unittest.TestCase):
         proc = self.refused_unchanged(*self.migrate_words(), code=1)
         self.assertIn("ue2", proc.stderr)
         self.assertEqual(self.entries(), [])
-        # Re-review R-M8: migrate takes no --state-dir; the exit for a
+        # migrate takes no --state-dir; the exit for a
         # directory that is not root's default is the configuration's.
         self.assertIn("[sim] state_dir", proc.stderr)
 
     def test_usim_migrate_guards_are_virtuallte_usims(self):
-        """Review I-4: virtuallte-usim migrate, called without vlte,
-        enforces G4, G5 and G11 itself; the raw steps are gone."""
+        """virtuallte-usim migrate, called without vlte,
+        enforces its guards itself."""
         self.setup_host()
         self.migrate_file({IMSI1: "000000001000", IMSI2: "000000002000"})
         base = ["migrate", "--sqn-file", self.sqn_file]
@@ -878,7 +877,7 @@ class UsimHost(unittest.TestCase):
         self.assertEqual(self.tree(), before)
 
     def test_usim_migrate_never_excludes_a_provisioned_usim(self):
-        """Review I-1 (the review's exp-py-2): a USIM provisioned before the
+        """A USIM provisioned before the
         migration is never excluded (it would be blocked, then unblocked by
         a rebuild); unlisted, it is reported already provisioned, neither
         seeded nor excluded, and a rebuild keeps every block."""
@@ -901,7 +900,7 @@ class UsimHost(unittest.TestCase):
         self.vlte("-i", "ue1", "usim", "recover", "confirm", ok=True)
 
     def test_usim_migrate_block_survives_a_rebuild(self):
-        """Review I-1: an excluded (blocked) USIM has no entry, so a rebuilt
+        """An excluded (blocked) USIM has no entry, so a rebuilt
         registry never lifts its block: it stays refused."""
         self.setup_host()
         self.migrate_file({IMSI1: "000000001000"})
@@ -1055,7 +1054,7 @@ class UsimHost(unittest.TestCase):
                                code=1)
 
     def test_usim_rebuild_needs_no_state_dir(self):
-        """Review I-5: the rebuild reads the registry (and a state file
+        """The rebuild reads the registry (and a state file
         where one is found): a configured instance whose state directory
         is gone does not refuse it, and its proven entry stays proven."""
         self.setup_host()
@@ -1069,7 +1068,7 @@ class UsimHost(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.reg, "registry", "registry.meta")))
 
     def test_usim_rebuild_on_a_host_never_set_up_names_setup_host(self):
-        """Review M-1: no registry.meta and no entry: refused, nothing
+        """No registry.meta and no entry: refused, nothing
         written, setup-host named."""
         proc = self.refused_unchanged("usim", "recover", "--rebuild-registry", "confirm",
                                       code=1)
@@ -1079,7 +1078,7 @@ class UsimHost(unittest.TestCase):
         self.vlte("usim", "setup-host", ok=True)
 
     def test_usim_new_usim_is_roots_and_never_the_daemons(self):
-        """Review I-2: provision --new-usim is a root verb of virtuallte-usim;
+        """provision --new-usim is a root verb of virtuallte-usim;
         with the instance running, vlte does not route it to the daemon."""
         self.setup_host()
         self.refused_unchanged("usim", "provision", "--new-usim", IMSI1, "confirm",
@@ -1090,7 +1089,7 @@ class UsimHost(unittest.TestCase):
         self.assertEqual(len(self.entries()), 1)
 
 
-    # ---- the adversarial review of S3-5e, inverted (fix round 3) -----------
+    # ---- no sequence of verbs ever replays an SQN ------------
 
     def aka_in(self, name, seq, state_dir):
         """aka() with the instance's state directory given (--state-dir)."""
@@ -1113,7 +1112,7 @@ class UsimHost(unittest.TestCase):
         self.assertLess(out.index("vlte usim recover"), out.index("vlte usim transfer"), out)
 
     def test_transfer_back_never_replays_cli(self):
-        """A-I1 (T1): ue1 moves to another state directory (transfer, then
+        """ue1 moves to another state directory (transfer, then
         recover there: lost), authenticates at SEQ 70000, and moves back
         with transfer: the state it left there is seeded from the lease,
         SEQ 70000 is never fresh again, and the WARN says AKAv2 is unknown."""
@@ -1136,7 +1135,7 @@ class UsimHost(unittest.TestCase):
         self.assertEqual(self.aka("ue1", 300000), (0, "fresh: accepted"))
 
     def test_recover_then_transfer_back_never_replays_cli(self):
-        """A-I1 (T1b): the move out by recover (the moved hint's first
+        """The move out by recover (the moved hint's first
         verb), the way back by transfer: SEQ 70000 stays refused."""
         self.provisioned()
         self.assertEqual(self.aka("ue1", 1000), (0, "fresh: accepted"))
@@ -1150,7 +1149,7 @@ class UsimHost(unittest.TestCase):
         self.assert_replay_refused(self.aka("ue1", 70000))
 
     def test_recover_back_marks_akav2_unknown_cli(self):
-        """Fix round 4: recover out to another directory, then recover back
+        """recover out to another directory, then recover back
         into the configured one, which still holds the older state: SEQ 70000
         stays refused, and the WARN says the learned AKAv2 preferences are
         unknown until aka-reset (the ones found there may be older)."""
@@ -1166,7 +1165,7 @@ class UsimHost(unittest.TestCase):
         self.assert_replay_refused(self.aka("ue1", 70000))
 
     def test_two_instances_same_usim_never_replay_cli(self):
-        """A-I1, two instances configured with the same USIM (ue1, ue1b,
+        """Two instances configured with the same USIM (ue1, ue1b,
         each its own state directory), started in turn: each moved refusal
         resolved by a verb its hint names; no SEQ accepted by one is fresh
         for the other."""
@@ -1188,10 +1187,10 @@ class UsimHost(unittest.TestCase):
         self.assert_replay_refused(self.aka("ue1b", 66000))
 
     def test_reprovision_aba_never_replays_cli(self):
-        """A-I2 (R1): a K typo, then the typo fixed, each through the
+        """A K typo, then the typo fixed, each through the
         identity refusal's exit (reprovision --new-secrets): with a valid
         entry it seeds from the lease, so SEQ 5000 is never fresh again with
-        the real K; the WARN says AKAv2 is unknown (A-M3)."""
+        the real K; the WARN says AKAv2 is unknown."""
         self.provisioned()
         self.assertEqual(self.aka("ue1", 5000), (0, "fresh: accepted"))
         self.write_conf("ue1", IMSI1, K3)
@@ -1208,7 +1207,7 @@ class UsimHost(unittest.TestCase):
         self.assertEqual(self.aka("ue1", 300000), (0, "fresh: accepted"))
 
     def test_usim_evict_refused_until_meta_sound_cli(self):
-        """A-M2: registry.meta lost and ue1's entry corrupt: evict is
+        """registry.meta lost and ue1's entry corrupt: evict is
         refused, nothing changed, and the rebuild is named."""
         self.provisioned()
         self.assertEqual(self.aka("ue1", 4000), (0, "fresh: accepted"))
@@ -1223,20 +1222,20 @@ class UsimHost(unittest.TestCase):
         proc = self.refused_unchanged("-i", "ue1", "usim", "evict", IMSI1, "confirm", code=1)
         self.assertIn("recover --rebuild-registry", proc.stderr)
 
-    # ---- the adversarial re-check A2-I1, inverted (fix round 5) ------------
+    # ---- old secrets brought back after a renewal -----------
 
     def test_renewal_then_old_secrets_never_replay_cli(self):
-        """A2-I1 (I2c): the renewal the exhausted refusal documents (new
+        """The renewal the exhausted refusal documents (new
         secrets K3 configured, evict, reprovision), then the old K1 back
         through the identity refusal's exit: evict recorded K1's lease, so
-        K3 starts from 0 (fix round 6) and the reprovision seeds K1 from
-        that record: SEQ 70000 is never fresh again for K1."""
+        K3 starts from 0 and the reprovision seeds K1 from that record: SEQ
+        70000 is never fresh again for K1."""
         self.provisioned()
         self.assertEqual(self.aka("ue1", 70000), (0, "fresh: accepted"))
         self.write_conf("ue1", IMSI1, K3)
         self.vlte("-i", "ue1", "usim", "evict", IMSI1, "confirm", ok=True)
         self.vlte("-i", "ue1", "usim", "reprovision", "--new-secrets", "confirm", ok=True)
-        # Fix round 6: evict recorded K1's lease, so case 4 does not
+        # evict recorded K1's lease, so the renewal does not
         # inherit K1's state: K3 starts from 0 (its SEQs are its own).
         self.assertEqual(self.aka("ue1", 1), (0, "fresh: accepted"))
         self.assertEqual(self.aka("ue1", 70010), (0, "fresh: accepted"))
@@ -1250,11 +1249,11 @@ class UsimHost(unittest.TestCase):
         self.assertEqual(self.aka("ue1", 196609), (0, "fresh: accepted"))
 
     def test_rebuild_restores_history_cli(self):
-        """R3-1 (the adversarial re-check's RB2, minimal): K1 at SEQ
+        """K1 at SEQ
         300000, the documented renewal to K3 (evict, reprovision), then
         registry.meta lost and the documented rebuild: K3's entry and state
-        carry K1's record (fix round 7), so K1 brought back is seeded above
-        it: SEQ 300000 is never fresh again."""
+        carry K1's record, so K1 brought back is seeded above it: SEQ 300000 is
+        never fresh again."""
         self.provisioned()
         self.assertEqual(self.aka("ue1", 300000), (0, "fresh: accepted"))
         self.write_conf("ue1", IMSI1, K3)
@@ -1276,7 +1275,7 @@ class UsimHost(unittest.TestCase):
         self.assert_replay_refused(self.aka("ue1", 300000))
 
     def test_triple_loss_warns_cli(self):
-        """Fix round 7: registry.meta, ue1's entry and its state all lost
+        """registry.meta, ue1's entry and its state all lost
         (ue2's entry kept: a host set up): the rebuild, the refusal and the
         reprovision say that secrets used under that IMSI before would
         replay, so that only genuinely new ones may be given."""
@@ -1298,7 +1297,7 @@ class UsimHost(unittest.TestCase):
         self.assertIn("would replay", proc.stdout + proc.stderr)
 
     def test_unconfigured_at_rebuild_never_replays_cli(self):
-        """Fix round 8 (A4-I1, the adversarial re-check's UCcli): K1 at SEQ
+        """K1 at SEQ
         300000, the documented renewal to K3, ue2 on the host, K1 configured
         again and K3 evicted (its state stays); ue1 out of the configuration
         while registry.meta is lost and rebuilt; ue1 back with K1. The
@@ -1327,8 +1326,8 @@ class UsimHost(unittest.TestCase):
         self.assertNotIn("fresh: accepted", out)
 
     def test_entry_lost_new_secrets_then_old_secrets_refused_cli(self):
-        """A2-I1 (I2b): ue1's entry is lost, genuinely new K3 is
-        reprovisioned (case 4), then K1 comes back: K1's lease is unknown
+        """ue1's entry is lost, genuinely new K3 is
+        reprovisioned, then K1 comes back: K1's lease is unknown
         (its entry was lost while it ran): refused, new secrets needed,
         nothing changed; SEQ 70000 is never fresh again."""
         self.provisioned()
@@ -1349,7 +1348,7 @@ class UsimHost(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertNotIn("fresh", out)
 
-    # ---- the first start without a verb (owner rulings 2026-12-29) ----------
+    # ---- the first start without a verb ----------
 
     def prestart(self, name, env=None):
         """The unit's ExecStartPre for instance name."""

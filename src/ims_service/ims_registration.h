@@ -52,7 +52,7 @@ enum ims_reg_event {
      * set expired): an authentication failure (N1), never the P-CSCF's.
      * The first in a row: a new Call-ID, the state REGISTERING, the new
      * REGISTER to send at once; the next: counted, the retry delay
-     * (BACKOFF). TS 24.229 §5.1.1.5.1 (24229a.txt:5464-5467).
+     * (BACKOFF). TS 24.229 §5.1.1.5.1.
      */
     IMS_REG_EV_SEC_FAILED,
 };
@@ -87,8 +87,8 @@ struct ims_reg_identity {
  * Which kind of failure it was, read by whoever decides what to try next
  * (another P-CSCF, a longer wait). TS 24.229 §5.1.1.2.1 gives every 4xx,
  * 5xx or 6xx to a REGISTER without Retry-After the same RFC 5626 retry delay
- * (24229a.txt:5149-5152): the class names the failure, it does not change
- * that delay.
+ * (TS 24.229 §5.1.1.2.1): the class names the failure, it does not change that
+ * delay.
  */
 enum ims_reg_class {
     IMS_REG_CLASS_NONE = 0,         /* none, or the REGISTER never left the UE */
@@ -173,15 +173,15 @@ struct ims_reg_response {
 };
 
 /* P-CSCF addresses kept from the IMS session, in the network's order. The
- * engine keeps at most three of them (NAS_PCSCF_MAX: 24008.txt:34491, a UE
- * may ignore all but the first 3); this bound is at least that (asserted
- * in state_bridge.c), one slot to spare. */
+ * engine keeps at most three of them (NAS_PCSCF_MAX: TS 24.008 §10.5.6.3.1, a
+ * UE may ignore all but the first 3); this bound is at least that (asserted in
+ * state_bridge.c), one slot to spare. */
 #define IMS_REG_MAX_PCSCF 4
 
 /*
  * One known P-CSCF (TS 24.229 §5.1.9: "locally stored P-CSCF address"),
  * in the order the network gave it, the first of the highest priority
- * (24229a.txt:23798).
+ * (annex U.2.2.1C).
  */
 struct ims_reg_pcscf {
     uint8_t ip[4];
@@ -189,8 +189,8 @@ struct ims_reg_pcscf {
      * the text says for the failure that marked it. */
     uint64_t unavailable_until_ms;
     /* A Retry-After's mark: no initial registration via this P-CSCF before
-     * then, even when every known one is marked (24229a.txt:5137, 5139,
-     * 5987). The other marks are no such bar. 0: none. */
+     * then, even when every known one is marked (TS 24.229 §5.1.1.2.1,
+     * §5.1.2A.1.6). The other marks are no such bar. 0: none. */
     uint64_t held_until_ms;
     /* Tried in the current cycle (since the last 2xx, or since every
      * known one was tried): the retry delay waits only once all were. */
@@ -448,7 +448,7 @@ struct ims_registration {
      * failing together do not retry together. */
     uint32_t backoff_base_ms;
     uint32_t backoff_max_ms;
-    /* The "plus 5 minutes" of a retry-delay mark (24229a.txt:5127-5128). */
+    /* The "plus 5 minutes" of a retry-delay mark (TS 24.229 §5.1.1.2.1). */
     uint32_t mark_extra_ms;
     /* [ims] max_refresh_interval_s in ms, 0: none. The refresh comes no
      * later than this after a 2xx; it never moves the refresh past the
@@ -490,12 +490,12 @@ struct ims_registration {
     uint8_t pcscf_ip[4];
     /* The end of a 4xx, 5xx (not 503) or 6xx Retry-After's period: the
      * count of failures goes back to 0 if no initial registration starts
-     * before it (24229a.txt:5137). 0: none. */
+     * before it (TS 24.229 §5.1.1.2.1). 0: none. */
     uint64_t count_reset_at_ms;
     /* Counts the P-CSCF cycles that ended: a failure after which no known
      * P-CSCF is left that is neither the one used, tried in the cycle nor
-     * marked unavailable (24229a.txt:5132-5135, 5144-5145, 5364). Never
-     * reset: whoever follows the cycles compares two values. */
+     * marked unavailable (TS 24.229 §5.1.1.2.1, §5.1.1.4.1). Never reset:
+     * whoever follows the cycles compares two values. */
     uint32_t cycles_ended;
     /* Counts the failures of the flow to a P-CSCF that start an initial
      * registration over again (Timer F, a transport error, 305, a long
@@ -505,13 +505,13 @@ struct ims_registration {
     /* Of those, the flow failures of a REGISTER of its own (its Timer F or
      * a transport error): the flow is dead, and its IPsec security
      * associations go (the others keep them: the next initial REGISTER may
-     * use them, 24229a.txt:5021). Never reset, compared like flows_failed. */
+     * use them, TS 24.229 §5.1.1.2.1). Never reset, compared like flows_failed. */
     uint32_t register_flows_failed;
     /* The Retry-After bars of the last session's P-CSCFs, kept by
      * ims_reg_reset(): an address of a later list found here keeps its bar
      * until it ends ("shall not automatically attempt an initial
      * registration via ... the same P-CSCF for the amount of time
-     * indicated", 24229a.txt:5137, 5139, 5987: a new session does not
+     * indicated", TS 24.229 §5.1.1.2.1, §5.1.2A.1.6: a new session does not
      * shorten it). */
     struct ims_reg_bar kept_bars[IMS_REG_MAX_PCSCF];
     unsigned n_kept_bars;
@@ -570,8 +570,7 @@ enum ims_reg_event ims_reg_sec_failed(struct ims_registration *reg, int status,
  */
 void ims_reg_set_max_refresh(struct ims_registration *reg, uint32_t seconds);
 
-/* RFC 5626 §4.5 defaults (rfc5626.txt:1183-1201): base-time when every
- * flow failed, and max-time. */
+/* RFC 5626 §4.5 defaults: base-time when every flow failed, and max-time. */
 #define IMS_REG_BACKOFF_BASE_MS     30000u
 #define IMS_REG_BACKOFF_MAX_MS    1800000u
 
@@ -825,9 +824,9 @@ bool ims_reg_is_registered(const struct ims_registration *reg);
 
 /*
  * What follows a binding the network removed (its reg event, TS 24.229
- * §5.1.1.7, 24229a.txt:5694-5701): the binding goes at once, nothing is
- * sent for it, no failure is counted.
- *  - REREGISTER ("deactivated", 5700: "the UE shall start the initial
+ * §5.1.1.7): the binding goes at once, nothing is sent for it, no failure is
+ * counted.
+ *  - REREGISTER ("deactivated", §5.1.1.7: "the UE shall start the initial
  *    registration procedure"): an initial registration at once (a running
  *    Retry-After bar still waited for). When the binding it replaces was
  *    itself such a re-registration never refreshed since, the network
@@ -855,10 +854,10 @@ enum ims_reg_event ims_reg_network_removed(struct ims_registration *reg,
 
 /*
  * The network shortened the binding (its reg event's "shortened",
- * 24229a.txt:5554-5560): it now ends `expires_s` from now, and the refresh
+ * TS 24.229 §5.1.1.5A): it now ends `expires_s` from now, and the refresh
  * comes at the usual point of that lifetime (600 s before it above 1200 s,
- * else at half), never later than planned. A later end than the one known
- * is no shortening: nothing changes. False when nothing changed.
+ * else at half), never later than planned. A later end than the one known is
+ * no shortening: nothing changes. False when nothing changed.
  */
 bool ims_reg_shorten(struct ims_registration *reg, uint64_t expires_s,
                      uint64_t now_ms);

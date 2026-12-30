@@ -23,11 +23,11 @@
  *     once; the other not-forwarded causes (e for #28, g, h) release locally
  *     only.
  *     The fifth expiry of T3580 never asks for an update.
- *   - T3581 (§6.4.2.2, §6.4.2.5 a, 24501.txt:14068): 16 s from the send of
- *     the PDU SESSION MODIFICATION REQUEST of the QoS repair; four
- *     retransmissions of the same message with the same PSI and PTI, and
- *     the fifth expiry aborts the procedure with the PTI released, the
- *     session ACTIVE as it was, and nothing asked of 5GMM.
+ *   - T3581 (§6.4.2.2, §6.4.2.5 a): 16 s from the send of the PDU SESSION
+ *     MODIFICATION REQUEST of the QoS repair; four retransmissions of the same
+ *     message with the same PSI and PTI, and the fifth expiry aborts the
+ *     procedure with the PTI released, the session ACTIVE as it was, and
+ *     nothing asked of 5GMM.
  */
 #include "../src/ue_engine/ue_sm.h"
 #include "../src/ue_engine/ue_network_adapter.h"

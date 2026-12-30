@@ -25,7 +25,7 @@
 #define CONTACT "<sip:001010000000001@10.45.0.2:5060>;+g.3gpp.smsip"
 
 static const char *const k_seeds[] = {
-    /* rfc3680.txt:813-830 */
+    /* RFC 3680 §5.3 */
     "   <?xml version=\"1.0\"?>\n"
     "       <reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\"\n"
     "           xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n"
@@ -44,13 +44,13 @@ static const char *const k_seeds[] = {
     "           </contact>\n"
     "         </registration>\n"
     "       </reginfo>\n",
-    /* rfc3680.txt:1071-1075 */
+    /* RFC 3680 §6 */
     "   <?xml version=\"1.0\"?>\n"
     "   <reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\"\n"
     "                version=\"0\" state=\"full\">\n"
     "     <registration aor=\"sip:joe@example.com\" id=\"a7\" state=\"init\" />\n"
     "   </reginfo>\n",
-    /* rfc3680.txt:1101-1110 */
+    /* RFC 3680 §6 */
     "   <?xml version=\"1.0\"?>\n"
     "   <reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\"\n"
     "             version=\"1\" state=\"partial\">\n"

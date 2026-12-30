@@ -102,7 +102,7 @@ struct at_wake_stats {
 
 /* Called on the EP0 thread only. Return values: 0 or a negative errno, as
  * the state_bridge functions they wrap. */
-/* `vlte usim status` (S3-5e): never an id, an SQN, a RAND or a lease. */
+/* `vlte usim status`: never an id, an SQN, a RAND or a lease. */
 struct at_usim_info {
     uint64_t generation;
     const char *origin;         /* "new-declared", "migrated", ... */
@@ -114,7 +114,7 @@ struct at_usim_info {
 };
 
 /* The USIM verbs a running daemon carries out itself (its own files);
- * provisioning is root's, never the daemon's (review I-2). */
+ * provisioning is root's, never the daemon's. */
 enum at_usim_op { AT_USIM_RECOVER, AT_USIM_AKA_RESET };
 
 /* The IMS registration's recovery level ("none", "N1" to "N4") and the time
@@ -126,10 +126,9 @@ struct at_ims_recovery {
 };
 
 /*
- * `vlte ims status` and `vlte ims ipsec status|stats` (S3-30), as the IMS
- * service last published them, with their names and times left already
- * worked out: never a key, a salt, CK/IK, K or OPc. Strings are "" when
- * they do not apply.
+ * `vlte ims status` and `vlte ims ipsec status|stats`, as the IMS service last
+ * published them, with their names and times left already worked out: never a
+ * key, a salt, CK/IK, K or OPc. Strings are "" when they do not apply.
  */
 #define AT_IMS_URI_MAX 256
 struct at_ims_status {
@@ -249,38 +248,37 @@ struct at_ops {
      * status sections changes, host data binding included
      * (state_bridge_generation()). */
     uint32_t (*state_generation)(void *user);
-    /* The USIM state (S3-5d): status's sim.usim_state (NULL: omitted), and
-     * a generation bumped at each opening of it (the "usim" event). */
+    /* The USIM state: status's sim.usim_state (NULL: omitted), and a generation
+     * bumped at each opening of it (the "usim" event). */
     const char *(*usim_state)(void *user);
     uint32_t (*usim_generation)(void *user);
-    /* The USIM state administration (S3-5e, ctl `usim`). usim_info: 0
-     * and *out when the state is open, -ENOENT when it is not (no id, SQN,
-     * RAND or lease). usim_admin: 0 done, > 0 the enum usim_st_err of the
-     * module's refusal (its diagnosis in why), < 0 -errno (-EINVAL: not
-     * this instance's IMSI; -ENOENT: the state is not open; -ENODEV: no
+    /* The USIM state administration (ctl `usim`). usim_info: 0 and *out when the
+     * state is open, -ENOENT when it is not (no id, SQN, RAND or lease).
+     * usim_admin: 0 done, > 0 the enum usim_st_err of the module's refusal
+     * (its diagnosis in why), < 0 -errno (-EINVAL: not this instance's IMSI;
+     * -ENOENT: the state is not open; -ENODEV: no
      * SIM). NULL: not supported. */
     int (*usim_info)(void *user, struct at_usim_info *out);
     int (*usim_admin)(void *user, enum at_usim_op op, const char *arg, char *why,
                       size_t cap);
     /* Reads counters only: never takes the engine lock nor wakes it. */
     int (*wake_stats)(void *user, struct at_wake_stats *out);
-    /* The IMS status (S3-30), each read under the IMS service's own lock
-     * only (the registration and IPsec snapshots are copied one after the
-     * other: a change between the two moves the generation again): the
-     * generation of what the ims events carry (ims_service_generation),
-     * and the status: 0 and *out, or < 0 without an IMS service. NULL:
-     * not supported. The ctl `ims status` verb also reads usim_info
-     * (engine lock), never nested with these. */
+    /* The IMS status, each read under the IMS service's own lock only (the
+     * registration and IPsec snapshots are copied one after the other: a
+     * change between the two moves the generation again): the generation of
+     * what the ims events carry (ims_service_generation), and the status: 0
+     * and *out, or < 0 without an IMS service. NULL: not supported. The ctl
+     * `ims status` verb also reads usim_info (engine lock), never nested with
+     * these. */
     uint32_t (*ims_generation)(void *user);
     int (*ims_status)(void *user, struct at_ims_status *out);
     int (*ims_ipsec)(void *user, struct at_ims_ipsec *out);
-    /* The Wireshark export of the IPsec SAs (S3-32, ctl `ims ipsec export
-     * wireshark`): Wireshark esp_sa lines, one per SA of every set held,
-     * into buf (at most AT_IMS_EXPORT_MAX bytes are ever needed), *len
-     * its length. 0; -ENOENT no set; -ENODEV IPsec not required or no
-     * IMS; another negative errno on failure (ims_service_ipsec_export).
-     * buf then holds the ESP keys and salts: the caller wipes it and
-     * never logs it. NULL: not supported. */
+    /* The Wireshark export of the IPsec SAs (ctl `ims ipsec export wireshark`):
+     * Wireshark esp_sa lines, one per SA of every set held, into buf (at most
+     * AT_IMS_EXPORT_MAX bytes are ever needed), *len its length. 0; -ENOENT no
+     * set; -ENODEV IPsec not required or no IMS; another negative errno on
+     * failure (ims_service_ipsec_export). buf then holds the ESP keys and
+     * salts: the caller wipes it and never logs it. NULL: not supported. */
     int (*ims_ipsec_export)(void *user, char *buf, size_t cap, size_t *len);
 };
 

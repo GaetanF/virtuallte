@@ -71,10 +71,9 @@ struct ue_context {
     bool sim_ready;
     /* The durable USIM state (ue_usim_state.h), opened and owned by the
      * state bridge; NULL while it is not open, and then mm.usim_refused
-     * holds every registration back (S3-5d). Every Authentication Request
-     * is checked on it and recorded in it before it is answered (NR1b-2);
-     * without it none is answered. Not thread-safe: the engine thread
-     * only. */
+     * holds every registration back. Every Authentication Request is checked
+     * on it and recorded in it before it is answered; without it none is
+     * answered. Not thread-safe: the engine thread only. */
     struct usim_state *usim;
 
     struct ue_instance_config cfg;
@@ -234,7 +233,7 @@ struct ue_context {
     uint32_t sti_ack_base;
     /* How many times the link identity was renewed (status only). */
     uint32_t sti_renewals;
-    /* Cells the UE treats as barred (24501.txt:5182, TS 38.304 barred cell
+    /* Cells the UE treats as barred (TS 24.501 §5.4.1.3.7, TS 38.304 barred cell
      * rule), by gNB STI, until the engine time given: the transport's
      * selection leaves them out. In RAM only. */
     struct { uint64_t sti; uint64_t until_ms; } cell_bar[4];
@@ -272,10 +271,9 @@ struct ue_context {
     /* The PDU sessions whose user-plane resources were active when the
      * connection failed while RRC was CONNECTED (bit n = PSI n), read before
      * the failure released them: the update of §5.5.1.3.2 f names them in
-     * its Uplink data status (24501.txt:8037). A failure that interrupts
-     * that update adds its own (the retry is the same update); the update's
-     * Accept or Reject, a recovery by service request instead, and radio off
-     * clear it. */
+     * its Uplink data status. A failure that interrupts that update adds its
+     * own (the retry is the same update); the update's Accept or Reject, a
+     * recovery by service request instead, and radio off clear it. */
     uint16_t up_active_at_ll_failure;
     /* The service request that recovers the connection a failure took
      * (§5.6.1.1 i) was refused by a timer (T3346, T3525) or a forbidden
@@ -324,7 +322,7 @@ struct ue_context {
      * verified with the current 5G NAS security context); cleared when the
      * connection is released, locally or by the network, and at radio off.
      * From then on the UE processes no downlink that did not pass the
-     * integrity check (§4.4.4.2, 24501.txt:1111). */
+     * integrity check (§4.4.4.2). */
     bool secure_exchange_established;
     /* An uplink was not sent because the UL NAS COUNT is at its wrap
      * (§4.4.3.5): the tick releases N1 locally and deletes the ngKSI of
@@ -349,24 +347,21 @@ struct ue_context {
 
     /*
      * The 5G AKA challenge the UE answered, kept in the volatile memory of
-     * the ME (TS 24.501 §5.4.1.3.3, 24501.txt:5076): the RAND with its
-     * RES*, so that an identical Authentication Request is answered with
-     * the stored RES* and the USIM is not asked again. Set only once the
-     * challenge is accepted and recorded in the USIM state, just before its
-     * Authentication Response is sent (design §9.8, steps 4 to 6), and
-     * given again only while its partial context is still the non-current
-     * one; deleted when an Authentication Failure is sent (§5.4.1.3.6), on the
-     * accepted messages and the events of §5.4.1.3.3 a-d, and on T3516's
-     * expiry (auth_challenge_ms + 30 s: the one clock of T3516, started when
-     * a RAND goes to the USIM, not by a stored answer). The AUTN and ngKSI are kept with the RAND: the
-     * stored answer is for that authentication context only, never for the
-     * RAND alone.
+     * the ME (TS 24.501 §5.4.1.3.3): the RAND with its RES*, so that an identical
+     * Authentication Request is answered with the stored RES* and the USIM is not asked
+     * again. Set only once the challenge is accepted and recorded in the USIM state,
+     * just before its Authentication Response is sent, and given again only while its
+     * partial context is still the non-current one; deleted when an Authentication
+     * Failure is sent (§5.4.1.3.6), on the accepted messages and the events of
+     * §5.4.1.3.3 a-d, and on T3516's expiry (auth_challenge_ms + 30 s: the one clock of
+     * T3516, started when a RAND goes to the USIM, not by a stored answer). The AUTN
+     * and ngKSI are kept with the RAND: the stored answer is for that authentication
+     * context only, never for the RAND alone.
      */
     struct {
         bool valid;
-        /* The challenge was valid but the USIM state did not record it
-         * (design §9.8, step 4): no RES* is kept, and a retransmission of
-         * it is not answered. */
+        /* The challenge was valid but the USIM state did not record it: no RES* is
+         * kept, and a retransmission of it is not answered. */
         bool refused;
         uint8_t rand[16];
         uint8_t autn[16];
@@ -378,7 +373,7 @@ struct ue_context {
         uint32_t sec_gen;
     } auth_stored;
     /* Challenges refused because their RAND is in the USIM state's ring of
-     * accepted RANDs while their SQN is fresh (design §9.8). */
+     * accepted RANDs while their SQN is fresh. */
     uint32_t auth_rand_seen_refused;
 
     /* NAS security context (REAL backend) */

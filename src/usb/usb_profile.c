@@ -6,7 +6,7 @@
 #include <strings.h>
 
 /*
- * Historical configuration (cc12dbe usb_transport.c): 4 interfaces, bus/self
+ * Historical configuration, kept byte for byte: 4 interfaces, bus/self
  * powered, 100 mA. MBIM: IAD + control interface (CDC header, union, MBIM
  * functional descriptor with wMaxControlMessage 4096, MBIM extended) with the
  * 0x81 notification endpoint, data interface alt 0 (none) / alt 1 (0x02, 0x83

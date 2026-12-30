@@ -4,8 +4,7 @@
  * 64*T1 = 3200 ms) and a scaled retry delay:
  *
  *   - one SUBSCRIBE to reg after an initial registration, as TS 24.229
- *     §5.1.1.3 writes it (24229a.txt:5250-5261), refreshed on the
- *     registration's deadline model (5267);
+ *     §5.1.1.3 writes it, refreshed on the registration's deadline model;
  *   - a SUBSCRIBE refused or failed leaves the registration as it is, and
  *     is never retried in a loop;
  *   - a new registration ends the old subscription locally and makes a
@@ -198,11 +197,11 @@ static void capture_stop(char *out, size_t cap)
 /* ------------------------------------------------------------------------ */
 
 /*
- * After the 2xx to the initial REGISTER, one SUBSCRIBE (24229a.txt:5250):
- * for the default public user identity, the first P-Associated-URI entry
- * (5085, 5254), in the Request-URI, From and To (5257-5259), Event reg
- * (5260), Expires 600 000 (5261); via the Service-Route like any request
- * after registration, from the registered Contact, on a Call-ID of its own.
+ * After the 2xx to the initial REGISTER, one SUBSCRIBE (TS 24.229 §5.1.1.3):
+ * for the default public user identity, the first P-Associated-URI entry, in
+ * the Request-URI, From and To (§5.1.1.3), Event reg, Expires 600 000; via the
+ * Service-Route like any request after registration, from the registered
+ * Contact, on a Call-ID of its own.
  */
 static void test_subscribe_after_register(void)
 {
@@ -248,10 +247,10 @@ static void test_subscribe_after_register(void)
 }
 
 /*
- * The refresh on the deadline model (24229a.txt:5267): a subscription of
- * 4 s (1200 s or less) is refreshed when half of it has elapsed, in its
- * dialog (the notifier's tag in To, its Contact as the Request-URI, the
- * next CSeq), and the worker wakes for it, not in between.
+ * The refresh on the deadline model (TS 24.229 §5.1.1.3): a subscription of 4
+ * s (1200 s or less) is refreshed when half of it has elapsed, in its dialog
+ * (the notifier's tag in To, its Contact as the Request-URI, the next CSeq),
+ * and the worker wakes for it, not in between.
  */
 static void test_subscribe_refresh_deadline(void)
 {
@@ -425,12 +424,11 @@ static void test_subscribe_refused_registration_untouched(void)
  * A SUBSCRIBE with no answer at all ends on Timer F in "Trying". It was
  * sent from the registered contact: TS 24.229 §5.1.2A.1.6 makes that
  * contact "not bound to any public user identity" for any such request
- * (24229a.txt:5956-5965), so the initial registration follows, as for a
- * MESSAGE, and subscribes again (5250-5253: after each initial
- * registration). A second such end in a row holds the next SUBSCRIBE until
- * a re-REGISTER is answered: a core that never answers SUBSCRIBE costs two
- * losses, then one per refresh period, never a register, subscribe,
- * time-out loop.
+ * (§5.1.2A.1.6), so the initial registration follows, as for a MESSAGE, and
+ * subscribes again (§5.1.1.3: after each initial registration). A second such
+ * end in a row holds the next SUBSCRIBE until a re-REGISTER is answered: a
+ * core that never answers SUBSCRIBE costs two losses, then one per refresh
+ * period, never a register, subscribe, time-out loop.
  */
 static void test_subscribe_timer_f_loses_contact(void)
 {
@@ -502,10 +500,10 @@ static struct ims_service *held_by_503(struct sip_peer *peer)
 
 /*
  * A SUBSCRIBE answered 503 without Retry-After: the contact is not bound
- * (24229a.txt:5967-5976, as for any request sent from it), an initial
- * registration follows and subscribes again; the second 503 in a row holds
- * the next SUBSCRIBE until a re-REGISTER's 2xx: two losses, then none,
- * not a register, subscribe, 503 loop.
+ * (TS 24.229 §5.1.2A.1.6, as for any request sent from it), an initial
+ * registration follows and subscribes again; the second 503 in a row holds the
+ * next SUBSCRIBE until a re-REGISTER's 2xx: two losses, then none, not a
+ * register, subscribe, 503 loop.
  */
 static void test_subscribe_503_no_loop(void)
 {
@@ -527,8 +525,8 @@ static void test_subscribe_503_no_loop(void)
  * The hold after two lost-contact ends in a row is lifted by a new
  * context, each a fact pushed from outside the subscription: a new IMS
  * session, IMS enabled again, a new P-CSCF list, a new address. The initial
- * registration it brings subscribes again (24229a.txt:5250-5253), and the
- * run starts over: bounded the same way (two at most per context).
+ * registration it brings subscribes again (TS 24.229 §5.1.1.3), and the run
+ * starts over: bounded the same way (two at most per context).
  */
 static void test_subscribe_held_lifted_by_new_context(void)
 {
@@ -590,7 +588,7 @@ static void test_subscribe_held_lifted_by_new_context(void)
  * of registration refreshes, one again only after a new registration. Any
  * other refusal: one again at the next 2xx to a REGISTER, one per
  * registration at most. A 503's Retry-After: none before it ends
- * (24229a.txt:5724).
+ * (TS 24.229 §5.1.2.2).
  */
 static void test_subscribe_no_retry_loop(void)
 {
@@ -766,10 +764,10 @@ static int subscribed(struct ims_service *svc, struct sip_peer *peer)
 
 /*
  * A NOTIFY that belongs to no subscription of ours is answered 481
- * (rfc6665.txt:752-756), where it used to be 405: before any subscription,
- * on another Call-ID, to another tag of ours, from another notifier tag
- * once the dialog is set, for another event package. The subscription is
- * untouched by them.
+ * (RFC 6665 §4.1.3), where it used to be 405: before any subscription, on
+ * another Call-ID, to another tag of ours, from another notifier tag once the
+ * dialog is set, for another event package. The subscription is untouched by
+ * them.
  */
 static void test_notify_unknown_dialog_481(void)
 {
@@ -839,8 +837,8 @@ static void test_notify_unknown_dialog_481(void)
 /*
  * A NOTIFY of the subscription's dialog: 200, its body read (a full
  * document, our contact active and registered: nothing changes), its
- * Subscription-State's expires taken as the duration (24229a.txt:5712).
- * One out of order (a lower CSeq than the last) is answered 500.
+ * Subscription-State's expires taken as the duration (TS 24.229 §5.1.2.1). One
+ * out of order (a lower CSeq than the last) is answered 500.
  */
 static void test_notify_routed_200(void)
 {
@@ -878,7 +876,7 @@ static void test_notify_routed_200(void)
     finish(svc);
 
     /* A document more than one version higher, partial: processed, and a
-     * refresh at once for the full state (rfc3680.txt:770-774). */
+     * refresh at once for the full state (RFC 3680 §5.2). */
     {
         static struct sip_peer p2;
         struct ims_service *s2 = start(&p2, false, 0, NULL);
@@ -907,8 +905,8 @@ static void test_notify_routed_200(void)
 }
 
 /*
- * Subscription-State terminated ends the subscription (rfc6665.txt:
- * 797-806); the next one as its reason says (808-865), never in a loop:
+ * Subscription-State terminated ends the subscription (RFC 6665 §4.1.3); the
+ * next one as its reason says (808-865), never in a loop:
  * "deactivated" a new one at once, but only once until the next 2xx to a
  * REGISTER; "rejected" none until a new registration; "probation" with a
  * retry-after none before it ends, then at a registration's 2xx.
@@ -1042,11 +1040,11 @@ static int not_registered(void *ud)
 
 /*
  * The registration terminated, our contact terminated "deactivated"
- * (24229a.txt:5696, 5700: "the UE shall start the initial registration
- * procedure"): deregistered, and an initial REGISTER (a new Call-ID) at
- * once; a new subscription after it. Deactivated again before the new
- * binding was ever refreshed: the next one waits (W = 2 x base-time, drawn
- * in 50..100 %), no re-register loop.
+ * (TS 24.229 §5.1.1.7: "the UE shall start the initial registration
+ * procedure"): deregistered, and an initial REGISTER (a new Call-ID) at once;
+ * a new subscription after it. Deactivated again before the new binding was
+ * ever refreshed: the next one waits (W = 2 x base-time, drawn in 50..100 %),
+ * no re-register loop.
  */
 static void test_notify_terminated_reregisters(void)
 {
@@ -1092,7 +1090,7 @@ static void test_notify_terminated_reregisters(void)
 }
 
 /*
- * Our contact active, "shortened" with expires (24229a.txt:5554-5560):
+ * Our contact active, "shortened" with expires (TS 24.229 §5.1.1.5A):
  * the binding's end moves to it and the re-REGISTER comes at its usual
  * point (half of 4 s), on the same Call-ID. An end later than the one
  * known is no shortening: nothing moves.
@@ -1131,7 +1129,7 @@ static void test_notify_shortened_adjusts_expiry(void)
 
 /*
  * Our contact active and registered, created or refreshed (with or
- * without an expires): the binding is left unchanged (24229a.txt:5699);
+ * without an expires): the binding is left unchanged (TS 24.229 §5.1.1.7);
  * nothing is sent, no timer is reset, no action counted.
  */
 static void test_notify_refreshed_does_nothing(void)
@@ -1166,7 +1164,7 @@ static void test_notify_refreshed_does_nothing(void)
 /*
  * The identity registered is the temporary IMPU (no [ims] impu), which the
  * network may bar: the S-CSCF lists only non-barred identities
- * (24229a.txt:8897). Our binding is found through a P-Associated-URI
+ * (TS 24.229 §5.4.1.5). Our binding is found through a P-Associated-URI
  * identity; a registration of an identity that is not ours does nothing.
  */
 static void test_notify_match_via_pau_identity(void)
@@ -1216,10 +1214,9 @@ static void test_notify_match_via_pau_identity(void)
 
 /*
  * The registration of our identity terminated, our contact not listed in
- * it: the identity holds no binding (24229a.txt:8882-8886), so it counts
- * as deregistered. No event says more: the next initial registration
- * after the retry delay (no failure counted: W = base-time, 0.5..1 s
- * here), not at once.
+ * it: the identity holds no binding (TS 24.229 §5.4.1.5), so it counts as
+ * deregistered. No event says more: the next initial registration after the
+ * retry delay (no failure counted: W = base-time, 0.5..1 s here), not at once.
  */
 static void test_notify_registration_terminated_contact_absent(void)
 {

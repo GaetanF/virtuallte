@@ -1,5 +1,5 @@
 /*
- * usim_state_bridge_test: the USIM state at the instance's start (S3-5d).
+ * usim_state_bridge_test: the USIM state at the instance's start.
  *
  * Built twice from this file:
  * - with -DUSIM_STATE_TESTING (usim_state_bridge_test): a real state bridge
@@ -360,9 +360,8 @@ static void test_bridge_no_registration_migration_pending(void)
     stop_bridge();
 }
 
-/* The refusal hints follow the module and the S3-5e amendment (review
- * I2): a lost entry or another identity (case 4), registry.meta invalid
- * with states (case 3) or without any (case 5). */
+/* The refusal hints follow the module: a lost entry or another identity,
+ * registry.meta invalid with states or without any. */
 static void test_bridge_refusal_hints(void)
 {
     prepare(SC_ENTRY_LOST);
@@ -375,8 +374,8 @@ static void test_bridge_refusal_hints(void)
     expect_no_registration_hint("registry", "vlte usim recover --rebuild-registry",
                                 "--new-secrets");
     stop_bridge();
-    /* Without any state (review I-3): the rebuild first, reprovision then;
-     * never reprovision alone, which ctx_open refuses in this state. */
+    /* Without any state: the rebuild first, reprovision then; never reprovision
+     * alone, which ctx_open refuses in this state. */
     prepare(SC_META_CORRUPT_NO_STATE);
     expect_no_registration_hint("registry", "vlte usim recover --rebuild-registry confirm "
                                 "(root), then vlte usim reprovision --new-secrets", NULL);
@@ -400,8 +399,8 @@ static void test_registration_starts_when_state_ok(void)
 /* The bridge's side of `vlte status`/events: the state name, and a
  * generation bumped when the state changes (start, then a host request
  * that finds another state). A host that retries into the same refusal
- * gets no new ERROR line, no event and no registration INFO (review M1,
- * M2); the reopen itself stays. The ctl rendering is in ctl_cmd_test. */
+ * gets no new ERROR line, no event and no registration INFO; the reopen itself
+ * stays. The ctl rendering is in ctl_cmd_test. */
 static void test_usim_state_error_in_status_and_event(void)
 {
     uint32_t g0, g1, g2, g3;
@@ -459,10 +458,9 @@ static void test_usim_state_error_in_status_and_event(void)
     CHECK_STR(state_bridge_usim_state(), "none");
 }
 
-/* S3-5d follow-up (b), amendment 2026-12-14: the same state code with
- * another command that resolves it is a change: a new ERROR and an event
- * (here registry.meta missing, case 3, then rebuilt without this USIM's
- * entry, case 4/5: "registry" both times). */
+/* The same state code with another command that resolves it is a change: a new
+ * ERROR and an event (here registry.meta missing, then rebuilt without this
+ * USIM's entry: "registry" both times). */
 static void test_bridge_new_error_when_command_changes(void)
 {
     uint32_t g0, g1, g2;
@@ -477,8 +475,8 @@ static void test_bridge_new_error_when_command_changes(void)
     usim_state_name(cfg.sim.imsi, h);
     PATHF(path, "%s/entry-%s", tt.reg, h);
     CHECK(unlink(path) == 0);
-    /* This USIM's state file is still there (review M-1: a rebuild with no
-     * entry left needs a configured state, else it names setup-host). */
+    /* This USIM's state file is still there (a rebuild with no entry left needs a
+     * configured state, else it names setup-host). */
     struct usim_configured uc = { .imsi = cfg.sim.imsi, .state_dir = tt.sd };
     CHECK(usim_tt_identity(&cfg, uc.id) == 0);
     CHECK(usim_registry_rebuild(&tt.p, &uc, 1, NULL) == USIM_ST_OK);
@@ -501,11 +499,11 @@ static void test_bridge_new_error_when_command_changes(void)
     stop_bridge();
 }
 
-/* vlte usim and the daemon (S3-5e, review I-2): provisioning is root's, by
- * virtuallte-usim, with the daemon running; the daemon opens the state at
- * the next request that needs a registration, and the gate opens; a second
- * provisioning is refused; recover and aka-reset run on the
- * daemon's own state; status carries no id, SQN or RAND. */
+/* vlte usim and the daemon: provisioning is root's, by virtuallte-usim, with
+ * the daemon running; the daemon opens the state at the next request that
+ * needs a registration, and the gate opens; a second provisioning is refused;
+ * recover and aka-reset run on the daemon's own state; status carries no id,
+ * SQN or RAND. */
 static void test_usim_provisioned_by_root_then_aka_allowed(void)
 {
     char why[512];
@@ -753,7 +751,7 @@ static void test_attach_needs_usim_state(void)
     stop_bridge();
 }
 
-/* --- a downlink Authentication Request while refused (review C1) ---------- */
+/* --- a downlink Authentication Request while refused ---------- */
 
 #include "../src/common/log.h"
 #include "../src/common/vlte_crypto.h"
@@ -798,8 +796,7 @@ static int unhex(const char *h, uint8_t *o, int n)
  * RLS PDU (no Authentication Response, no RES*), no challenge computed
  * (the crypto channel, on for this test, stays silent). The UE has no RRC
  * connection (it starts none without the state), so the DL-DCCH message
- * is dropped by RRC before NAS (918ce15). The NAS gate itself, on a
- * connection, is
+ * is dropped by RRC before NAS. The NAS gate itself, on a connection, is
  * test_usim_gate_drops_auth_request_on_connection (ue_engine_ran_test). */
 static void test_bridge_refused_ignores_authentication_request(void)
 {
@@ -884,8 +881,8 @@ static void test_bridge_refused_ignores_authentication_request(void)
 #include "../src/at/at_engine.h"
 #include "../src/ims_service/ims_service.h"
 
-/* vlte ims (S3-30): the view of the IMS service's snapshots, named, with
- * the times left on the service's clock; a key-free copy. */
+/* vlte ims: the view of the IMS service's snapshots, named, with the times
+ * left on the service's clock; a key-free copy. */
 static void test_ims_view_names_and_times(void)
 {
     struct ims_service_reg_info ri;
@@ -1106,7 +1103,7 @@ static void test_production_refuses_other_bases(void)
 #endif
     /* Never inside an instance's systemd directories (RuntimeDirectory=
      * and StateDirectory=virtuallte/%i): an instance named after them
-     * would remove them when it stops (review I3). */
+     * would remove them when it stops. */
     CHECK(strncmp(USIM_REGISTRY_DIR, "/var/lib/virtuallte/", 20) != 0 &&
           strncmp(USIM_REGISTRY_DIR, "/run/virtuallte/", 16) != 0);
     CHECK(strncmp(USIM_LOCK_DIR, "/var/lib/virtuallte/", 20) != 0 &&
@@ -1143,7 +1140,7 @@ static void test_production_refuses_other_bases(void)
         CHECK(st == NULL);      /* no handle on a refusal */
     }
     if (getgrnam(USIM_GROUP) == NULL) {
-        /* D8: no group, the host is not set up (as registry.meta absent). */
+        /* No group, the host is not set up (as registry.meta absent). */
         CHECK(r == USIM_ST_MIGRATION_PENDING);
         CHECK(error_line_with(log, USIM_GROUP, "vlte usim setup-host"));
     }
@@ -1325,9 +1322,9 @@ static void test_unit_tmpfiles_sysusers_text(void)
           strstr(d, "usr/lib/sysusers.d/virtuallte-usim.conf"));
 }
 
-/* Root, on a host prepared for it (the VM qualification): the canonical
- * directories made by tmpfiles (or by setup-host), the group by sysusers;
- * setup-host, provisioning and an open, all on the production paths. */
+/* Root, on a host prepared for it (a disposable VM): the canonical directories
+ * made by tmpfiles (or by setup-host), the group by sysusers; setup-host,
+ * provisioning and an open, all on the production paths. */
 static void test_production_canonical_paths_root(void)
 {
     const char *on = getenv("VLTE_USIM_PROD_ROOT_TEST");

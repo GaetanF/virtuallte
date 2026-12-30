@@ -1,6 +1,6 @@
 /*
- * Isochronous qualification device for the built-in USB/IP server. Test tool
- * only, never part of a product profile.
+ * Isochronous test device for the built-in USB/IP server. Test tool only,
+ * never part of a product profile.
  *
  * One vendor interface: alt 0 without endpoints, alt 1 with an isochronous
  * IN (0x81) and OUT (0x02) endpoint, 32 bytes every 1 ms (high speed,

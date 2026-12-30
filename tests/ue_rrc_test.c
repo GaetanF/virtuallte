@@ -1,14 +1,13 @@
 /*
  * The UE identity in RRC connection establishment.
  *
- * 38331.txt:3045-3049 (§5.3.3.3): "if upper layers provide a 5G-S-TMSI:
+ * TS 38.331 §5.3.3.3: "if upper layers provide a 5G-S-TMSI:
  * set the ue-Identity to ng-5G-S-TMSI-Part1; else: draw a 39-bit random
  * value in the range 0..2^39-1 and set the ue-Identity to this value".
- * 38331.txt:3130-3135 (§5.3.3.4): "if upper layers provide a 5G-S-TMSI: if
- * the RRCSetup is received in response to an RRCSetupRequest: set the
- * ng-5G-S-TMSI-Value to ng-5G-S-TMSI-Part2".
- * 38331.txt:16616-16617: "ng-5G-S-TMSI-Part1: The rightmost 39 bits of
- * 5G-S-TMSI"; 16561-16562: "ng-5G-S-TMSI-Part2: The leftmost 9 bits of
+ * §5.3.3.4: "if upper layers provide a 5G-S-TMSI: if the RRCSetup
+ * is received in response to an RRCSetupRequest: set the ng-5G-S-TMSI-Value to
+ * ng-5G-S-TMSI-Part2". TS 38.331 §6.2.2: "ng-5G-S-TMSI-Part1: The rightmost 39
+ * bits of 5G-S-TMSI"; §6.2.2: "ng-5G-S-TMSI-Part2: The leftmost 9 bits of
  * 5G-S-TMSI".
  *
  * The messages are read back with tests/rrc_ul_reader.h, which decodes by
@@ -118,8 +117,8 @@ static void test_setup_complete_part2(void)
 }
 
 /*
- * SIB1 on BCCH-DL-SCH (TS 38.331 §6.2.2, 38331.txt:16901; PLMN-IdentityInfo
- * 34820, PLMN-Identity 34787, TrackingAreaCode 42673, CellIdentity 23899).
+ * SIB1 on BCCH-DL-SCH (TS 38.331 §6.2.2; PLMN-IdentityInfo, PLMN-Identity,
+ * TrackingAreaCode, CellIdentity).
  *
  * The first vector is what an unmodified UERANSIM v3.4.0 gNB broadcasts
  * (src/gnb/rrc/broadcast.cpp ConstructSib1Message: the optional uac-
@@ -168,9 +167,9 @@ static void test_sib1_ueransim_broadcast(void)
 
 /*
  * Two PLMN-IdentityInfo; the first has two PLMNs, the second 208 93 with the
- * MCC absent (it takes the one before, 38331.txt:34791), a TAC of 0x0A0B0C;
- * the second info is another PLMN with its TAC 2. Built by hand like the
- * first (0 1 | 00000001000 | 0 0 | 0001 | info1 | info2).
+ * MCC absent (it takes the one before, TS 38.331 §6.3.2), a TAC of 0x0A0B0C;
+ * the second info is another PLMN with its TAC 2. Built by hand like the first
+ * (0 1 | 00000001000 | 0 0 | 0001 | info1 | info2).
  */
 static const uint8_t SIB1_TWO_INFOS[] = {
     0x40, 0x40, 0x28, 0x64, 0x10, 0x01, 0x24, 0xc2, 0x82, 0xc3, 0x00, 0x00,
@@ -257,11 +256,10 @@ static void test_sib1_not_sib1_and_damage(void)
 }
 
 /*
- * Both lists of the SIB1 are SIZE (1..maxPLMN) with maxPLMN 12 (38331-j40,
- * PLMN-IdentityInfoList 34818, maxPLMN 58979): the 4-bit count of the
- * constrained length has 12 to 15 as values the ASN.1 does not allow. A
- * list of 12 is read whole, a count of 13 is refused as malformed, not cut
- * to 12.
+ * Both lists of the SIB1 are SIZE (1..maxPLMN) with maxPLMN 12 (TS 38.331):
+ * the 4-bit count of the constrained length has 12 to 15 as values the ASN.1
+ * does not allow. A list of 12 is read whole, a count of 13 is refused as
+ * malformed, not cut to 12.
  */
 static size_t sib1_bits_to_bytes(const char *bits, uint8_t *out)
 {

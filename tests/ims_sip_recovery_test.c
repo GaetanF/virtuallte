@@ -402,10 +402,10 @@ static bool invite_answer_loses(struct sip_peer *peer, struct ims_service *svc,
 }
 
 /*
- * TS 24.229 §5.1.2A.1.6 (24229a.txt:5953-5957): Timer F of a MESSAGE in
- * "Trying" makes the contact "not bound". The service drops the
- * registration as soon as Timer F fires, then registers again with a new
- * Call-ID; the SMS fails and is never sent again (one MESSAGE transaction).
+ * TS 24.229 §5.1.2A.1.6: Timer F of a MESSAGE in "Trying" makes the contact
+ * "not bound". The service drops the registration as soon as Timer F fires,
+ * then registers again with a new Call-ID; the SMS fails and is never sent
+ * again (one MESSAGE transaction).
  */
 static void test_timer_f_invalidates(void)
 {
@@ -651,8 +651,8 @@ static bool answer_loses(struct sip_peer *peer, struct ims_service *svc,
 }
 
 /*
- * 24229a.txt:5968-5972: a 503 without Retry-After to a request from the
- * bound contact: "not bound", initial registration.
+ * TS 24.229 §5.1.2A.1.6: a 503 without Retry-After to a request from the bound
+ * contact: "not bound", initial registration.
  */
 static void test_503_without_retry_after_invalidates(void)
 {
@@ -673,11 +673,11 @@ static void test_503_without_retry_after_invalidates(void)
 }
 
 /*
- * 24229a.txt:5981-5983, 5997: a Retry-After above Timer F (non-INVITE),
- * 64*T1 = 32 s with RFC 3261's T1 whatever the scaled test timers, loses
- * the binding; at or below it, the UE "continues using" the P-CSCF and
- * nothing is sent again. Retry-After is read as RFC 3261 §20.33 has it:
- * delta-seconds, then an optional comment and parameters.
+ * TS 24.229 §5.1.2A.1.6: a Retry-After above Timer F
+ * (non-INVITE), 64*T1 = 32 s with RFC 3261's T1 whatever the scaled test
+ * timers, loses the binding; at or below it, the UE "continues using" the
+ * P-CSCF and nothing is sent again. Retry-After is read as RFC 3261 §20.33 has
+ * it: delta-seconds, then an optional comment and parameters.
  */
 static void test_503_retry_after_threshold(void)
 {
@@ -701,8 +701,8 @@ static void test_503_retry_after_threshold(void)
     assert(i.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
            i.loss.has_retry_after && i.loss.retry_after_s == 33);
     /* The only P-CSCF is "unavailable for the time indicated by the
-     * Retry-After header field" (24229a.txt:5987): no REGISTER to it after
-     * the retry delay (1..2 s here) nor 5 s later; not before the 33 s. */
+     * Retry-After header field" (TS 24.229 §5.1.2A.1.6): no REGISTER to it
+     * after the retry delay (1..2 s here) nor 5 s later; not before the 33 s. */
     ms_sleep(5000);
     assert(peer_count(&peer, "REGISTER") == 1 && !ims_service_registered(svc));
     finish(svc);
@@ -717,7 +717,7 @@ static void test_503_retry_after_threshold(void)
     assert(peer_count(&peer, "MESSAGE") == 1);
     finish(svc);
 
-    /* An INVITE: the same bound, as Timer B (5982-5983). */
+    /* An INVITE: the same bound, as Timer B (TS 24.229 §5.1.2A.1.6). */
     svc = start(&peer, true, 0, true);
     assert(!invite_answer_loses(&peer, svc, (struct peer_rule){
         .code = 503, .has_retry_after = true, .retry_after_s = 32 }));
@@ -770,12 +770,12 @@ static const char k_restoration_body[] =
     "</alternative-service></ims-3gpp>\r\n";
 
 /*
- * 24229a.txt:5936-5946: a 504 whose P-Asserted-Identity is a URI of the
- * Service-Route (or of the Path) received at registration, with
- * Content-Type application/3gpp-ims+xml and an <ims-3gpp> body asking for
- * "restoration" / "initial-registration": initial registration. URIs are
- * compared as URIs (RFC 3261 §19.1.4), not as text. Any condition missing:
- * an ordinary failure, the registration stays.
+ * TS 24.229 §5.1.2A.1.6: a 504 whose P-Asserted-Identity is a URI of the
+ * Service-Route (or of the Path) received at registration, with Content-Type
+ * application/3gpp-ims+xml and an <ims-3gpp> body asking for "restoration" /
+ * "initial-registration": initial registration. URIs are compared as URIs (RFC
+ * 3261 §19.1.4), not as text. Any condition missing: an ordinary failure, the
+ * registration stays.
  */
 static void test_504_restoration_invalidates(void)
 {
@@ -860,10 +860,9 @@ static void test_504_restoration_invalidates(void)
 /* ------------------------------------------------------------------------ */
 
 /*
- * TS 24.229 §5.1.2A.1.6 (24229a.txt:5955): Timer B of an INVITE in
- * "Calling", through the INVITE session's transaction callback, loses the
- * binding like Timer F of a MESSAGE. The call ends (408 from the session);
- * the INVITE is never sent again.
+ * TS 24.229 §5.1.2A.1.6: Timer B of an INVITE in "Calling", through the INVITE
+ * session's transaction callback, loses the binding like Timer F of a MESSAGE.
+ * The call ends (408 from the session); the INVITE is never sent again.
  */
 static void test_timer_b_invalidates(void)
 {
@@ -1151,7 +1150,7 @@ static void test_ims_off_and_on_between_looks_seen(void)
  * On the wire: a 503 with Retry-After 2 to the initial REGISTER, then a
  * 500 with Retry-After 5: the next REGISTER never before the Retry-After,
  * at most 10 % after it (the scaled retry delay, 1..2 s then 2..4 s, is
- * shorter here). 24229a.txt:5137, 5138-5146; RFC 3261 §20.33.
+ * shorter here). TS 24.229 §5.1.1.2.1; RFC 3261 §20.33.
  */
 static void test_retry_after_honoured(void)
 {
@@ -1187,8 +1186,8 @@ static void test_retry_after_honoured(void)
 /*
  * On the wire: a 423 with Min-Expires to the initial REGISTER is answered
  * at once by the same registration (Call-ID, next CSeq) asking for the
- * Min-Expires (24229a.txt:5123-5124); no failure is counted; the refresh
- * asks for it again.
+ * Min-Expires (TS 24.229 §5.1.1.2.1); no failure is counted; the refresh asks
+ * for it again.
  */
 static void test_423_uses_min_expires(void)
 {
@@ -1239,12 +1238,12 @@ static bool call_live(struct ims_service *svc, uint32_t id)
 }
 
 /*
- * On the wire (24229a.txt:5350): a re-REGISTER answered `status` is
+ * On the wire (TS 24.229 §5.1.1.4.1): a re-REGISTER answered `status` is
  * followed at once by an initial REGISTER on a new Call-ID. Registered
  * throughout that first attempt (no change seen by the frontends, the
- * generation unchanged), a ringing call kept; the attempt unanswered
- * (Timer F), the registration goes, the call still kept, and the next
- * initial REGISTER comes after the retry delay.
+ * generation unchanged), a ringing call kept; the attempt unanswered (Timer
+ * F), the registration goes, the call still kept, and the next initial
+ * REGISTER comes after the retry delay.
  */
 static void reregister_on_the_wire(int status)
 {
@@ -1324,10 +1323,10 @@ static void test_reregister_504_initial_registration(void)
 }
 
 /*
- * On the wire (24229a.txt:5351-5357): a 305 to the re-REGISTER, its
- * Contact naming another proxy. The registration is left at once; the
- * next initial REGISTER, on a new Call-ID, goes to the P-CSCF the service
- * knows, never to the Contact, after the retry delay.
+ * On the wire (TS 24.229 §5.1.1.4.1): a 305 to the re-REGISTER, its Contact
+ * naming another proxy. The registration is left at once; the next initial
+ * REGISTER, on a new Call-ID, goes to the P-CSCF the service knows, never to
+ * the Contact, after the retry delay.
  */
 static void test_305_leaves_the_pcscf_ignoring_the_contact(void)
 {
@@ -1414,12 +1413,12 @@ static int one_failure(void *ud)
 }
 
 /*
- * On the wire (24229a.txt:5493-5494, 5553): every challenge carries a MAC
- * that does not verify. The UE refuses the first two with a REGISTER of the
- * same registration carrying the refused nonce, an empty response and no
- * auts; the third ends the attempt (authentication class), and nothing
- * more goes before the retry delay. A new, valid vector then: the next
- * attempt, on a new Call-ID, answers it and registers.
+ * On the wire (TS 24.229 §5.1.1.5.3, §5.1.1.5.12): every challenge carries a
+ * MAC that does not verify. The UE refuses the first two with a REGISTER of
+ * the same registration carrying the refused nonce, an empty response and no
+ * auts; the third ends the attempt (authentication class), and nothing more
+ * goes before the retry delay. A new, valid vector then: the next attempt, on
+ * a new Call-ID, answers it and registers.
  */
 static void test_two_invalid_challenges_stop(void)
 {
@@ -1924,12 +1923,12 @@ static bool call_in_state(struct ims_service *svc, uint32_t id,
 
 /*
  * The refresh left; the radio was then lost, its 200 with it, and its
- * Timer F ends during the loss (24229a.txt:5359-5373, "also after a radio
- * loss"): the registration is lost at once, the ringing call's dialog
- * stopped with no SIP for it (no CANCEL: nothing is even attempted, not a
- * datagram held after it), the call ended for the frontends (state
- * released, network cause). On the access's return only the initial
- * registration leaves, on a new Call-ID; the call is never dialled again.
+ * Timer F ends during the loss (TS 24.229 §5.1.1.4.1, "also after a radio
+ * loss"): the registration is lost at once, the ringing call's dialog stopped
+ * with no SIP for it (no CANCEL: nothing is even attempted, not a datagram
+ * held after it), the call ended for the frontends (state released, network
+ * cause). On the access's return only the initial registration leaves, on a
+ * new Call-ID; the call is never dialled again.
  */
 static void test_rereg_timer_f_after_radio_loss_applies_51141(void)
 {
@@ -2091,7 +2090,7 @@ static void test_stop_during_loss_no_dereg_wait(void)
  * Call-ID; with the replacing REGISTER in flight, that REGISTER is given up
  * (never answered for a new binding) and the de-REGISTER takes the current
  * Call-ID, which removes the contact's binding all the same (RFC 3261
- * §10.3, rfc3261.txt:3647-3653).
+ * §10.3).
  */
 static void test_stop_with_kept_binding_deregisters(void)
 {
@@ -2201,7 +2200,7 @@ static bool used_pcscf(struct ims_service *svc, const uint8_t ip[4])
 /*
  * On the wire: A never answers the initial REGISTER. At its Timer F the
  * UE sends a new initial REGISTER (new Call-ID) to B at once, not after
- * the retry delay (24229a.txt:5126-5131), and nothing more to A.
+ * the retry delay (TS 24.229 §5.1.1.2.1), and nothing more to A.
  */
 static void test_register_timer_f_tries_next_pcscf(void)
 {
@@ -2238,8 +2237,8 @@ static void test_register_timer_f_tries_next_pcscf(void)
 /*
  * On the wire: registered via A, a MESSAGE answered 503 with Retry-After
  * 33 s (above Timer F): the contact is not bound, A "unavailable for the
- * time indicated" (24229a.txt:5982-5990), and the initial REGISTER goes
- * to B at once; nothing more to A.
+ * time indicated" (TS 24.229 §5.1.2A.1.6), and the initial REGISTER goes to B
+ * at once; nothing more to A.
  */
 static void test_non_register_503_retry_after_uses_other_pcscf(void)
 {
@@ -2285,9 +2284,9 @@ static void test_non_register_503_retry_after_uses_other_pcscf(void)
 
 /*
  * On the wire: A answers the REGISTER 503 with Retry-After 600 s: B at
- * once (24229a.txt:5138-5142); then, A answering 500 with Retry-After
- * 3600 s, B after the retry delay (1..2 s here), not after the hour
- * (5137: no initial registration via "the same P-CSCF").
+ * once (TS 24.229 §5.1.1.2.1); then, A answering 500 with Retry-After 3600 s,
+ * B after the retry delay (1..2 s here), not after the hour (§5.1.1.2.1: no
+ * initial registration via "the same P-CSCF").
  */
 static void test_503_retry_after_marks_pcscf_unavailable(void)
 {
@@ -2330,8 +2329,8 @@ static void test_503_retry_after_marks_pcscf_unavailable(void)
 
 /*
  * On the wire: A answers the REGISTER 305 with a Contact; the Contact is
- * never used (24229a.txt:5116, 7163) and B, another known P-CSCF, gets
- * the initial REGISTER at once (5121).
+ * never used (TS 24.229 §5.1.1.2.1, §5.2.2.7) and B, another known P-CSCF,
+ * gets the initial REGISTER at once.
  */
 static void test_305_uses_other_pcscf(void)
 {
@@ -2363,10 +2362,10 @@ static const uint8_t k_b[1][4] = { {10, 60, 0, 7} };
 static const uint8_t k_ba[2][4] = { {10, 60, 0, 7}, {10, 60, 0, 1} };
 
 /*
- * P-CSCF restoration (24229a.txt:23798, 23802): the IMS session's new list
- * no longer holds the P-CSCF in use, no call is up: an initial
- * registration (new Call-ID, CSeq 1) via the new list's first P-CSCF, at
- * once; the old one is gone, nothing is sent to it, no de-REGISTER.
+ * P-CSCF restoration (TS 24.229 annex U.2.2.1C): the IMS session's new list no
+ * longer holds the P-CSCF in use, no call is up: an initial registration (new
+ * Call-ID, CSeq 1) via the new list's first P-CSCF, at once; the old one is
+ * gone, nothing is sent to it, no de-REGISTER.
  */
 static void test_pcscf_change_reregisters_to_new(void)
 {
@@ -2438,8 +2437,8 @@ static void test_pcscf_list_change_keeping_current_does_nothing(void)
  * The IMS PDU session released and established again between two pushes
  * of the bridge, with the same address and P-CSCF: only the session's
  * generation moved. Its registration is not kept: "the UE shall perform a
- * new initial registration" (24229a.txt:23795), a new Call-ID with CSeq
- * 1, at once; the old binding is never refreshed again.
+ * new initial registration" (TS 24.229 annex U.2.2.1B), a new Call-ID with
+ * CSeq 1, at once; the old binding is never refreshed again.
  */
 static void test_coalesced_pdu_release_drops_binding(void)
 {
@@ -2566,8 +2565,8 @@ static void test_messages_outstanding_at_rebind_fail_to_frontend(void)
 /*
  * A and B both answer the initial REGISTER 503 with Retry-After 33 s: both
  * barred. Then the IMS session changes: a new list {A} (`new_ip` NULL), or
- * a new address. No REGISTER leaves before A's bar ends (24229a.txt:5139,
- * 5987); one goes to A after it.
+ * a new address. No REGISTER leaves before A's bar ends (TS 24.229 §5.1.1.2.1,
+ * §5.1.2A.1.6); one goes to A after it.
  */
 static void barred_then_session_change(const uint8_t *new_ip)
 {
@@ -3052,7 +3051,7 @@ static int lv_n2(void *ud)
 /*
  * A and B answer every REGISTER 504 with a Retry-After of 1 s: failures of
  * the P-CSCF (N2), but each cycle ends with the whole list barred, which
- * the text answers by waiting (24229a.txt:5137), not by a release: no
+ * the text answers by waiting (TS 24.229 §5.1.1.2.1), not by a release: no
  * cycle counted, no recycle, over several cycles.
  */
 static void test_504_bars_never_recycle(void)
@@ -3138,10 +3137,9 @@ static void test_disabled_ims_no_recycle(void)
 
 /*
  * On the wire: A and B answer 500 with Retry-After 3 s (both barred, the
- * next attempt via B after the retry delay, 24229a.txt:5137), then the
- * IMS session is released and established again (what a recycle does).
- * The bars outlive the session: no REGISTER before A's bar ends, then one
- * via A.
+ * next attempt via B after the retry delay, TS 24.229 §5.1.1.2.1), then the
+ * IMS session is released and established again (what a recycle does). The
+ * bars outlive the session: no REGISTER before A's bar ends, then one via A.
  */
 static void test_retry_after_bar_survives_recycle(void)
 {
@@ -3337,10 +3335,10 @@ static void test_no_keepalive_default(void)
  * The P-CSCF in use restarts, the IMS PDU session and its address kept:
  * the refresh sent to it is never answered. Its Timer F is the first
  * level's failure of the transport class, so the second level acts at once
- * (TS 24.229 §5.1.1.4.1, 24229a.txt:5362-5364): an initial REGISTER (new
- * Call-ID, CSeq 1) to the next known P-CSCF, B, the levels then at N2. B
- * accepts: the levels go back to none, no recycle of the IMS PDU session
- * is ever asked (no N3 cycle, no N4), nothing more is sent to A.
+ * (TS 24.229 §5.1.1.4.1): an initial REGISTER (new Call-ID, CSeq 1) to the
+ * next known P-CSCF, B, the levels then at N2. B accepts: the levels go back
+ * to none, no recycle of the IMS PDU session is ever asked (no N3 cycle, no
+ * N4), nothing more is sent to A.
  */
 static void test_pcscf_restart_recovers_at_n2_without_recycle(void)
 {
@@ -3416,9 +3414,9 @@ static int subscribed_now(void *ud)
  * context looks valid. Nothing is sent to find out: no probe, no extra
  * REGISTER, OPTIONS or SUBSCRIBE while nothing is due. The loss is seen
  * only through the normative events:
- *  - M1: the next request from the contact (an MO SMS) is answered 504
- *    with the restoration body; the binding is dropped and an initial
- *    registration (new Call-ID) follows after the retry delay;
+ *  - the next request from the contact (an MO SMS) is answered 504 with the
+ *    restoration body; the binding is dropped and an initial registration (new
+ *    Call-ID) follows after the retry delay;
  *  - the refresh: due at half of a 4 s lifetime, the forgetful network
  *    answers it 403; an initial registration follows at once.
  * Between the loss and each event, the UE sent nothing.

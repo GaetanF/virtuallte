@@ -7,7 +7,7 @@ _Static_assert(sizeof(((struct ue_qos_pf *)0)->len) == 1, "a packet filter's len
 _Static_assert(UE_QOS_PF_RAW >= UINT8_MAX, "a packet filter's raw[] holds any length");
 
 /*
- * QoS rules IE, value part (24501.txt:39713-39769, table 9.11.4.13.1):
+ * QoS rules IE, value part (TS 24.501 §9.11.4.13, table 9.11.4.13.1):
  *
  *   per rule: QRI (1) | length of rule (2, big endian) | octet 7 | ...
  *   octet 7:  rule operation code (bits 8-6) | DQR (bit 5) | number of
@@ -70,7 +70,7 @@ static int pfc_value_len(uint8_t t)
 }
 
 /* The exclusion group of a component: at most one of a group may be in a
- * filter (24501.txt, after figure 9.11.4.13.4 "In each packet filter..."). */
+ * filter (TS 24.501, after figure 9.11.4.13.4 "In each packet filter..."). */
 static int pfc_group(uint8_t t)
 {
     switch (t) {
@@ -244,7 +244,7 @@ static int parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops
         npf = r[0] & 0x0F;
         o->n_pf = npf;
         /* "greater than 0" for every operation but create and replace
-         * (24501.txt:40120): item b) 1 */
+         * (TS 24.501 §9.11.4.13): item b) 1 */
         if (npf == 0 && (o->op == QR_MOD_ADD_PF || o->op == QR_MOD_DELETE_PF))
             return fail(err, UE_QOS_ERR_B(1));
         if (o->qri == 0 && o->op != QR_DELETE)
@@ -294,11 +294,10 @@ static int parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops
                 o->qfi = r[p + 1] & 0x3F;
             }
             /* "The network shall not set the QFI value to 0"
-             * (24501.txt:40102), whatever the operation */
+             * (TS 24.501 §9.11.4.13), whatever the operation */
             if (o->has_qfi && o->qfi == 0)
                 return fail(err, UE_QOS_ERR_B(5));
-            /* a new rule has its precedence and its QFI (24501.txt:40084,
-             * 40103) */
+            /* a new rule has its precedence and its QFI (TS 24.501 §9.11.4.13) */
             if (o->op == QR_CREATE && rest != 2)
                 return fail(err, UE_QOS_ERR_B(5));
         }
@@ -391,7 +390,7 @@ int ue_qos_encode_rules(const struct ue_qos_rule_op *ops, size_t n,
 }
 
 /*
- * QoS flow descriptions IE, value part (24501.txt:39389-39560, figures
+ * QoS flow descriptions IE, value part (TS 24.501 §9.11.4.12, figures
  * 9.11.4.12.2 to 9.11.4.12.4):
  *
  *   per description: QFI (octet 4, bits 6-1) | operation code (octet 5,
@@ -405,9 +404,9 @@ int ue_qos_encode_rules(const struct ue_qos_rule_op *ops, size_t n,
 
 /* kbps of a bit rate, from its unit octet and 16-bit value. Unit codes 1 to
  * 25 are 1, 4, 16, 64, 256 of the decimal prefix kbps, Mbps, Gbps, ...
- * (24501.txt:39638-39668): code u is {1,4,16,64,256}[(u-1)%5] kbps times
- * 1000^((u-1)/5). Code 0 is read as 1 kbps (NOTE 2) and any code above 25
- * as 25 (256 Pbps). 256e12 * 65535 fits in 64 bits. */
+ * (TS 24.501 §9.11.4.12): code u is {1,4,16,64,256}[(u-1)%5] kbps times
+ * 1000^((u-1)/5). Code 0 is read as 1 kbps (NOTE 2) and any code above 25 as
+ * 25 (256 Pbps). 256e12 * 65535 fits in 64 bits. */
 static uint64_t rate_kbps(uint8_t unit, uint16_t value)
 {
     static const uint64_t mant[5] = { 1, 4, 16, 64, 256 };
@@ -516,12 +515,13 @@ static int parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
             return fail(err, UE_QOS_ERR_B(5));   /* reserved */
         o->op = (enum ue_qos_flow_opc)opc;
         o->e_bit = e;
-        /* "no QoS flow identifier assigned" unless deleting (12129) */
+        /* "no QoS flow identifier assigned" unless deleting (§6.3.2.4) */
         if (o->qfi == 0 && o->op != QF_DELETE)
             return fail(err, UE_QOS_ERR_B(5));
         /* create: E 0 is reserved; delete: E 1 is reserved and the list is
          * not included; modify: either E. A list that is included has a
-         * non-zero count, one that is not has none (24501.txt:39537-39553; the count rule is l.39553) */
+         * non-zero count, one that is not has none (TS 24.501 §9.11.4.12; the
+         * count rule is l.39553) */
         if ((o->op == QF_CREATE && !e) || (o->op == QF_DELETE && e) ||
             (o->op == QF_DELETE ? np != 0 : np == 0))
             return fail(err, UE_QOS_ERR_B(5));
@@ -858,10 +858,10 @@ static bool pf_is_match_all(const struct ue_qos_pf *pf)
 }
 
 /* Item c) 1: components that together no packet can satisfy. The text leaves
- * the determination to the implementation (24501.txt:12143): only what is
+ * the determination to the implementation (TS 24.501 §6.3.2.4): only what is
  * certain is refused, an address of each IP version in one filter and a port
- * range whose lower limit is above its upper one. The contents were walked
- * by pf_canon(), and what this cannot follow it leaves alone. */
+ * range whose lower limit is above its upper one. The contents were walked by
+ * pf_canon(), and what this cannot follow it leaves alone. */
 static bool pf_conflict(const struct ue_qos_pf *pf)
 {
     const uint8_t *p = pf->raw;
@@ -902,7 +902,7 @@ static bool pf_conflict(const struct ue_qos_pf *pf)
 
 /* Add a filter to rule r: 0, or -1 with the result set. A filter whose
  * identifier the rule already has replaces the old one in place (the text
- * after item d) 1, 24501.txt:12148); the same identifier twice in one
+ * after item d) 1, TS 24.501 §6.3.2.4); the same identifier twice in one
  * operation is judged by the caller. No free slot is capacity. */
 static int rule_add_pf(struct ue_qos_model *m, struct ue_qos_rule *r,
                        const struct ue_qos_pf *pf, struct ue_qos_result *res)
@@ -949,11 +949,11 @@ static bool rule_is_old(const struct ue_qos_model *cur, const struct ue_qos_rule
 
 /* Item a) 5, judged on the resultant set of the rules once every rule
  * operation of the message is applied ("would have identical precedence
- * values", 24501.txt:12098): an "old" rule (one the command found, with the
- * precedence it had) that shares its precedence with a new one is deleted
- * (and asked to be deleted of the network), or is the default rule and the
- * session goes; two rules the command itself made or moved are a plain
- * semantic error. Not in NB-N1 mode. */
+ * values", TS 24.501 §6.3.2.4): an "old" rule (one the command found, with the
+ * precedence it had) that shares its precedence with a new one is deleted (and
+ * asked to be deleted of the network), or is the default rule and the session
+ * goes; two rules the command itself made or moved are a plain semantic error.
+ * Not in NB-N1 mode. */
 static int precedence_clash(struct ue_qos_model *m, const struct ue_qos_model *cur,
                             struct ue_qos_result *res)
 {
@@ -1166,7 +1166,7 @@ static int apply_rule_op(struct ue_qos_model *m, const struct ue_qos_rule_op *o,
 }
 
 /* The merged flow must not ask 0 kbps in both maximum bit rates
- * (24501.txt:39704, a syntactical error). */
+ * (TS 24.501 §9.11.4.12, a syntactical error). */
 static bool flow_mfbr_zero(const struct ue_qos_flow *f)
 {
     return (f->present & UE_QOS_FP_MFBR_UL) && (f->present & UE_QOS_FP_MFBR_DL) &&
@@ -1327,11 +1327,11 @@ static int end_checks_judge(struct ue_qos_model *m,
             continue;
         f = &m->flows[idx];
         /* No 5QI parameter: the QFI value is used as the 5QI, as the text
-         * prescribes (24501.txt:10905, 10977, 12134, 12888: "If the QoS flow
-         * description does not include a 5QI, the UE determines this by
-         * using the QFI as the 5QI"). It is the norm's default for an
-         * absent parameter, not an equation of the two fields, which stay
-         * separate in the model; an explicit 5QI always wins. */
+         * prescribes (TS 24.501 §6.1.4.1, §6.3.2.4, §6.4.1.3: "If the QoS flow
+         * description does not include a 5QI, the UE determines this by using
+         * the QFI as the 5QI"). It is the norm's default for an absent
+         * parameter, not an equation of the two fields, which stay separate in
+         * the model; an explicit 5QI always wins. */
         u = ue_qos_flow_5qi(f);
         if (u.cls == UE_QOS_5QI_GBR &&
             (f->present & FP_GBR_MANDATORY) != FP_GBR_MANDATORY &&
@@ -1504,7 +1504,7 @@ bool ue_qos_repair_merge(struct ue_qos_result *dst,
 /* ---- UL user data packet matching (TS 24.501 §6.2.5.1.3) ---------------- */
 
 /* What the filters look at in one UL packet. The source is the "local" side
- * and the destination the "remote" one (24501.txt:40158: local is the UE,
+ * and the destination the "remote" one (TS 24.501 §9.11.4.13: local is the UE,
  * remote an external network entity). */
 struct ul_pkt {
     int ver;                      /* 4 or 6 */

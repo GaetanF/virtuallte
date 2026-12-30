@@ -1,8 +1,9 @@
 /*
  * Historical USB descriptors of the mbim-acm profile (2c7c:0800), captured
- * byte for byte from usb_transport.c at cc12dbe. RouterOS, ModemManager and
- * Cuttlefish hosts were qualified against exactly these bytes: any change to
- * the default profile must be deliberate and must update this file.
+ * byte for byte from usb_transport.c before the profiles existed. RouterOS,
+ * ModemManager and Cuttlefish hosts were tested against exactly these bytes:
+ * any change to the default profile must be deliberate and must update this
+ * file.
  */
 #ifndef USB_DESCRIPTORS_GOLDEN_H
 #define USB_DESCRIPTORS_GOLDEN_H

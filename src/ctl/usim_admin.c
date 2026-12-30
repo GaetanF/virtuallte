@@ -1,14 +1,13 @@
 /* virtuallte-usim: the USIM state verbs that run on the host, not through a
- * daemon (design §9.8, plan S3-5e, amendment 2026-12-14). `vlte usim` runs
- * it; it is never setuid and never changes uid: the root verbs need root,
- * and the module's root mode hands every file it writes back to the
- * instance's uid.
+ * daemon. `vlte usim` runs it; it is never setuid and never changes uid: the
+ * root verbs need root, and the module's root mode hands every file it writes
+ * back to the instance's uid.
  *
  *   virtuallte-usim [--config FILE --instance NAME [--state-dir DIR]]... VERB
  *     setup-host                                       root
  *     prestart                                         root: the unit's ExecStartPre
  *     declare-new IMSI confirm                         root, before the first start
- *     provision --new-usim IMSI confirm                root (review I-2)
+ *     provision --new-usim IMSI confirm                root
  *     provision --lab-zero-sqn IMSI confirm            root, lab only
  *     reprovision --new-secrets confirm                root
  *     recover confirm                                  root or the instance's uid
@@ -20,14 +19,12 @@
  *
  * One USIM per call, never implicit: a verb on one USIM takes exactly one
  * --config/--instance pair, and an IMSI it names must be that config's.
- * migrate is one verb, its guards inside (review I-4, M-3): it reads every
- * configured instance itself (G4 coverage), refuses while any instance
- * runs (G5) and without verified SQN semantics (G11), checks every state
- * directory, then seeds and commits; --resume completes a partial one. No
- * raw step of it is callable.
- * Output: one line, never an id, an SQN, a RAND or a lease. Exit: 0 done,
- * 1 refused (the module's diagnosis and the command that resolves it on
- * stderr), 2 usage. */
+ * migrate is one verb, its guards inside: it reads every configured instance
+ * itself, refuses while any instance runs and without verified SQN semantics,
+ * checks every state directory, then seeds and commits; --resume completes a
+ * partial one. No raw step of it is callable. Output: one line, never an id,
+ * an SQN, a RAND or a lease. Exit: 0 done, 1 refused (the module's diagnosis
+ * and the command that resolves it on stderr), 2 usage. */
 
 #include <ctype.h>
 #include <dirent.h>
@@ -154,9 +151,7 @@ static int load(struct inst *in, bool create, bool need_dir, bool no_sim_ok)
     } else if ((rc = create ? instance_state_dir(in->cfg.sim.state_dir, in->name,
                                                  in->state_dir, sizeof(in->state_dir))
                             : instance_state_dir_resolve(in->cfg.sim.state_dir,
-                                                         /* Re-review R-M7: a root
-                                                          * shell's or unit's, never
-                                                          * an instance's. */
+                                                         /* A root shell's or unit's, never an instance's. */
                                                          is_root() ? NULL :
                                                          getenv("STATE_DIRECTORY"),
                                                          getenv("XDG_STATE_HOME"), geteuid(),
@@ -280,9 +275,9 @@ static const char *conf_dir(void)
     return CONF_DIR;
 }
 
-/* G11: the cores whose SQN export semantics were verified, as
- * docs/upgrade.md lists them. None yet: every migrate names who verified
- * its file (--semantics-verified-by). */
+/* The cores whose SQN export semantics were verified, as docs/upgrade.md lists
+ * them. None yet: every migrate names who verified its file
+ * (--semantics-verified-by). */
 static const struct { const char *core, *semantics; } verified_semantics[] = {
     { NULL, NULL },
 };
@@ -374,8 +369,7 @@ static int cmp_name(const void *a, const void *b)
 }
 
 /* Every configured instance with a SIM, read as its daemon reads it, into
- * g_inst (G4: the coverage is the binary's own reading, never a list it is
- * given). */
+ * g_inst (the coverage is the binary's own reading, never a list it is given). */
 static int load_configured(void)
 {
     static char paths[INST_MAX][1024], names[INST_MAX][64];
@@ -435,8 +429,8 @@ static int load_configured(void)
     return 0;
 }
 
-/* G5's time bounds (re-review R-M1): a probe that does not answer in time
- * cannot prove that no instance runs, and refuses. */
+/* Time bounds of the checks that no instance runs: a probe that does not
+ * answer in time cannot prove that no instance runs, and refuses. */
 #define PROBE_UNIT_MS 10000             /* systemctl, pgrep */
 #define PROBE_SOCK_MS 2000              /* one control socket */
 #define SYSTEMD_RUN "/run/systemd/system" /* sd_booted(3) */
@@ -535,7 +529,7 @@ static int spawn_read(char *const argv[], char *out, size_t cap, int ms)
 }
 
 /* The first of a and b that exists: *path, 0 when it is executable, 1 when
- * it exists and is not (re-review R-M2), -1 when neither exists. */
+ * it exists and is not, -1 when neither exists. */
 static int find_tool(const char *a, const char *b, const char **path)
 {
     const char *c[2] = { a, b };
@@ -564,7 +558,7 @@ static void held_add(char *held, size_t cap, const char *what, const char *name)
 
 /* One control socket: 1 when it accepts a connection or refuses this uid
  * (held), 0 when nothing listens (a stale socket), -1 when it gives no
- * answer within ms (a full backlog: EAGAIN on Linux; re-review R-M1). */
+ * answer within ms (a full backlog: EAGAIN on Linux). */
 static int sock_live(const struct sockaddr_un *sa, int ms)
 {
     long long deadline = now_ms() + ms;
@@ -654,7 +648,7 @@ static int units_probe(const char *sc_a, const char *sc_b, const char *sd_run, i
     }
     struct stat st;
     if (stat(sd_run, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        /* Re-review R-M3: systemctl cannot list units without systemd. */
+        /* systemctl cannot list units without systemd. */
         fprintf(stderr, "error: migrate: %s is installed but systemd is not running on "
                 "this host (no %s, a container for example): the virtuallte@ units cannot "
                 "be listed, so no instance can be proven stopped; migrate runs where "
@@ -687,15 +681,14 @@ static int units_probe(const char *sc_a, const char *sc_b, const char *sd_run, i
     return 0;
 }
 
-/* G5: no daemon, old or new, is live: a virtuallte@ unit that is not
- * inactive (Linux), a control socket that answers, a live virtuallte
- * process. 0 when none, 1 (refused, held named) otherwise; a probe that
- * cannot run, or does not answer in time, refuses. The test build replaces
- * the unit probe by an injected answer unless it is given a systemctl to
- * run (VLTE_USIM_TEST_SYSTEMCTL, VLTE_USIM_TEST_SYSTEMD_RUN), the process
- * name by VLTE_USIM_TEST_PROC, and may shorten both bounds
- * (VLTE_USIM_TEST_PROBE_MS): a daemon on the test host must not decide the
- * tests. */
+/* No daemon, old or new, is live: a virtuallte@ unit that is not inactive
+ * (Linux), a control socket that answers, a live virtuallte process. 0 when
+ * none, 1 (refused, held named) otherwise; a probe that cannot run, or does
+ * not answer in time, refuses. The test build replaces the unit probe by an
+ * injected answer unless it is given a systemctl to run
+ * (VLTE_USIM_TEST_SYSTEMCTL, VLTE_USIM_TEST_SYSTEMD_RUN), the process name by
+ * VLTE_USIM_TEST_PROC, and may shorten both bounds (VLTE_USIM_TEST_PROBE_MS):
+ * a daemon on the test host must not decide the tests. */
 static int migrate_stopped(void)
 {
     char held[2048] = "", out[4096];
@@ -765,17 +758,15 @@ static struct inst *configured_imsi(const char *imsi)
     return NULL;
 }
 
-/* vlte usim migrate (plan S3-5e; review I-4, M-3): every guard here, before
- * any write. G4: every configured IMSI is listed, excluded, or already
- * provisioned (a valid entry: reported, neither seeded nor excluded;
- * excluding it is refused, review I-1); nothing unconfigured. G5: no
- * instance runs. G11: verified semantics or a note. Every state directory
- * to seed exists. Then each USIM is seeded, and "migration done" is
- * recorded last. --resume completes a partial migrate: a listed USIM whose
- * valid entry is migrated is skipped; a plain re-run is refused. A USIM
- * registry.meta records (migrated, or provisioned here) without a valid
- * entry is case 4, refused before any write, plain or --resume
- * (re-review R-I1). */
+/* vlte usim migrate: every guard here, before any write. Every configured IMSI
+ * is listed, excluded, or already provisioned (a valid entry: reported,
+ * neither seeded nor excluded; excluding it is refused); nothing unconfigured.
+ * No instance runs. Verified semantics or a note. Every state directory to
+ * seed exists. Then each USIM is seeded, and "migration done" is recorded
+ * last. --resume completes a partial migrate: a listed USIM whose valid entry
+ * is migrated is skipped; a plain re-run is refused. A USIM registry.meta
+ * records (migrated, or provisioned here) without a valid entry (its entry is
+ * lost) is refused before any write, plain or --resume. */
 static int migrate(int argc, char **argv)
 {
     const char *sqn_file = NULL, *note = NULL, *excl[SQN_LINES];
@@ -827,7 +818,7 @@ static int migrate(int argc, char **argv)
     }
     if ((rc = parse_sqn_file(sqn_file, lines, &nl)) != 0)
         return rc;
-    /* G11 */
+    /* The SQN semantics: verified, or a note that says who did. */
     char unverified[1024] = "";
     for (size_t i = 0; i < nl; i++) {
         char pair[64];
@@ -852,7 +843,7 @@ static int migrate(int argc, char **argv)
             return 2;
         }
     }
-    /* G4: the configured set is read here, never given. */
+    /* The configured set is read here, never given. */
     if ((rc = load_configured()) != 0)
         return rc;
     for (size_t i = 0; i < ne; i++) {
@@ -910,10 +901,10 @@ static int migrate(int argc, char **argv)
         r = usim_registry_entry_check(&g_p, imsi, in->id, &origin);
         usim_refusal_capture(NULL, 0);
         if (r == USIM_ST_NEVER_PROVISIONED) {
-            /* Re-review R-I1: no entry, but registry.meta records it
-             * (migrated, or provisioned here): case 4, never seeded again,
-             * listed, excluded or neither (excluded, it would be blocked,
-             * and lab-zero releases a blocked USIM from SEQ 0). */
+            /* No entry, but registry.meta records it (migrated, or provisioned here): case
+             * 4, never seeded again, listed, excluded or neither (excluded, it
+             * would be blocked, and lab-zero releases a blocked USIM from SEQ
+             * 0). */
             int fate = 0;
             if (usim_registry_meta_fate(&g_p, imsi, &fate) != USIM_ST_OK) {
                 fprintf(stderr, "error: registry: registry.meta could not be read again; "
@@ -990,7 +981,7 @@ static int migrate(int argc, char **argv)
                 "migrated): run vlte usim migrate without --resume; nothing changed\n");
         return 1;
     }
-    /* G5 */
+    /* No instance runs. */
     if (migrate_stopped() != 0)
         return 1;
     /* Every state directory to seed, before any write: root never creates
@@ -1013,9 +1004,9 @@ static int migrate(int argc, char **argv)
                 "changed\n", missing);
         return 1;
     }
-    /* Re-review R-M6: every refusal of the module that the durable state
-     * predicts (a state file without an entry, a lock held, a directory
-     * root cannot use), for every USIM to seed, before the first write. */
+    /* Every refusal of the module that the durable state predicts (a state file
+     * without an entry, a lock held, a directory root cannot use), for every
+     * USIM to seed, before the first write. */
     bool refused = false;
     for (size_t j = 0; j < nl; j++) {
         struct inst *in = configured_imsi(lines[j].imsi);
@@ -1092,7 +1083,7 @@ static int migrate(int argc, char **argv)
         if (provision(in, USIM_PROV_MIGRATE, sqn, sources[j], "") != 0) {
             /* Name the command that is accepted from here: --resume once a
              * listed USIM is migrated, a plain migrate while none is (the
-             * --resume refusal "no partial migrate", review I-3's rule). */
+             * --resume refusal "no partial migrate"). */
             if (seeded || skipped_any)
                 fprintf(stderr, "error: migrate stopped at imsi %s: migration not done: "
                         "once the cause is fixed, vlte usim migrate --resume with the same "
@@ -1157,9 +1148,9 @@ static int test_aka(struct inst *in, const char *seq_s)
 
 /* ------------------------------------------- the first start, without a verb */
 
-/* Owner rulings 2026-12-29. Two files of root's, beside the configurations
- * (never in the registry directory, which the group can write, nor in a
- * state directory, which does not exist before the first start):
+/* Two files of root's, beside the configurations (never in the registry
+ * directory, which the group can write, nor in a state directory, which does
+ * not exist before the first start):
  *
  *   usim-host.witness   written once registry.meta exists, and before any
  *       USIM is recorded in it. It outlives the registry directory: found
@@ -1740,8 +1731,7 @@ static int verb(int argc, char **argv)
             for (size_t i = 0; i < g_n; i++) {
                 cfg[i].imsi = g_inst[i].cfg.sim.imsi;
                 memcpy(cfg[i].id, g_inst[i].id, 16);
-                /* Where its state file may be (review M-1); not required
-                 * to exist (review I-5). */
+                /* Where its state file may be; not required to exist. */
                 cfg[i].state_dir = g_inst[i].state_dir[0] ? g_inst[i].state_dir : NULL;
             }
             usim_refusal_capture(why, sizeof(why));
@@ -1803,8 +1793,7 @@ static int verb(int argc, char **argv)
         if (!(in = one(argv[1])))
             return 2;
         /* The instance's state directory: the highest SEQ_MS of a state
-         * found there raises the lease recorded for the evicted secrets
-         * (fix round 5). */
+         * found there raises the lease recorded for the evicted secrets. */
         struct usim_paths pe = g_p;
         pe.state_dir = in->state_dir[0] ? in->state_dir : NULL;
         usim_refusal_capture(why, sizeof(why));
@@ -1882,8 +1871,7 @@ int main(int argc, char **argv)
         return 0;
     }
     /* Root's verbs are refused before anything is read or created. Only
-     * recover is the instance's own (provision --new-usim is root's since
-     * review I-2). */
+     * recover is the instance's own (provision --new-usim is root's). */
     const char *v = argv[i];
     bool rebuild = argc - i > 1 && !strcmp(argv[i + 1], "--rebuild-registry");
     bool user_verb = !strcmp(v, "recover") && !rebuild;
@@ -1898,9 +1886,9 @@ int main(int argc, char **argv)
     for (size_t k = 0; k < g_n; k++) {
         if (!g_inst[k].name)
             return usage();
-        /* The rebuild never needs a state directory (review I-5): it reads
-         * the registry only, and a state file where one is found. A
-         * declaration is made before the first start: no directory yet. */
+        /* The rebuild never needs a state directory: it reads the registry only, and a
+         * state file where one is found. A declaration is made before the
+         * first start: no directory yet. */
         rc = load(&g_inst[k], user_verb && !is_root(), is_root() && !rebuild && !declare, pre);
         if (rc == -1 && g_n == 1) {
             printf("usim: instance %s has no SIM: nothing to do\n", g_inst[k].name);

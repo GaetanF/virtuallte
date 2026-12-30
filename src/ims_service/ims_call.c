@@ -172,14 +172,13 @@ static void release(struct ims_call_mgr *mgr, struct ims_call *c,
 
 /*
  * A request of the UE in the call's dialog (early or confirmed) that ended
- * without an answer or with a 408 or 481: RFC 3261 §12.2.1.2,
- * rfc3261.txt:4207-4211, "the UAC SHOULD terminate the dialog", also "if
- * no response at all is received", a timeout being "treated as a 408"
- * (4182-4184); not a transport error, a local send failure or a
- * transaction the UE gave up (ims_call_dialog_end_reason). Not the INVITE
- * that makes the dialog (its end is the call set-up's), not a CANCEL (a
- * 481 to it ends the transaction only), not the UE's own BYE (the call
- * already ends for its own reason).
+ * without an answer or with a 408 or 481: RFC 3261 §12.2.1.2, "the UAC SHOULD
+ * terminate the dialog", also "if no response at all is received", a timeout
+ * being "treated as a 408" (§12.2.1.2); not a transport error, a local send
+ * failure or a transaction the UE gave up (ims_call_dialog_end_reason). Not
+ * the INVITE that makes the dialog (its end is the call set-up's), not a
+ * CANCEL (a 481 to it ends the transaction only), not the UE's own BYE (the
+ * call already ends for its own reason).
  */
 static enum ims_call_end_reason dialog_failure(struct ims_call_mgr *mgr,
                                                const struct ims_call *c,

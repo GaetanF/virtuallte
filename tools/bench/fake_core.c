@@ -367,12 +367,12 @@ static void send_auth_ksi(struct ue *u, bool new_ksi)
     log_write(LOG_DOM_NAS, LOG_LVL_DEBUG, "ue%u: challenge SEQ %llu", u->idx,
               (unsigned long long)seq);
     /* A different ngKSI from the one given before (TS 24.501 5.4.1.3.2,
-     * 24501.txt:5063, 5090): the UE keeps its 5G NAS security context across
-     * a de-registration or a link loss and answers an ngKSI it holds with
-     * #71 (5148). Nor the one the UE names in its initial message: a UE
-     * switched off and on keeps its context (24501.txt:968) and comes back
-     * from a new socket, which this core takes for a new UE. Every new
-     * challenge (first, `reauth`) takes one; the one sent again after a
+     * §5.4.1.3.4): the UE keeps its 5G NAS security context across a
+     * de-registration or a link loss and answers an ngKSI it holds with
+     * #71 (§5.4.1.3.6). Nor the one the UE names in its initial message: a UE
+     * switched off and on keeps its context (§4.4.2.1.3) and comes back from a
+     * new socket, which this core takes for a new UE. Every new challenge
+     * (first, `reauth`) takes one; the one sent again after a
      * resynchronisation keeps it. */
     if (new_ksi || !u->ngksi_given) {
         u->ngksi = u->ngksi_given ? (uint8_t)((u->ngksi + 1) % 7) : 0;
@@ -384,12 +384,12 @@ static void send_auth_ksi(struct ue *u, bool new_ksi)
     u->challenged = true;
     /* Secure exchange established on this connection (its Security Mode
      * Complete): the UE processes no message that does not pass the
-     * integrity check, 24501.txt:1111 (4.4.4.2) "the NAS shall discard
-     * this message"; the challenge, the first of a `reauth` as the one
-     * sent again after an AUTS, is protected with the current context
-     * (`keys`, its next DL NAS COUNT). Its ciphering is the context's:
-     * NEA0 here (the Security Mode Command selects NIA2/NEA0). Before
-     * secure exchange, plain (4.4.4.2 b, AUTHENTICATION REQUEST). */
+     * integrity check, TS 24.501 §4.4.4.2 (4.4.4.2) "the NAS shall discard
+     * this message"; the challenge, the first of a `reauth` as the one sent
+     * again after an AUTS, is protected with the current context (`keys`, its
+     * next DL NAS COUNT). Its ciphering is the context's: NEA0 here (the
+     * Security Mode Command selects NIA2/NEA0). Before secure exchange, plain
+     * (4.4.4.2 b, AUTHENTICATION REQUEST). */
     if (u->security)
         send_protected(u, 2, nas, sizeof(nas));
     else
@@ -847,11 +847,11 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
     /* After secure exchange, the answer to a challenge is processed only
      * if it passes the integrity check of the current context (4.4.4.2):
      * the new one is taken into use by the Security Mode Command only
-     * (24501.txt:937, 5058). Other protected uplinks only move the
-     * expected UL NAS COUNT along (not checked). An RRC setup clears it
+     * (TS 24.501 §4.4.2.1.1, §5.4.1.3.1). Other protected uplinks only move
+     * the expected UL NAS COUNT along (not checked). An RRC setup clears it
      * and always leads to a new authentication; uplinks dropped before this
-     * point (a silenced core) are not counted, and a checked answer after
-     * them is then refused as ahead. */
+     * point (a silenced core) are not counted, and a checked answer after them
+     * is then refused as ahead. */
     bool answer = (plain[2] == NAS_MSG_AUTHENTICATION_FAILURE ||
                    plain[2] == NAS_MSG_AUTHENTICATION_RESPONSE) && !u->auth &&
                   u->security;
@@ -902,7 +902,7 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
         send_protected(u, 3, smc, sizeof(smc));
     } else if (reauth_complete) {
         /* Protected with the new context, its UL NAS COUNT 0: the first
-         * uplink of the new context (24501.txt:5299-5300). */
+         * uplink of the new context (TS 24.501 §5.4.2.3). */
         if ((nas_len > 7 && nas[6] != 0) ||
             !ul_mac_ok(u, nas, (size_t)nas_len, u->keys.knas_int)) {
             log_write(LOG_DOM_NAS, LOG_LVL_WARN, "ue%u: security mode "

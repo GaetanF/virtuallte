@@ -85,7 +85,7 @@ static int all_zero(const void *p, size_t n)
     return 1;
 }
 
-/* The brief's parameter set. */
+/* One parameter set, used by most tests. */
 static struct ims_esp_set_params params_1(void)
 {
     struct ims_esp_set_params p;

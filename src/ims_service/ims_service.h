@@ -237,18 +237,17 @@ struct ims_service_ipsec_info {
 void ims_service_ipsec_info(struct ims_service *svc,
                             struct ims_service_ipsec_info *out);
 /*
- * The Wireshark export of the IPsec SAs (A24, ctl `ims ipsec export
- * wireshark`): ims_ipsec_export_wireshark, run on the worker into buf,
- * with the addresses of the SIP transport. One request at a time; the
- * caller waits for the worker, at most IMS_SERVICE_EXPORT_WAIT_MS before
- * the worker has taken the request (once taken it only formats: it
- * always ends). 0 and *len > 0; -ENOENT no set held; -ENODEV IPsec not
- * required (or IMS off); -ENOSPC buf too small (buf wiped); -ESRCH the
- * worker is not running; -ETIMEDOUT the worker did not take it in time;
- * -EINVAL a NULL argument. buf then holds the ESP keys and salts (never K
- * or OPc; CK_ESP is CK_IM (TS 33.203 Annex I), and with HMAC-SHA-1-96
- * IK_ESP is IK_IM || 0^32): the caller wipes it with vlte_crypto_cleanse once
- * sent, and never logs it.
+ * The Wireshark export of the IPsec SAs (ctl `ims ipsec export wireshark`):
+ * ims_ipsec_export_wireshark, run on the worker into buf, with the addresses
+ * of the SIP transport. One request at a time; the caller waits for the
+ * worker, at most IMS_SERVICE_EXPORT_WAIT_MS before the worker has taken the
+ * request (once taken it only formats: it always ends). 0 and *len > 0;
+ * -ENOENT no set held; -ENODEV IPsec not required (or IMS off); -ENOSPC buf
+ * too small (buf wiped); -ESRCH the worker is not running; -ETIMEDOUT the
+ * worker did not take it in time; -EINVAL a NULL argument. buf then holds the
+ * ESP keys and salts (never K or OPc; CK_ESP is CK_IM (TS 33.203 Annex I), and
+ * with HMAC-SHA-1-96 IK_ESP is IK_IM || 0^32): the caller wipes it with
+ * vlte_crypto_cleanse once sent, and never logs it.
  */
 #define IMS_SERVICE_EXPORT_WAIT_MS 1000
 int ims_service_ipsec_export(struct ims_service *svc, char *buf, size_t cap,
@@ -325,12 +324,12 @@ bool ims_service_voice_enabled(const struct ims_service *svc);
 /*
  * The one entry point to end every call for an event outside the call's own
  * dialogs, e.g. the reg-event NOTIFY's "rejected" for the contact (TS 24.229
- * §5.1.1.7, 24229a.txt:5701: "the UE shall release all dialogs related to
- * those public user identities"). Any thread, the IMS worker's PJSIP
- * callbacks included, but never with the state bridge's engine_lock held
- * (it takes the service's own lock, which the bridge takes only after
- * releasing engine_lock): the end is applied by the worker before it sends
- * anything else for the calls, locally or gracefully as the reason says
+ * §5.1.1.7: "the UE shall release all dialogs related to those
+ * public user identities"). Any thread, the IMS worker's PJSIP callbacks
+ * included, but never with the state bridge's engine_lock held (it takes the
+ * service's own lock, which the bridge takes only after releasing
+ * engine_lock): the end is applied by the worker before it sends anything else
+ * for the calls, locally or gracefully as the reason says
  * (ims_call_end_is_local). 0, -ENOTSUP (voice off), -EINVAL (NONE or an
  * unknown reason).
  */

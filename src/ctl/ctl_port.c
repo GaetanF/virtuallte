@@ -283,7 +283,7 @@ void ctl_port_tick(void)
             return;
         }
         if (done == CTL_DRAIN_PER_TICK) {
-            /* A1: work remains; do not depend on a periodic tick */
+            /* Work remains; do not depend on a periodic tick */
             pthread_mutex_unlock(&g_lock);
             g_wake(g_wake_arg);
             return;

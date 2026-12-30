@@ -544,8 +544,8 @@ static void test_sip_peer_esp_mode(void)
     assert(peer_esp_plain_requests(&peer) == 0);
 
     /* With a set held: a plaintext MESSAGE is counted, a plaintext
-     * REGISTER (allowed unprotected, 33203.txt:1379) and a plaintext
-     * response are not. */
+     * REGISTER (allowed unprotected, TS 33.203 §7.1) and a plaintext response
+     * are not. */
     {
         uint8_t pkt[2048];
         size_t n = udp(UE_IP, PC_IP, 5062, 5060, "MESSAGE sip:x SIP/2.0\r\n\r\n", pkt,

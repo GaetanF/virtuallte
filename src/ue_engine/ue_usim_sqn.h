@@ -19,17 +19,17 @@
 
 /* SEQ_MS(i), i = IND: the SEQ part (43 bits) of the highest SQN accepted at
  * that IND; SQN is 48 bits. All zero when freshly provisioned (C.2.2).
- * The durable form is these 32 slots, persisted as is (SEQ_MS[32] in
- * radio-ipsec-design.md:1072). Never persist usim_sqn_ms() and re-seed from
- * it: that collapses every slot to the highest and drops the out-of-order
- * acceptance among the last 32 SQNs (TS 33.102 6.3.2). */
+ * The durable form is these 32 slots, persisted as is (SEQ_MS[32]). Never
+ * persist usim_sqn_ms() and re-seed from it: that collapses every slot to the
+ * highest and drops the out-of-order acceptance among the last 32 SQNs (TS
+ * 33.102 6.3.2). */
 struct usim_sqn { uint64_t seq_ms[USIM_SQN_ARRAY]; };   /* SEQ_MS(i), 43 bits */
 
 /* sqn_ms NULL: all zero. Otherwise SEQ_MS(i) = SEQ(sqn_ms) for EVERY i (C.2.2
- * compares per slot, 33102.txt:1194-1197; one slot would re-admit old
- * challenges on the other INDs). The IND of sqn_ms is not kept.
- * For provisioning and recovery only, never to restore a persisted state:
- * restore the 32 slots instead (see struct usim_sqn). */
+ * compares per slot; one slot would re-admit old challenges on the other
+ * INDs). The IND of sqn_ms is not kept. For provisioning and recovery only,
+ * never to restore a persisted state: restore the 32 slots instead (see struct
+ * usim_sqn). */
 void usim_sqn_init(struct usim_sqn *s, const uint8_t *sqn_ms);
 
 enum usim_sqn_verdict { USIM_SQN_FRESH, USIM_SQN_SYNC_FAILURE };

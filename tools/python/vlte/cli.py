@@ -284,11 +284,11 @@ def _remove_created(path, fd):
 
 
 def cmd_ims_ipsec_export(client, args):
-    """vlte ims ipsec export --wireshark FILE (S3-A3): the daemon returns
-    the ESP SAs, this process writes FILE as the requesting user. FILE is
-    created first (never an overwrite, never through a symlink, 0600 from
-    the open): an existing FILE fails before the daemon is asked. Removed
-    again on any failure after its creation."""
+    """vlte ims ipsec export --wireshark FILE: the daemon returns the ESP SAs, this
+    process writes FILE as the requesting user. FILE is created first (never an
+    overwrite, never through a symlink, 0600 from the open): an existing FILE
+    fails before the daemon is asked. Removed again on any failure after its
+    creation."""
     path = args.wireshark
     try:
         fd = os.open(path, EXPORT_FLAGS, 0o600)

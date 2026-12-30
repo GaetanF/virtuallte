@@ -19,11 +19,10 @@
  * peer_auto_subscribe(p, false) leaves it to the test.
  *
  * Whatever answers, every request is recorded per transaction, keyed on its
- * method and top Via branch (RFC 3261 §17.2.3, rfc3261.txt:7679; the
- * sent-by is not compared, there is one UE): a retransmission (same
- * branch) counts as one more send of the same transaction, never as a new
- * one, and a retransmission of an answered request gets the same answer
- * again (§17.2.2).
+ * method and top Via branch (RFC 3261 §17.2.3; the sent-by is not compared,
+ * there is one UE): a retransmission (same branch) counts as one more send of
+ * the same transaction, never as a new one, and a retransmission of an
+ * answered request gets the same answer again (§17.2.2).
  *
  * A radio loss (peer_radio, peer_radio_down_after): the UE's datagrams are
  * held as the user-plane latch holds them (accepted, never delivered,
@@ -44,13 +43,13 @@
  * ESP packet the peer cannot open is dropped, as a P-CSCF drops it, and
  * counted by the esp_peer), and records the set each request came on
  * (peer_msg.esp_set; -1 for a plaintext one). The peer answers a request on
- * the set it came on, from port_pc to port_us (TS 33.203 §7.1,
- * 33203.txt:1357), plaintext requests in plaintext; peer_inject() and the
- * other requests of the peer go on the esp_peer's set in use while it has
- * one. Plaintext datagrams are taken as before; but a plaintext request
- * other than REGISTER received while the esp_peer holds a set, which a
- * P-CSCF discards or rejects (TS 33.203 §7.1, 33203.txt:1379), is counted
- * (peer_esp_plain_requests): a test of protected traffic asserts it stays
+ * the set it came on, from port_pc to port_us (TS 33.203 §7.1), plaintext
+ * requests in plaintext; peer_inject() and the other requests of the peer go
+ * on the esp_peer's set in use while it has one. Plaintext datagrams are taken
+ * as before; but a plaintext request other than REGISTER received while the
+ * esp_peer holds a set, which a P-CSCF discards or rejects (TS 33.203 §7.1),
+ * is counted (peer_esp_plain_requests): a test of protected traffic asserts it
+ * stays
  * 0. The peer still answers it, so that the test sees what follows.
  */
 
@@ -113,11 +112,11 @@ struct peer_rule {
     const char *retry_after_raw;
     unsigned min_expires_s;  /* 423: Min-Expires (§20.23) */
     const char *contact;     /* 305: the proxy to use, a Contact value */
-    /* 504 with the restoration body (TS 24.229 §5.1.2A.1.6, 24229a.txt:
-     * 5936-5948): P-Asserted-Identity set to the Service-Route the peer
-     * gave, Content-Type application/3gpp-ims+xml, <ims-3gpp version="1">
-     * <alternative-service> with type "restoration" and action
-     * "initial-registration" (schema 24229a.txt:13955-13990). */
+    /* 504 with the restoration body (TS 24.229 §5.1.2A.1.6): P-Asserted-Identity
+     * set to the Service-Route the peer gave, Content-Type
+     * application/3gpp-ims+xml, <ims-3gpp version="1"> <alternative-service>
+     * with type "restoration" and action "initial-registration" (schema
+     * §7.5.6.2.1, §7.6.2). */
     bool restoration;
     /* With `restoration`, each set one replaces what the peer would send:
      * the P-Asserted-Identity value ("" leaves the header out), the
@@ -660,7 +659,7 @@ static size_t peer_accept_subscribe(struct sip_peer *p,
     if (s->r.expires_s)
         expires = s->r.expires_s;
     /* A refresh in the dialog keeps the NOTIFY sequence (a lower CSeq is
-     * answered 500, rfc3261.txt:4269-4272); a new dialog starts it again. */
+     * answered 500, RFC 3261 §12.2.2); a new dialog starts it again. */
     sip_hdr(req, "Call-ID", v, sizeof(v));
     if (!p->sub_on || strcmp(v, p->sub_call_id))
         p->notify_seq = 0;

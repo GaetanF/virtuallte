@@ -190,7 +190,7 @@ static void test_parse_partial_terminated_deactivated(void)
  * parser takes spaces before the XML declaration). */
 static void test_parse_rfc3680_examples(void)
 {
-    /* rfc3680.txt:813-830 (§5.3) */
+    /* RFC 3680 §5.3 */
     static const char ex1[] =
         "   <?xml version=\"1.0\"?>\n"
         "       <reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\"\n"
@@ -210,14 +210,14 @@ static void test_parse_rfc3680_examples(void)
         "           </contact>\n"
         "         </registration>\n"
         "       </reginfo>\n";
-    /* rfc3680.txt:1071-1075 (§6, NOTIFY (3)) */
+    /* RFC 3680 §6 (§6, NOTIFY (3)) */
     static const char ex2[] =
         "   <?xml version=\"1.0\"?>\n"
         "   <reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\"\n"
         "                version=\"0\" state=\"full\">\n"
         "     <registration aor=\"sip:joe@example.com\" id=\"a7\" state=\"init\" />\n"
         "   </reginfo>\n";
-    /* rfc3680.txt:1101-1110 (§6, NOTIFY (7)) */
+    /* RFC 3680 §6 (§6, NOTIFY (7)) */
     static const char ex3[] =
         "   <?xml version=\"1.0\"?>\n"
         "   <reginfo xmlns=\"urn:ietf:params:xml:ns:reginfo\"\n"
@@ -651,7 +651,7 @@ static void test_parse_prefixed_namespace(void)
     assert(strcmp(g_doc.contacts[0].uri, "sip:a@h") == 0);
 
     /* A prefixed reginfo attribute is not the unqualified one
-     * (attributeFormDefault="unqualified", rfc3680.txt:855). */
+     * (attributeFormDefault="unqualified", RFC 3680 §5.4). */
     expect_reject("<r:reginfo xmlns:r=\"" NS "\" r:version=\"1\""
                   " state=\"full\"/>", IMS_REGEVENT_E_MISSING,
                   "qualified attribute");
@@ -831,7 +831,7 @@ static void test_parse_string_bounds(void)
     printf("test_parse_string_bounds: ok\n");
 }
 
-/* RFC 3261 §19.1.4's own sets (rfc3261.txt:8636-8669). */
+/* RFC 3261 §19.1.4's own sets. */
 static void test_uri_equal_rfc3261(void)
 {
     static const char *const eq[][2] = {
@@ -875,7 +875,7 @@ static void test_uri_equal_rfc3261(void)
         { "sip:a@h;lr", "sip:a@h;lr=1" },
         { "sip:a@h;x=1", "sip:a@h;x=2" },
         { "sip:a%40b@h", "sip:a@b@h" },
-        /* A reserved character is not its escape (rfc3261.txt:8584-8585). */
+        /* A reserved character is not its escape (RFC 3261 §19.1.4). */
         { "sip:a%3Bb@h", "sip:a;b@h" },
         { "sip:a@h;x=%3D", "sip:a@h;x==" },
         { "sip:a@h", "sip:a@h:0" },
@@ -935,9 +935,9 @@ static void test_match_our_contact(void)
 {
     struct ims_regevent_match m;
 
-    /* Another UE's contact deactivated, ours shortened (24229a.txt:5554-
-     * 5559: "the <uri> sub-element ... set to the Contact address that the
-     * UE registered", its expires used). */
+    /* Another UE's contact deactivated, ours shortened (TS 24.229 §5.1.1.5A: "the
+     * <uri> sub-element ... set to the Contact address that the UE
+     * registered", its expires used). */
     expect_ok(R0
               "<registration aor=\"sip:other@x\" id=\"o\" state=\"active\">"
               "<contact id=\"o1\" state=\"terminated\" event=\"rejected\">"
@@ -956,8 +956,8 @@ static void test_match_our_contact(void)
               "<uri>sip:001010000000001@10.45.0.2:5060;ob</uri></contact>"
               "</registration></reginfo>", "shortened");
     ims_regevent_match(&g_doc, OUR_AOR, OUR_CONTACT, &m);
-    /* c2 carries transport= and we do not: not ours (8659-8660); c3's
-     * ;ob is ignored. */
+    /* c2 carries transport= and we do not: not ours (RFC 3261 §19.1.4); c3's ;ob
+     * is ignored. */
     assert(m.found == IMS_REGEVENT_CONTACT_FOUND);
     assert(m.reg == 1 && m.reg_state == IMS_REGEVENT_REG_ACTIVE);
     assert(m.contact == 3 && m.state == IMS_REGEVENT_CONTACT_ACTIVE);
@@ -970,7 +970,7 @@ static void test_match_our_contact(void)
     assert(m.found == IMS_REGEVENT_CONTACT_FOUND && m.contact == 2 &&
            m.expires == 120);
 
-    /* Network-initiated deregistration (24229a.txt:5696-5700): our contact
+    /* Network-initiated deregistration (TS 24.229 §5.1.1.7): our contact
      * terminated, deactivated or rejected, the registration state. */
     expect_ok(R0 "<registration aor=\"" OUR_AOR "\" id=\"r\""
               " state=\"terminated\">"
@@ -1050,8 +1050,7 @@ static void test_version_tracking(void)
     struct ims_regevent_version v;
 
     ims_regevent_version_reset(&v);
-    /* The first document sets the local version (rfc3680.txt:763-765),
-     * whatever it is. */
+    /* The first document sets the local version (RFC 3680 §5.2), whatever it is. */
     assert(ims_regevent_version_check(&v, 5, IMS_REGEVENT_DOC_FULL) ==
            IMS_REGEVENT_V_PROCESS && v.local == 5);
     /* One higher: processed (767-770). */
@@ -1097,10 +1096,10 @@ static void test_version_tracking(void)
 }
 
 /*
- * rfc3680.txt:774-775 discards only a document whose version is lower than
- * the local one. The same version again is processed (the local version
- * stays): a notifier that sends a changed document under the version it
- * already used is not lost; a repeat of the same one changes nothing.
+ * RFC 3680 §5.2 discards only a document whose version is lower than the local
+ * one. The same version again is processed (the local version stays): a
+ * notifier that sends a changed document under the version it already used is
+ * not lost; a repeat of the same one changes nothing.
  */
 static void test_equal_version_processed(void)
 {
@@ -1118,7 +1117,7 @@ static void test_equal_version_processed(void)
            IMS_REGEVENT_V_PROCESS && v.local == 4);
     assert(ims_regevent_version_check(&v, 3, IMS_REGEVENT_DOC_PARTIAL) ==
            IMS_REGEVENT_V_DISCARD && v.local == 4);
-    /* At 0 (the first value, rfc3680.txt:612): the same again too. */
+    /* At 0 (the first value, RFC 3680 §5.1): the same again too. */
     ims_regevent_version_reset(&v);
     assert(ims_regevent_version_check(&v, 0, IMS_REGEVENT_DOC_FULL) ==
            IMS_REGEVENT_V_PROCESS);
@@ -1129,9 +1128,9 @@ static void test_equal_version_processed(void)
 
 /*
  * A malformed optional number (expires, retry-after: xs:unsignedLong,
- * rfc3680.txt:965-966) drops that attribute only: reported absent, as a
- * missing one is, and the rest of the document, our contact's event
- * included, is kept. A malformed required number (version) still rejects.
+ * RFC 3680 §5.4) drops that attribute only: reported absent, as a missing one
+ * is, and the rest of the document, our contact's event included, is kept. A
+ * malformed required number (version) still rejects.
  */
 static void test_bad_optional_attr_dropped_only(void)
 {

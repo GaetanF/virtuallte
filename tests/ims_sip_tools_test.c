@@ -290,14 +290,13 @@ static void test_t1_override_test_only(void)
 }
 
 /*
- * RFC 3261 §17.1.2.2 (rfc3261.txt:7296-7302): "When entering this state,
- * the client transaction SHOULD set timer F to fire in 64*T1 seconds. [...]
- * If an unreliable transport is in use, the client transaction MUST set
- * timer E to fire in T1 seconds. If timer E fires while still in this
- * state, the timer is reset, but this time with a value of MIN(2*T1, T2)."
- * and (7311-7313) "If Timer F fires while the client transaction is still
- * in the "Trying" state, the client transaction SHOULD inform the TU about
- * the timeout".
+ * RFC 3261 §17.1.2.2: "When entering this state, the client transaction SHOULD
+ * set timer F to fire in 64*T1 seconds. [...] If an unreliable transport is in
+ * use, the client transaction MUST set timer E to fire in T1 seconds. If timer
+ * E fires while still in this state, the timer is reset, but this time with a
+ * value of MIN(2*T1, T2)." and (RFC 3261 §17.1.2.2) "If Timer F fires while
+ * the client transaction is still in the "Trying" state, the client
+ * transaction SHOULD inform the TU about the timeout".
  *
  * T1 = 50 ms: Timer F at 64 * 50 = 3200 ms (set as the timeout, PJSIP does
  * not derive it). The request goes at 0, 50, 150, 350, 750, 1550 and 3150
@@ -551,7 +550,7 @@ static void test_peer_script_selftest(void)
     assert(c.n == 3 && status_of(&c.last) == 503);
     assert(sip_hdr(c.last.text, "Retry-After", v, sizeof(v)) != 0);
 
-    /* 504 with the restoration body (24229a.txt:5936-5948). */
+    /* 504 with the restoration body (TS 24.229 §5.1.2A.1.6). */
     peer_script(&p, &(struct peer_rule){ .method = "MESSAGE", .count = 1,
                                           .act = PEER_ACT_RESPOND, .code = 504,
                                           .restoration = true });
@@ -636,9 +635,9 @@ static void test_peer_script_selftest(void)
     assert(c.n == 12 && status_of(&c.last) == 489);
 
     /* The NOTIFY sequence: a refresh SUBSCRIBE in the dialog keeps it (a
-     * CSeq lower than the last one is answered 500, rfc3261.txt:4269-4272);
-     * a new subscription starts it again. Every NOTIFY is a new branch
-     * ("unique across space and time", rfc3261.txt:2166). */
+     * CSeq lower than the last one is answered 500, RFC 3261 §12.2.2); a new
+     * subscription starts it again. Every NOTIFY is a new branch ("unique
+     * across space and time", §8.1.1.7). */
     {
         char branches[3][96], via[256];
         int nb = 0;
@@ -858,11 +857,10 @@ static int one_register(void *ud)
 
 /*
  * A peer that stays silent makes the UE's REGISTER transaction run to
- * Timer F (RFC 3261 §17.1.2.2, rfc3261.txt:7297-7298, "the client
- * transaction SHOULD set timer F to fire in 64*T1 seconds"): with T1 50 ms,
- * T2 400 ms and the timeout at 64*T1 = 3200 ms, the request is sent again
- * at 50, 150, 350 ms then every 400 ms, all on one branch (one
- * transaction), and nothing more once 3200 ms have passed.
+ * Timer F (RFC 3261 §17.1.2.2, "the client transaction SHOULD set timer F to
+ * fire in 64*T1 seconds"): with T1 50 ms, T2 400 ms and the timeout at 64*T1 =
+ * 3200 ms, the request is sent again at 50, 150, 350 ms then every 400 ms, all
+ * on one branch (one transaction), and nothing more once 3200 ms have passed.
  */
 static void test_peer_silence_triggers_timer_f(void)
 {
@@ -887,9 +885,9 @@ static void test_peer_silence_triggers_timer_f(void)
            "branch %s, then nothing\n", txn.cseq, txn.sends,
            (unsigned long long)span, txn.branch);
     /* 0, 50, 150, 350, then every 400 ms to 3150: eleven sends. Each
-     * retransmission timer starts when the previous one is served, so a
-     * few ms of lateness each time can put the last one past Timer F,
-     * which runs from the first send: ten then. */
+     * retransmission timer starts when the previous one is served, so a few ms
+     * of lateness each time can put the last one past Timer F, which runs from
+     * the first send: ten then. */
     assert(txn.sends >= 10 && txn.sends <= 11);
     assert(span >= 2700 && span < 3250);   /* ms rounding at the bound */
     assert(txn.answer == 0);
@@ -932,10 +930,10 @@ static void engine_timers(uint32_t *timer_f, uint32_t *await)
 }
 
 /*
- * TS 24.229 table 7.8.1 (24229a.txt:14113, :14132): the authentication may
- * take "as long as 2 times Timer F", and reg-await-auth is the lifetime of
- * the temporary SA set. It is twice the Timer F the UE's stack applies,
- * read from the stack, never a constant of its own: scaled with it.
+ * TS 24.229 table 7.8.1: the authentication may take "as long as 2 times Timer
+ * F", and reg-await-auth is the lifetime of the temporary SA set. It is twice
+ * the Timer F the UE's stack applies, read from the stack, never a constant of
+ * its own: scaled with it.
  */
 static void test_reg_await_auth_is_twice_timer_f(void)
 {

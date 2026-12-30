@@ -705,7 +705,7 @@ static void test_c5greg_stat_rows(void)
 }
 
 /* +C5GREG <stat> 3, registration denied, and with <n>=3 the 5GMM cause
- * (27007 10.1.47: <cause_type> 0 is a 5GMM cause, TS 24.501 Annex A). The
+ * (TS 27.007 §10.1.47: <cause_type> 0 is a 5GMM cause, TS 24.501 Annex A). The
  * location fields are only given while registered, so they stay empty
  * between <stat> and <cause_type>. */
 static void test_c5greg_denied_n3(void)
@@ -1017,7 +1017,7 @@ static void test_cgact_waits_for_the_user_path(void)
 
 /*
  * +CGACT=1 on an MT that is not attached attaches first, and if the attach
- * fails the command answers the failure-to-attach error (27007.txt:9247,
+ * fails the command answers the failure-to-attach error (TS 27.007 §10.1.10,
  * table 9.2.2.1.3), at once, not at its own deadline with a context error.
  */
 static void test_cgact1_attach_failure_answers_the_cause(void)
@@ -1099,8 +1099,8 @@ static void test_cgatt_ends_when_another_host_changes_the_wish(void)
     assert(!strcmp(drain(), "\r\n+CME ERROR: 148\r\n"));
 }
 
-/* Every 5GMM cause of table 9.2.2.1.3 (27007.txt:8566-8568) has its code; a
- * cause the table does not list is 100 (27007.txt:8551). */
+/* Every 5GMM cause of table 9.2.2.1.3 has its code; a cause the table does not
+ * list is 100 (TS 27.007 §9.2.1). */
 static void test_cgatt_cme_of_every_5gmm_cause(void)
 {
     static const struct { unsigned cause; int cme; } rows[] = {
@@ -1134,9 +1134,8 @@ static void test_cgatt_cme_of_every_5gmm_cause(void)
 
 /*
  * The 5GSM reject that ends the attempt of a +CGACT=1 answers it with the
- * 27.007 code of its cause (table 9.2.2.2.3, 27007.txt:8583-8585), the same
- * table a command refused under a back-off uses; a T3580 abort has no cause
- * and stays 148.
+ * 27.007 code of its cause (table 9.2.2.2.3), the same table a command refused
+ * under a back-off uses; a T3580 abort has no cause and stays 148.
  */
 /*
  * One data session, one host command at a time in effect: a +CGACT=1 whose
@@ -1256,9 +1255,9 @@ static void test_cgact1_rejected_attempt_answers_the_cause(void)
     }
 }
 
-/* +CGATT (27.007 10.1.9, 27007.txt:9208-9231). <state> 1 is registered(5GS),
- * 0 deregistered(5GS); the set command is ignored with OK when the MT is in
- * the requested state (9220), and ends when the registration state does. */
+/* +CGATT (TS 27.007 §10.1.9). <state> 1 is registered(5GS), 0
+ * deregistered(5GS); the set command is ignored with OK when the MT is in the
+ * requested state (§10.1.9), and ends when the registration state does. */
 static void test_cgatt_syntax_and_query(void)
 {
     reset_modem();
@@ -1362,8 +1361,9 @@ static void test_cgatt1_attaches_and_waits_for_the_registration(void)
  * An Authentication Reject carries no 5GMM cause (the view gives 0): the
  * denial stands all the same, and +CGATT=1 / +CGACT=1 answer at once, as
  * with any other denial, with the error of the cause the UE handles it as
- * (24501 5.4.1.3.5: the USIM is invalid for 5GS services, as for #3; 27007
- * table 9.2.2.1.3: 103 Illegal UE (#3)). They do not wait for the deadline.
+ * (TS 24.501 §5.4.1.3.5: the USIM is invalid for 5GS services, as for #3;
+ * TS 27.007 table 9.2.2.1.3: 103 Illegal UE (#3)). They do not wait for the
+ * deadline.
  */
 static void test_attach_under_an_authentication_reject_answers_at_once(void)
 {
@@ -1404,7 +1404,7 @@ static void test_cgatt_refusals_and_deadline_write_nothing(void)
     m.v.radio_on = true;
 
     /* A registration the network refuses ends the command with its cause
-     * (27007.txt:8566-8568, table 9.2.2.1.3: #11 PLMN not allowed is 111). */
+     * (TS 27.007 §9.2.2.1.3, table 9.2.2.1.3: #11 PLMN not allowed is 111). */
     expect("AT+CGATT=1", "");
     m.v.reg = AT_REG_DENIED;
     m.v.reject_cause = 11;
@@ -1447,10 +1447,10 @@ static void test_cgatt_refusals_and_deadline_write_nothing(void)
 }
 
 /* A host command refused under a back-off timer of the network answers the
- * error of table 9.2.2.2.3 for the stored 5GSM cause (27007.txt:8585): #26
- * is 126, #27 is 127, #28 is 128; the other causes the table lists have the
- * value it gives (#67 is 205, not 167), and one it does not list answers
- * 100, "unknown" (8551). */
+ * error of table 9.2.2.2.3 for the stored 5GSM cause: #26 is 126, #27 is 127,
+ * #28 is 128; the other causes the table lists have the value it gives (#67 is
+ * 205, not 167), and one it does not list answers 100, "unknown" (TS 27.007
+ * §9.2.1). */
 static void test_cme_error_126_under_t3396(void)
 {
     static const struct { int cause, cme; } want[] = {
@@ -1492,8 +1492,8 @@ static void test_cgact1_during_network_backoff_errors_without_nas(void)
     expect("AT+CMEE=1", "\r\nOK\r\n");
 }
 
-/* +CGACT=1 on a MT that is not attached first attaches it (27007.txt:9247);
- * the attach is the +CGATT wish, nothing more. */
+/* +CGACT=1 on a MT that is not attached first attaches it (TS 27.007
+ * §10.1.10); the attach is the +CGATT wish, nothing more. */
 static void test_cgact1_attaches_first(void)
 {
     int c0;

@@ -143,7 +143,7 @@ static inline enum usim_st_err usim_tt_setup_host(struct usim_tt *t)
 
 /* new-declared; USIM_ST_REGISTERED when it already is. The instance's
  * state directory is made first, as its daemon makes it: root never
- * creates it (review M-5), and these tests also run as root. */
+ * creates it, and these tests also run as root. */
 static inline enum usim_st_err usim_tt_provision(struct usim_tt *t,
                                                  const struct ue_instance_config *cfg)
 {

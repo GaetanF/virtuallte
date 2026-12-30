@@ -193,9 +193,8 @@ static int engine_send_nas_uplink(struct ue_context *ctx,
 
     /* The UL NAS COUNT would wrap after this message, with no new K_AMF:
      * the UE "shall instead release the NAS signalling connection" and
-     * delete the ngKSI before its next uplink (§4.4.3.5, 24501.txt:1080),
-     * which the tick does (engine_on_nas_count_wrap). Under 5G-IA0 the
-     * wrap is allowed. */
+     * delete the ngKSI before its next uplink (§4.4.3.5), which the tick does
+     * (engine_on_nas_count_wrap). Under 5G-IA0 the wrap is allowed. */
     if (ue_nas_security_ul_wrap_refused(&ctx->nas_sec,
                                         &ctx->nas_count_wrap_pending))
         return -1;
@@ -203,9 +202,9 @@ static int engine_send_nas_uplink(struct ue_context *ctx,
     if (ctx->nas_sec.active) {
         /* Integrity protected once a context is in use (§4.4.4.1);
          * ciphered only once secure exchange is established on the
-         * connection (§4.4.5, 24501.txt:1146): before, a network without
-         * the context (a core that lost it) must still read the messages
-         * it processes even with a failed MAC (1124-1135). */
+         * connection (§4.4.5): before, a network without the context (a core
+         * that lost it) must still read the messages it processes even with a
+         * failed MAC (TS 24.501 §4.4.4.3). */
         uint8_t sht = integrity_only
                       ? NAS_SHT_INTEGRITY_PROTECTED_CIPHERED_NEW_CTX
                       : ctx->secure_exchange_established
@@ -510,16 +509,15 @@ static int engine_build_initial_registration(struct ue_context *ctx,
      * latched while their user plane was released and that still exist.
      * The update f also names "the PDU session(s) for which user-plane
      * resources were active prior to receiving "RRC Connection failure""
-     * (24501.txt:8037): those read at the failure, that still exist. Read
-     * as the rule of its own case, which the general sentence leaving out
-     * an active session with no uplink data pending (24501.txt:7949) does
-     * not take back: the update after a fallback indication (5.3.1.2,
-     * 24501.txt:3563) and the service request of 5.6.1.1 j (24501.txt:9913,
-     * engine_start_service_request_for_uplink) name the sessions active
-     * before the indication the same way. A
-     * session established whose user plane was not active at the failure
-     * is not named for it. The existence of a session is the PDU session
-     * status; this is its user path. */
+     * (TS 24.501 §5.5.1.3.2): those read at the failure, that still exist.
+     * Read as the rule of its own case, which the general sentence leaving out
+     * an active session with no uplink data pending (§5.5.1.3.2) does not take
+     * back: the update after a fallback indication (5.3.1.2) and the service
+     * request of 5.6.1.1 j (engine_start_service_request_for_uplink) name the
+     * sessions active before the indication the same way. A session
+     * established whose user plane was not active at the failure is not named
+     * for it. The existence of a session is the PDU session status; this is
+     * its user path. */
     /* None in NON-ALLOWED-SERVICE (§5.3.5.2 b 1 i). */
     if (o.reg_type == 2 &&
         ctx->mm.substate != UE_MM_SUB_NON_ALLOWED_SERVICE &&
@@ -587,11 +585,10 @@ static int engine_encode_smc_container(const struct ue_context *ctx,
 /*
  * The DEREGISTRATION REQUEST that opens an N1 signalling connection from
  * 5GMM-IDLE, for the RRCSetupComplete. Every IE it carries is a cleartext
- * IE (§4.4.6, 24501.txt:1179-1186), so it goes without a NAS message
- * container (1163, b 3): integrity protected (SHT 1) with the current 5G
- * NAS security context when there is a valid one, else plain with ngKSI 7.
- * At the UL COUNT's wrap the ngKSI is deleted first (§4.4.3.5), as for the
- * initial Registration Request.
+ * IE (§4.4.6), so it goes without a NAS message container (b 3): integrity
+ * protected (SHT 1) with the current 5G NAS security context when there is a
+ * valid one, else plain with ngKSI 7. At the UL COUNT's wrap the ngKSI is
+ * deleted first (§4.4.3.5), as for the initial Registration Request.
  */
 static int engine_build_initial_deregistration(struct ue_context *ctx,
                                                uint8_t *buf, size_t cap)
@@ -622,9 +619,9 @@ static int engine_build_initial_deregistration(struct ue_context *ctx,
 }
 
 /*
- * The stored RAND and RES* are deleted (TS 24.501 §5.4.1.3.3, 24501.txt:5077,
- * and §5.4.1.3.6, 24501.txt:5151). T3516 is not a timer here: what it ran
- * for is the age of the stored answer (engine_auth_stored_match).
+ * The stored RAND and RES* are deleted (TS 24.501 §5.4.1.3.3, and §5.4.1.3.6).
+ * T3516 is not a timer here: what it ran for is the age of the stored answer
+ * (engine_auth_stored_match).
  */
 static void engine_auth_stored_forget(struct ue_context *ctx)
 {
@@ -633,9 +630,9 @@ static void engine_auth_stored_forget(struct ue_context *ctx)
     memset(&ctx->auth_stored, 0, sizeof(ctx->auth_stored));
 }
 
-/* The challenge of event, accepted and recorded durably (design §9.8, step
- * 5): its RAND and RES*, with its AUTN and ngKSI, and the generation of the
- * 5G NAS security contexts its partial context was made under. */
+/* The challenge of event, accepted and recorded durably: its RAND and RES*,
+ * with its AUTN and ngKSI, and the generation of the 5G NAS security contexts
+ * its partial context was made under. */
 static void engine_auth_stored_keep(struct ue_context *ctx,
                                     const struct ue_nas_event *event,
                                     const uint8_t res_star[16])
@@ -664,7 +661,7 @@ static void engine_auth_stored_refuse(struct ue_context *ctx,
     ctx->auth_stored.ngksi = event->has_ngksi ? event->ngksi : 0;
 }
 
-/* 24501.txt:5086, c): the UE enters 5GMM-DEREGISTERED or 5GMM-NULL (here
+/* TS 24.501 §5.4.1.3.3, c): the UE enters 5GMM-DEREGISTERED or 5GMM-NULL (here
  * the SIM not ready). */
 static void engine_auth_stored_forget_if_deregistered(struct ue_context *ctx)
 {
@@ -690,10 +687,10 @@ static void engine_reset_rrc_tracking(struct ue_context *ctx)
      * same octets are a replay, checked as any command. */
     ctx->smc_last_valid = false;
     ctx->auth_challenge_open = false;
-    /* 5GMM-IDLE (24501.txt:5087, d): the RRC connection is gone. T3520
-     * stops too (24501.txt:5197): "if the timer is running and the UE
-     * enters 5GMM-IDLE mode, e.g. upon detection of a lower layer failure,
-     * release of the N1 NAS signalling connection". */
+    /* 5GMM-IDLE (TS 24.501 §5.4.1.3.3, d): the RRC connection is gone. T3520 stops
+     * too (§5.4.1.3.7): "if the timer is running and the UE enters 5GMM-IDLE
+     * mode, e.g. upon detection of a lower layer failure, release of the N1
+     * NAS signalling connection". */
     engine_auth_stored_forget(ctx);
     /* Also leaves an unanswered request's held T3510 expired, for MM to
      * count (ue_mm_auth_stop). */
@@ -877,17 +874,16 @@ static void engine_clear_security_context(struct ue_context *ctx)
 
 /*
  * Switched off, the USIM unchanged and the process alive (radio off, then
- * on): only what 24.501 deletes goes (task-NR1b-R-table.md). The current
- * native 5G NAS security context, with its ngKSI and its NAS COUNTs, is
- * what §4.4.2.1.3 stores on entering 5GMM-DEREGISTERED (24501.txt:968) and
- * the initial message after switch-on is protected with (1025, 1038); the
- * 5G-GUTI (3869) stays with it, in RAM only (NR-A9); the SQN state is
- * the durable USIM state's, outside the engine (design §9.8).
- * Deleted: a non-current, partial native context (957 g; only the current
- * one is stored, 968), and what belonged to the N1 connection, the last
- * Security Mode Command and DL security header kept for replay handling
- * (1024). The TAI list goes with the registration
- * (engine_drop_tai_list_unless_registered, 3884).
+ * on): only what TS 24.501 deletes goes. The current native 5G NAS security
+ * context, with its ngKSI and its NAS COUNTs, is what §4.4.2.1.3 stores on
+ * entering 5GMM-DEREGISTERED and the initial message after switch-on is
+ * protected with (§4.4.2.5, §4.4.3.1); the 5G-GUTI (TS 24.501 §5.3.3) stays
+ * with it, in RAM only; the SQN state is the durable USIM state's, outside the
+ * engine. Deleted: a non-current, partial native context (only the current one
+ * is stored, §4.4.2.1.3), and what belonged to the N1 connection, the last
+ * Security Mode Command and DL security header kept for replay handling (TS
+ * 24.501 §4.4.2.5). The TAI list goes with the registration
+ * (engine_drop_tai_list_unless_registered, §5.3.4).
  */
 static void engine_switch_off_security(struct ue_context *ctx)
 {
@@ -905,16 +901,15 @@ static void engine_switch_off_security(struct ue_context *ctx)
 
 
 /*
- * The cells the UE treats as barred. TS 38.304 §5.3.1 (38304.txt:1138-1139):
+ * The cells the UE treats as barred. TS 38.304 §5.3.1:
  * "When cell status "barred" is indicated or to be treated as if the cell
  * status is "barred", the UE is not permitted to select/reselect this
- * cell". A barring that TS 24.501 asks for (24501.txt:5182, item g) is none
- * of the MIB, SIB1 or OD-SIB1 cases that allow "up to 300 seconds": the
- * rule that applies is the closing "else" (38304.txt:1166-1167): "the UE
- * shall exclude the barred cell as a candidate for cell
- * selection/reselection for 300 seconds". The list is the engine's, on its
- * clock, and the transport's selection leaves those cells out
- * (ue_ran_transport_set_excluded). RAM only.
+ * cell". A barring that TS 24.501 asks for (§5.4.1.3.7, item g) is none of the
+ * MIB, SIB1 or OD-SIB1 cases that allow "up to 300 seconds": the rule that
+ * applies is the closing "else" (TS 38.304 §5.3.1): "the UE shall exclude the
+ * barred cell as a candidate for cell selection/reselection for 300 seconds".
+ * The list is the engine's, on its clock, and the transport's selection leaves
+ * those cells out (ue_ran_transport_set_excluded). RAM only.
  */
 #define ENGINE_CELL_BAR_MS 300000u
 
@@ -992,14 +987,14 @@ static uint64_t engine_cell_bar_deadline(const struct ue_context *ctx)
 }
 
 /*
- * 24501.txt:5182, item g: the UE deems that the network has failed the
+ * TS 24.501 §5.4.1.3.7, item g: the UE deems that the network has failed the
  * authentication check: "it shall request RRC to locally release the RRC
  * connection and treat the active cell as barred. The UE shall start any
- * retransmission timers (e.g. T3510, T3517 or T3521), if they were running
- * and stopped when the UE received the first AUTHENTICATION REQUEST message
- * containing an incorrect authentication challenge data". The release is
- * the engine's local release of N1, which renews the link identity: the
- * gNB keeps its context of the old one while heartbeats of it come.
+ * retransmission timers (e.g. T3510, T3517 or T3521), if they were running and
+ * stopped when the UE received the first AUTHENTICATION REQUEST message
+ * containing an incorrect authentication challenge data". The release is the
+ * engine's local release of N1, which renews the link identity: the gNB keeps
+ * its context of the old one while heartbeats of it come.
  */
 static void engine_network_failed_authentication(struct ue_context *ctx,
                                                  uint64_t now_ms)
@@ -1179,11 +1174,10 @@ static void engine_sync_forbidden_ta(struct ue_context *ctx, uint64_t now_ms)
  * stores in the forbidden lists (§5.5.1.2.5, §5.5.1.3.5, §5.6.1.5, §5.5.2.3.2,
  * §5.3.20.2, as ue_mm_cause_lookup says for the message as it arrived). The
  * forbidden PLMN is the serving one. The current tracking area goes into the
- * roaming or the regional list as the cause says (24501.txt:4189) and, for a
- * cause of the roaming list, out of the stored TAI list (24501.txt:8901,
- * 8914, 10274, 10286), flagged for a message not integrity protected. It is
- * known only when the serving gNB's SIB1 was received; otherwise nothing is
- * stored for it.
+ * roaming or the regional list as the cause says (TS 24.501 §5.3.13) and, for
+ * a cause of the roaming list, out of the stored TAI list, flagged for a
+ * message not integrity protected. It is known only when the serving gNB's
+ * SIB1 was received; otherwise nothing is stored for it.
  */
 static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
                                    enum ue_mm_reject_ctx rc,
@@ -1228,9 +1222,9 @@ static void engine_store_forbidden(struct ue_context *ctx, uint8_t cause,
 }
 
 /*
- * §4.4.4.2 (24501.txt:1101-1108): the messages the UE processes without
- * integrity protection before the network has established secure exchange
- * of NAS messages on the N1 connection: a) IDENTITY REQUEST for the SUCI,
+ * §4.4.4.2: the messages the UE processes without integrity protection before
+ * the network has established secure exchange of NAS messages on the N1
+ * connection: a) IDENTITY REQUEST for the SUCI,
  * b) AUTHENTICATION REQUEST, c) AUTHENTICATION RESULT, d) AUTHENTICATION
  * REJECT, e) REGISTRATION REJECT unless #76, #78, #81 or #82, f)
  * DEREGISTRATION ACCEPT for non switch off, g) SERVICE REJECT unless #76
@@ -1263,13 +1257,13 @@ static bool nas_plain_allowed_before_secure_exchange(const struct ue_nas_event *
  * passed the integrity check of the current 5G NAS security context:
  * always. A Security Mode Command integrity protected with a new 5G NAS
  * security context (SHT 3): its own integrity check decides, in the
- * security mode control procedure (24501.txt:1111, "specified in clause
+ * security mode control procedure (TS 24.501 §4.4.4.2, "specified in clause
  * 5.4.2.5"). Any other one did not pass an integrity check: before secure
  * exchange is established on the N1 connection, only the messages of
- * nas_plain_allowed_before_secure_exchange; after it, none (1111: "the NAS
- * shall discard this message"). A message not processed is discarded,
- * whatever its type: nothing of it reaches 5GMM or 5GSM, nothing answers
- * it, no timer moves.
+ * nas_plain_allowed_before_secure_exchange; after it, none (§4.4.4.2: "the NAS
+ * shall discard this message"). A message not processed is discarded, whatever
+ * its type: nothing of it reaches 5GMM or 5GSM, nothing answers it, no timer
+ * moves.
  */
 static bool engine_dl_processed(const struct ue_context *ctx,
                                 const struct ue_nas_event *ev,
@@ -1479,7 +1473,7 @@ static void engine_bo_key(const struct ue_context *ctx,
 
 /*
  * The block a #28 reject puts on a PDU session type ends when the profile's
- * PDU session type for that DNN is another one (24501.txt:13399: another
+ * PDU session type for that DNN is another one (TS 24.501 §6.4.1.4.3: another
  * PDU session type may be sent): the type back again is then free.
  */
 static void engine_bo_profile_type_changed(struct ue_context *ctx,
@@ -1558,8 +1552,8 @@ static bool engine_mod_blocked(const struct ue_context *ctx,
 /*
  * A new establishment of this context waits while a network timer blocks
  * its DNN and S-NSSAI, or while the UE's own back-off holds it
- * (§6.2.12, 24501.txt:11579-11581). Read at the moment of each decision,
- * never kept: a timer that ran out is gone at the tick that drops it.
+ * (§6.2.12). Read at the moment of each decision, never kept: a timer that ran
+ * out is gone at the tick that drops it.
  */
 static bool engine_est_blocked(const struct ue_context *ctx,
                                const struct ue_sm_ctx *sm, uint64_t now_ms)
@@ -1766,9 +1760,9 @@ static void engine_bo_start_nw_timer(struct ue_context *ctx,
 /* The back-off the UE takes for itself when the network gives none, for a
  * rejected procedure of the respective DNN (§6.2.12: #29, #31, #38 "may use
  * a local back-off timer that has exponential value or a default value",
- * 24501.txt:11579-11581). The value is the implementation back-off of the
- * context (ue_bo_impl_next_ms): 2 s doubling to 120 s with the instance's
- * jitter. Drawing it counts the reject. */
+ * TS 24.501 §6.2.12). The value is the implementation back-off of the context
+ * (ue_bo_impl_next_ms): 2 s doubling to 120 s with the instance's jitter.
+ * Drawing it counts the reject. */
 static bool engine_local_backoff_ms(struct ue_context *ctx,
                                     const struct ue_sm_ctx *sm,
                                     unsigned cause, uint64_t *ms)
@@ -1797,14 +1791,14 @@ static void engine_local_backoff(struct ue_context *ctx,
 }
 
 /* The default back-off value of §6.2.12 when the network gives none and no
- * SM Retry Timer value is configured: 12 minutes (24501.txt:13339-13343). */
+ * SM Retry Timer value is configured: 12 minutes (TS 24.501 §6.4.1.4.3). */
 #define ENGINE_BO_DEFAULT_MS 720000u
 
 /* The causes §6.4.1.4.3 leaves out of the back-off of an establishment
- * reject for "other causes" (24501.txt:13308-13312): the congestion causes
- * (T3396, T3584, T3585) and the ones that ignore the IE or ask for another
- * request. #27 has a row of its own, and #33 is left out only for an MA PDU
- * session, which this UE does not establish. */
+ * reject for "other causes": the congestion causes (T3396, T3584, T3585) and
+ * the ones that ignore the IE or ask for another request. #27 has a row of its
+ * own, and #33 is left out only for an MA PDU session, which this UE does not
+ * establish. */
 static bool engine_est_cause_has_own_row(unsigned cause)
 {
     switch (cause) {
@@ -1820,7 +1814,7 @@ static bool engine_est_cause_has_own_row(unsigned cause)
  * The back-off a PDU SESSION ESTABLISHMENT REJECT gives (§6.4.1.4.2,
  * §6.4.1.4.3, §6.2.12), cause by cause:
  *   #26, #67, #69  the congestion timers of the IE (T3396, T3584, T3585);
- *   #28            the IE is ignored (24501.txt:13399); the PDU session type
+ *   #28            the IE is ignored (TS 24.501 §6.4.1.4.3); the PDU session type
  *                  sent is not sent again for the DNN;
  *   #27            the IE for [PLMN, DNN]; none: 12 minutes for it;
  *   other causes   the IE for [PLMN, DNN, S-NSSAI] (#39, #46, #50, #51,
@@ -1856,9 +1850,9 @@ static void engine_on_est_reject(struct ue_context *ctx,
                         has_bo ? bo_ms : ENGINE_BO_DEFAULT_MS, now_ms);
         break;
     case 50: case 51: case 57: case 58: case 61:
-        /* The IE is ignored (24501.txt:13405-13416): no other PDU session
-         * type than the allowed one for the PLMN, DNN and S-NSSAI until a
-         * new PLMN, switch-off or USIM removal. */
+        /* The IE is ignored (TS 24.501 §6.4.1.4.3): no other PDU session type than the
+         * allowed one for the PLMN, DNN and S-NSSAI until a new PLMN,
+         * switch-off or USIM removal. */
         engine_bo_key(ctx, sm, &k);
         k.pdu_type = cause == 50 ? 1 : cause == 51 ? 2 : cause == 57 ? 3 :
                      cause == 58 ? 4 : 5;
@@ -1868,9 +1862,9 @@ static void engine_on_est_reject(struct ue_context *ctx,
                 (unsigned)k.pdu_type, k.dnn, cause);
         break;
     case 68:
-        /* The IE is ignored (24501.txt:13423-13430): the SSC mode sent is
-         * not sent again for the PLMN, DNN and S-NSSAI until a new PLMN,
-         * switch-off or USIM removal. */
+        /* The IE is ignored (TS 24.501 §6.4.1.4.3): the SSC mode sent is not sent
+         * again for the PLMN, DNN and S-NSSAI until a new PLMN, switch-off or
+         * USIM removal. */
         engine_bo_key(ctx, sm, &k);
         ue_bo_add(&ctx->backoffs, UE_BO_SSC_MODE, &k, 68, UE_BO_FOREVER, true,
                   now_ms);
@@ -1891,8 +1885,8 @@ static void engine_on_est_reject(struct ue_context *ctx,
      * A reject the network gave no timer for (#29, #31, #38, #26, #67 and
      * #69 without the IE or with a zero one, any cause of no row of its
      * own) is no reason to ask again at once, and none to ask for ever: the
-     * UE's own back-off holds the next request (§6.2.12, 24501.txt:11579-
-     * 11581). A cause a network timer holds is bounded by that timer.
+     * UE's own back-off holds the next request (§6.2.12). A cause a network
+     * timer holds is bounded by that timer.
      */
     if (!engine_nw_blocked(ctx, sm, now_ms))
         engine_local_backoff(ctx, sm, cause, now_ms);
@@ -2057,12 +2051,12 @@ static void engine_drop_session(struct ue_context *ctx,
 
 /*
  * The PDU session status of a Registration Accept that ends a registration
- * update (§5.5.1.3.4, 24501.txt:8541-8542): a session the UE holds, neither
- * INACTIVE nor ACTIVE PENDING, whose bit is 0 in nw_status (bit n = PSI n,
- * §9.11.3.44) is released locally, with no 5GSM signalling, whichever
- * context runs it: each ends its own session and counts its own generation.
- * A session whose establishment request is out (ACTIVE PENDING) is left to
- * its own procedure. The host's PSI is the one its user plane is bound on.
+ * update (§5.5.1.3.4): a session the UE holds, neither INACTIVE nor ACTIVE
+ * PENDING, whose bit is 0 in nw_status (bit n = PSI n, §9.11.3.44) is released
+ * locally, with no 5GSM signalling, whichever context runs it: each ends its
+ * own session and counts its own generation. A session whose establishment
+ * request is out (ACTIVE PENDING) is left to its own procedure. The host's PSI
+ * is the one its user plane is bound on.
  */
 static void engine_reconcile_pdu_status(struct ue_context *ctx,
                                         uint16_t nw_status,
@@ -2246,11 +2240,10 @@ static void engine_on_sm_status(struct ue_context *ctx,
  * carry a Back-off timer value that starts the timer of its scope (T3396,
  * T3584, T3585: the table blocks the next establishment for it); #90 ignores
  * it (g 6) and #91's is the back-off of [PLMN, DNN, S-NSSAI] (g 7,
- * §6.4.1.4.3, 24501.txt:13437). No retry is started and
- * 5GMM is not asked anything here (the one 5GMM action of the text, for #28,
- * is the caller's: it does not depend on the 5GSM message). #78 and #79 are
- * taken as the unexpected cause (g 5a, g 9: this UE is on no satellite PLMN
- * and supports no UAS service).
+ * §6.4.1.4.3). No retry is started and 5GMM is not asked anything here (the
+ * one 5GMM action of the text, for #28, is the caller's: it does not depend on
+ * the 5GSM message). #78 and #79 are taken as the unexpected cause (g 5a, g 9:
+ * this UE is on no satellite PLMN and supports no UAS service).
  */
 static void engine_on_est_not_forwarded(struct ue_context *ctx,
                                         const struct ue_nas_event *event,
@@ -2323,10 +2316,10 @@ static void engine_on_release_not_forwarded(struct ue_context *ctx,
 /*
  * A PDU SESSION MODIFICATION REJECT (§6.4.2.4): the answer of the network
  * to the UE-requested modification of that PSI and PTI. T3581 stops, the
- * PTI is released and the procedure is over (§6.4.2.4.1, 24501.txt:13714);
- * the repair it carried is not sent again: nothing of it is kept (the
- * entries the UE asked to delete stay at the network, and a later error
- * makes its own request). By its 5GSM cause:
+ * PTI is released and the procedure is over (§6.4.2.4.1); the repair it
+ * carried is not sent again: nothing of it is kept (the entries the UE asked
+ * to delete stay at the network, and a later error makes its own request). By
+ * its 5GSM cause:
  *  - #43 invalid PDU session identity (§6.4.2.5 b): the PDU session is
  *    released locally. It is the network's end of it, an involuntary loss
  *    like the one of a 5GSM STATUS #43, never the user's release, and
@@ -2339,8 +2332,8 @@ static void engine_on_release_not_forwarded(struct ue_context *ctx,
  *    session (§6.4.2.4.2), which forbids a request to modify it as well as
  *    to establish one.
  *  - #37, #44, #45, #46, #59, #83, #84, #87: the Back-off timer value and
- *    the re-attempt indicator are ignored (§6.4.2.4.3, 24501.txt:14057-14060
- *    and the #46 and #87 paragraphs).
+ *    the re-attempt indicator are ignored (§6.4.2.4.3 and the #46 and #87
+ *    paragraphs).
  *  - any other cause with a Back-off timer value: a back-off of the
  *    modification procedure (§6.4.2.4.3 a, b, c), for this context's DNN and
  *    S-NSSAI: no modification request leaves before it ends. It holds
@@ -2385,9 +2378,9 @@ static void engine_on_mod_reject(struct ue_context *ctx,
     case 87:
         break;
     default:
-        /* §6.4.2.4.3 a, b, c (24501.txt:13999-14012): the back-off of the
-         * modification procedure for the [PLMN, DNN, S-NSSAI] of the
-         * session; zero stops it, deactivated holds until switch-off */
+        /* §6.4.2.4.3 a, b, c: the back-off of the modification procedure for the
+         * [PLMN, DNN, S-NSSAI] of the session; zero stops it, deactivated
+         * holds until switch-off */
         {
             struct ue_bo_key bk;
 
@@ -2487,10 +2480,9 @@ static void qos_release_result(struct ue_qos_result *res, uint8_t cause,
  * of the first such error. The lists are as long as the model: the Accept
  * is judged for room first (engine_qos_judge_accept counts every rule and
  * flow description it offers, repaired or kept, against what the model
- * holds, 24501.txt:12863), so a repair never has more entries than that and
- * none is ever left out; `full` is the defensive answer should it happen
- * (the Accept is then released for want of room, as it is for any
- * overflow). */
+ * holds, TS 24.501 §6.4.1.3), so a repair never has more entries than that and
+ * none is ever left out; `full` is the defensive answer should it happen (the
+ * Accept is then released for want of room, as it is for any overflow). */
 struct accept_repairs {
     uint8_t rq[UE_QOS_MAX_RULES], fq[UE_QOS_MAX_FLOWS];
     size_t nrq, nfq;
@@ -2567,13 +2559,13 @@ static void accept_rep_flow(struct accept_repairs *a, uint8_t qfi,
  *
  * The errors that need more than one rule are caught by the final
  * application of the whole Accept, and the text gives them no repair
- * (24501.txt:12866-12882): a second default rule (a) 1), identical
- * precedence values (a) 3) and a rule created twice with the default rule
- * on either side (a) 6) fall under "otherwise for all the cases above": the
- * release with #83. A rule created twice with non-default rules on both is
- * no error (a) 6): the later one replaces the earlier. So a non-default
- * rule is repaired only for the cases the text names (a) 4, 5, 7, b) 1, 3,
- * 4, c), d)), never for a clash with another rule or for a match-all filter
+ * (TS 24.501 §6.4.1.3): a second default rule (a) 1), identical precedence
+ * values (a) 3) and a rule created twice with the default rule on either side
+ * (a) 6) fall under "otherwise for all the cases above": the release with #83.
+ * A rule created twice with non-default rules on both is no error (a) 6): the
+ * later one replaces the earlier. So a non-default rule is repaired only for
+ * the cases the text names (a) 4, 5, 7, b) 1, 3, 4, c), d)), never for a clash
+ * with another rule or for a match-all filter
  * (a) 11).
  */
 static void engine_qos_judge_accept(struct ue_context *ctx, int k,
@@ -2642,7 +2634,7 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
                 /* a) 11 (a match-all filter on a rule that is not the
                  * default one, the module's a) 18) has no repair in the
                  * text: "otherwise for all the cases above", a release
-                 * (24501.txt:12882) */
+                 * (TS 24.501 §6.4.1.3) */
                 if (ro[nr].dqr || ro[nr].qri == 0 ||
                     one.item == UE_QOS_ERR_A(18)) {
                     qos_release_result(res, one.cause, one.item);
@@ -2733,11 +2725,10 @@ static void engine_qos_judge_accept(struct ue_context *ctx, int k,
     }
     if ((res->outcome == UE_QOS_OK || res->outcome == UE_QOS_MODIFY_REQ) &&
         work->unstructured) {
-        /* §6.4.1.3 b) 2 (24501.txt:12885, 12893): the default QoS rule
-         * created on an Unstructured session with a packet filter list that
-         * is not empty: the UE keeps the session and sends a modification
-         * request that deletes all the packet filters of the default rule,
-         * with #84 */
+        /* §6.4.1.3 b) 2: the default QoS rule created on an Unstructured session with
+         * a packet filter list that is not empty: the UE keeps the session and
+         * sends a modification request that deletes all the packet filters of
+         * the default rule, with #84 */
         for (size_t i = 0; i < work->n_rules; i++) {
             uint8_t qri = work->rules[i].qri;
 
@@ -3025,7 +3016,7 @@ static void engine_mod_answer(struct ue_context *ctx, int k, uint8_t psi,
 
 /*
  * The P-CSCF the network gave the IMS session (an Accept's, or a
- * Modification Command's for P-CSCF restoration, 24501.txt:11891). The
+ * Modification Command's for P-CSCF restoration, TS 24.501 §6.3.2.2). The
  * published generation moves when the list changes (any entry); ims_pcscf_ipv4,
  * the first entry, is what the IMS service is given: the same list again is no
  * change. Only IPv4 addresses are kept.
@@ -3219,9 +3210,9 @@ static void engine_on_mod_command(struct ue_context *ctx,
         /* Only the IMS session's own command, and only when it is accepted:
          * a P-CSCF in a command for the Internet session is not the IMS
          * session's, and a Command Reject discards every IE (NOTE 4). An
-         * ePCO with no P-CSCF container is no removal (24008.txt:34491: the
-         * container carries an address "to be used"; nothing in 24501 or
-         * 24008 makes an absent one withdraw it). */
+         * ePCO with no P-CSCF container is no removal (TS 24.008 §10.5.6.3.1:
+         * the container carries an address "to be used"; nothing in TS 24.501 or
+         * TS 24.008 makes an absent one withdraw it). */
         if (sm == &ctx->sm_ims && ev->has_pcscf)
             engine_ims_set_pcscf(ctx, ev);
         if (sm == &ctx->sm)
@@ -3327,9 +3318,9 @@ static void engine_forget_network_context(struct ue_context *ctx,
     ctx->paging_reg_pending = false;
     ctx->reg_answers_paging = false;
     ue_up_abandon_dl_resume(&ctx->up);
-    /* The network's back-off timers run on while the radio is off (24501.txt:
-     * 12309, 13145: kept running while the UE remains switched on); what the
-     * UE kept for itself goes with the context. */
+    /* The network's back-off timers run on while the radio is off (TS 24.501
+     * §6.3.3.3, §6.4.1.4.2: kept running while the UE remains switched on);
+     * what the UE kept for itself goes with the context. */
     ue_bo_on_retry_event(&ctx->backoffs, &ctx->prof[0].impl,
                          UE_RETRY_RADIO_CYCLE);
     ue_bo_on_retry_event(NULL, &ctx->prof[1].impl, UE_RETRY_RADIO_CYCLE);
@@ -3365,15 +3356,15 @@ static void engine_drop_tai_list_unless_registered(struct ue_context *ctx)
 }
 
 /*
- * §5.4.2.5 (24501.txt:5340-5345): a Security Mode Command the UE cannot
- * accept is answered with a SECURITY MODE REJECT carrying cause (#23 "UE
- * security capabilities mismatch", #24 "security mode rejected,
- * unspecified"), protected with the 5G NAS security context in use before
- * the procedure, if any, as every message after it. That context stays in
- * use, unchanged; the context the command named is not taken into use.
- * Limitation: after a 5G AKA on the connection, the authentication step
- * has already written the new keys into the current context, so the
- * reject is then protected with those keys, not the old context's.
+ * §5.4.2.5: a Security Mode Command the UE cannot accept is answered with a
+ * SECURITY MODE REJECT carrying cause (#23 "UE security capabilities
+ * mismatch", #24 "security mode rejected, unspecified"), protected with the 5G
+ * NAS security context in use before the procedure, if any, as every message
+ * after it. That context stays in use, unchanged; the context the command
+ * named is not taken into use. Limitation: after a 5G AKA on the connection,
+ * the authentication step has already written the new keys into the current
+ * context, so the reject is then protected with those keys, not the old
+ * context's.
  */
 static void engine_send_security_mode_reject(struct ue_context *ctx,
                                              uint8_t cause, const char *why)
@@ -3397,9 +3388,9 @@ static bool engine_alg_advertised(uint8_t octet, uint8_t alg)
 /*
  * The selected NAS security algorithms (§9.11.3.34) of a Security Mode
  * Command, as the UE can take them: present, both among those the UE
- * advertised, and not 5G-IA0, which §5.4.2.3 (24501.txt:5292-5296) lets
- * the UE accept only for emergency services or when a W-AGF or 5G-RG acts
- * for another device; this UE is neither.
+ * advertised, and not 5G-IA0, which §5.4.2.3 lets the UE accept only for
+ * emergency services or when a W-AGF or 5G-RG acts for another device; this UE
+ * is neither.
  */
 static bool engine_smc_algorithms_acceptable(const struct ue_nas_event *ev)
 {
@@ -3413,11 +3404,10 @@ static bool engine_smc_algorithms_acceptable(const struct ue_nas_event *ev)
 
 /*
  * The Replayed UE security capabilities altered from the latest values the
- * UE sent (§5.4.2.3, 24501.txt:5284; §5.4.2.5, 5343). The UE sends octets
- * 3 and 4 (ue_nas_ue_security_capability) and no E-UTRA algorithm: replayed
- * octets 5 and 6, if any, must say none. Octets 7 to 10 are spare
- * (§9.11.3.54) and not compared. A command without the IE replays nothing
- * to compare.
+ * UE sent (§5.4.2.3; §5.4.2.5). The UE sends octets 3 and 4
+ * (ue_nas_ue_security_capability) and no E-UTRA algorithm: replayed octets 5
+ * and 6, if any, must say none. Octets 7 to 10 are spare (§9.11.3.54) and not
+ * compared. A command without the IE replays nothing to compare.
  */
 static bool engine_replayed_ue_sec_cap_altered(const struct ue_nas_event *ev)
 {
@@ -3508,14 +3498,14 @@ static void engine_process_nas_event(struct ue_context *ctx,
 #define ENGINE_T3516_MS 30000u
 
 /*
- * 24501.txt:5076: "if the stored RAND value is equal to the new received
+ * TS 24.501 §5.4.1.3.3: "if the stored RAND value is equal to the new received
  * value in the AUTHENTICATION REQUEST message, then the ME shall not pass the
  * RAND to the USIM, but shall send the AUTHENTICATION RESPONSE message with
  * the stored RES*". The stored answer is for one authentication context: the
  * RAND, the AUTN and the ngKSI of the challenge it answered, never the RAND
- * alone (a RAND that came with another AUTN or ngKSI is a challenge to
- * check, and one the network may have forged). Past T3516's 30 s it is
- * deleted (24501.txt:5085).
+ * alone (a RAND that came with another AUTN or ngKSI is a challenge to check,
+ * and one the network may have forged). Past T3516's 30 s it is deleted (TS
+ * 24.501 §5.4.1.3.3).
  */
 static bool engine_auth_stored_match(struct ue_context *ctx,
                                      const struct ue_nas_event *event,
@@ -3530,7 +3520,7 @@ static bool engine_auth_stored_match(struct ue_context *ctx,
     /* An answer belongs to the partial context its challenge made: once
      * that context is consumed or deleted (a Security Mode Command, a
      * radio off, a deletion: each moves nas_sec_gen), the answer is never
-     * given again (design §9.8, "never" rules). */
+     * given again. */
     if (!ctx->auth_stored.refused &&
         (!ctx->nas_sec_non_current_valid ||
          ctx->auth_stored.sec_gen != ctx->nas_sec_gen)) {
@@ -3545,11 +3535,10 @@ static bool engine_auth_stored_match(struct ue_context *ctx,
 }
 
 /*
- * An Authentication Failure leaves: 24501.txt:5151, "the UE shall delete any
- * previously stored RAND and RES* and shall stop timer T3516, if running".
- * T3520 starts, the retransmission timers that run stop (24501.txt:5159,
- * 5167, 5172, 5177), and three consecutive failures are the network failing
- * the check (24501.txt:5200).
+ * An Authentication Failure leaves: TS 24.501 §5.4.1.3.6, "the UE shall delete
+ * any previously stored RAND and RES* and shall stop timer T3516, if running".
+ * T3520 starts, the retransmission timers that run stop (§5.4.1.3.7), and
+ * three consecutive failures are the network failing the check.
  */
 static void engine_send_auth_failure(struct ue_context *ctx, uint8_t cause,
                                      const uint8_t *auts, size_t auts_len,
@@ -3571,10 +3560,10 @@ static void engine_send_auth_failure(struct ue_context *ctx, uint8_t cause,
  * names (base_ctx), with the algorithms it selects; out_count is the DL
  * COUNT it passed at. A context the UE already uses (the current one, same
  * K_AMF) has accepted DL COUNTs: the estimate is above the stored one
- * (§4.4.3.1, 24501.txt:1044), since "a given NAS COUNT value shall be
- * accepted at most one time" (1054), so a replayed command fails here. A
- * context new from 5G AKA (a new K_AMF) has accepted none: the command may
- * be checked at COUNT 0 (5303).
+ * (§4.4.3.1), since "a given NAS COUNT value shall be accepted at most one
+ * time", so a replayed command fails here. A context new from 5G AKA (a new
+ * K_AMF) has accepted none: the command may be checked at COUNT 0 (TS 24.501
+ * §5.4.2.3).
  */
 static int verify_smc_new_context_mac(struct ue_context *ctx,
                                       const struct ue_nas_security_ctx *base_ctx,
@@ -3850,12 +3839,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
     enum ue_mm_proc_step mm_step_before;
     enum ue_sm_proc_step sm_step_before;
 
-    /* No AKA without the durable USIM state (S3-5d, NR1b-2): a challenge
-     * that arrives while it is refused, or with no state open at all, is
-     * dropped before anything is computed, stored or started, as if it had
-     * not come: no response, no key, no RES*, no authentication window
-     * opened, T3520 and T3540 left as they are. The SQN freshness of every
-     * challenge is the state's (design §9.8), never a copy in memory. */
+    /* No AKA without the durable USIM state: a challenge that arrives while it is
+     * refused, or with no state open at all, is dropped before anything is
+     * computed, stored or started, as if it had not come: no response, no key,
+     * no RES*, no authentication window opened, T3520 and T3540 left as they
+     * are. The SQN freshness of every challenge is the state's, never a copy
+     * in memory. */
     if (event->type == UE_NAS_EVENT_AUTHENTICATION_REQUEST &&
         (ctx->mm.usim_refused || !ctx->usim)) {
         LOG_WRN(NAS, "Authentication Request dropped: no USIM state (AKA refused)");
@@ -3875,8 +3864,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
     sm_step_before = ctx->sm.proc_step;
 
     /* A message of a network-initiated 5GMM common procedure stops a T3540
-     * started after an Accept (§5.3.1.3, 24501.txt:3671). A Security Mode
-     * Command does once it passed its integrity check (in its case). */
+     * started after an Accept (§5.3.1.3). A Security Mode Command does once it
+     * passed its integrity check (in its case). */
     if (event->type == UE_NAS_EVENT_AUTHENTICATION_REQUEST ||
         event->type == UE_NAS_EVENT_IDENTITY_REQUEST)
         ue_mm_on_network_common_procedure(&ctx->mm);
@@ -3976,8 +3965,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 engine_send_nas_uplink(ctx, sbuf, slen, false);
             break;
         }
-        /* An Accept the UE processes: 24501.txt:5082 deletes the stored
-         * RAND and RES* (not one answering no request or in error). */
+        /* An Accept the UE processes: TS 24.501 §5.4.1.3.3 deletes the stored RAND and
+         * RES* (not one answering no request or in error). */
         engine_auth_stored_forget(ctx);
         /*
          * Real registration accepted by the network. Drive MM to
@@ -4009,12 +3998,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
              * pending" and no Uplink data status, or with one but "the
              * REGISTRATION ACCEPT message indicates that no user-plane
              * resources of any PDU sessions are to be re-established"
-             * (b 3, 24501.txt:3602): its PDU session reactivation result
+             * (b 3, TS 24.501 §5.3.1.3): its PDU session reactivation result
              * gives every session the request named as not set up
-             * (§9.11.3.42). The Accept carries no Pending NSSAI nor UE
-             * radio capability ID deletion indication, and no user plane is
-             * set up: the network is expected to release N1, and T3540
-             * supervises that.
+             * (§9.11.3.42). The Accept carries no Pending NSSAI nor UE radio
+             * capability ID deletion indication, and no user plane is set up:
+             * the network is expected to release N1, and T3540 supervises
+             * that.
              */
             bool none_set_up =
                 !ctx->initial_reg_opts.has_ul_data_status ||
@@ -4067,9 +4056,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
             memcpy(ctx->tai_list, event->tai_list, event->tai_list_len);
             ctx->tai_list_len = event->tai_list_len;
             ctx->tai_list_valid = true;
-            /* §5.3.13 (24501.txt:4178): the areas of the list leave both
-             * forbidden lists; the list is walked, so no TAC of the serving
-             * cell is needed. */
+            /* §5.3.13: the areas of the list leave both forbidden lists; the list is
+             * walked, so no TAC of the serving cell is needed. */
             {
                 struct ue_nas_tai tai[UE_NAS_TAI_MAX];
                 unsigned n = ue_nas_tai_list_expand(ctx->tai_list,
@@ -4144,17 +4132,16 @@ static void engine_process_nas_event(struct ue_context *ctx,
         struct ue_mm_env mm_env = engine_mm_env(ctx);
         unsigned actions;
 
-        /* MM handles the Reject: 24501.txt:5080 deletes the stored RAND
-         * and RES*. */
+        /* MM handles the Reject: TS 24.501 §5.4.1.3.3 deletes the stored RAND and
+         * RES*. */
         engine_auth_stored_forget(ctx);
         /* What the failure before an update f had active is kept: a Reject
          * whose retry is that same update (#22 and T3346, the abnormal
          * cases and T3511 or T3502, §5.5.1.3.5, §5.5.1.3.7) has not set
-         * those user planes up, and the retry still names them
-         * (24501.txt:8037). A Reject that ends the registration (the
-         * cause rows that deregister or release the sessions locally)
-         * leaves an initial registration next, which names none, and its
-         * Accept clears them; a session gone is not named
+         * those user planes up, and the retry still names them. A Reject that
+         * ends the registration (the cause rows that deregister or release the
+         * sessions locally) leaves an initial registration next, which names
+         * none, and its Accept clears them; a session gone is not named
          * (engine_build_initial_registration). */
         /* A plain one reaches here only before secure exchange
          * (engine_dl_processed), and not with #76, #78, #81 or #82: MM
@@ -4169,8 +4156,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
                                    ctx->mm.pending_reg_type == UE_MM_REG_INITIAL ?
                                    UE_MM_REJ_INITIAL : UE_MM_REJ_UPDATE,
                                    integrity_ok, now_ms);
-            /* §5.3.20.2 item 4 (24501.txt:4382) is for a UE outside its
-             * HPLMN; this UE gets item 3 wherever it is. */
+            /* §5.3.20.2 item 4 is for a UE outside its HPLMN; this UE gets item 3 wherever
+             * it is. */
             if (!integrity_ok && (cause == 11 || cause == 36 || cause == 73) &&
                 ue_plmn_is_set(&ctx->serving_plmn) &&
                 !ue_plmn_equal(&ctx->serving_plmn, &ctx->home_plmn))
@@ -4425,7 +4412,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             engine_bo_start_nw_timer(ctx, sm, event->sm_cause,
                                      event->sm_backoff_ms, now_ms);
         } else if (event->has_sm_backoff && event->sm_cause == 29) {
-            /* #29 with the IE (24501.txt:12467): [PLMN, DNN, S-NSSAI]. */
+            /* #29 with the IE (TS 24.501 §6.3.3.3): [PLMN, DNN, S-NSSAI]. */
             engine_bo_apply(ctx, sm, UE_BO_PLMN_DNN_SNSSAI, 29,
                             event->sm_backoff_ms, now_ms);
         } else if (!event->has_sm_backoff || event->sm_cause == 39) {
@@ -4488,8 +4475,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
         LOG_INF(NAS, "Authentication Request received");
         /* T3520 stops on receipt, whatever the challenge turns out to be
-         * (24501.txt:5167, 5172, 5177). A request that ends with no answer
-         * is closed below, after the switch. */
+         * (TS 24.501 §5.4.1.3.7). A request that ends with no answer is closed
+         * below, after the switch. */
         ue_mm_on_auth_request_received(&ctx->mm, now_ms);
         if (!event->has_auth_rand || !event->has_auth_autn)
             break;
@@ -4498,7 +4485,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                    LOG_HEX(event->auth_autn, 16));
 
         /*
-         * Design §9.8, step 1: a legitimate retransmission. 24501.txt:5076:
+         * A legitimate retransmission. TS 24.501 §5.4.1.3.3:
          * the same challenge again (RAND, AUTN and ngKSI those of the one
          * answered): the stored RES* answers it, the USIM is not asked.
          * Nothing else moves: no key derived or installed, no NAS count, no
@@ -4524,28 +4511,28 @@ static void engine_process_nas_event(struct ue_context *ctx,
         }
 
         /* The RAND goes to the USIM: T3516 starts, or is reset and
-         * restarted (24501.txt:5076). The stored answer above leaves it
-         * where it was. The challenge replaces the stored one
-         * (24501.txt:5076): whether it is answered, refused by a failure,
-         * or stopped by an early check that sends nothing, the older
-         * answer must not outlive the window this request restarted. */
+         * restarted (TS 24.501 §5.4.1.3.3). The stored answer above leaves it
+         * where it was. The challenge replaces the stored one (§5.4.1.3.3):
+         * whether it is answered, refused by a failure, or stopped by an early
+         * check that sends nothing, the older answer must not outlive the
+         * window this request restarted. */
         ctx->auth_challenge_ms = now_ms;
         engine_auth_stored_forget(ctx);
 
         /*
-         * 24501.txt:5140: "The ME shall check that ngKSI received in the
-         * AUTHENTICATION REQUEST message is not already in use."; 5148: "If
-         * the UE detects that ngKSI received ... is already in use in the UE
-         * shall send an AUTHENTICATION FAILURE message to the network, with
+         * TS 24.501 §5.4.1.3.6: "The ME shall check that ngKSI received in the
+         * AUTHENTICATION REQUEST message is not already in use."; §5.4.1.3.6:
+         * "If the UE detects that ngKSI received ... is already in use in the
+         * UE shall send an AUTHENTICATION FAILURE message to the network, with
          * the 5GMM cause #71 "ngKSI already in use". The UE shall then follow
-         * the procedure described in clause 5.4.1.3.7, item e" (5171-5173);
-         * 44324: "already associated with one of the 5G security contexts
-         * stored in the UE". In use is the ngKSI of the current or of the
-         * non-current 5G NAS security context the UE holds, 7 ("no key") never.
-         * Checked after the stored-challenge shortcut above (a retransmission
-         * of the accepted challenge carries the ngKSI of its own partial
-         * context and gets the stored RES*), before the RAND goes to the USIM.
-         * The network picks another one (24501.txt:5063, 5090).
+         * the procedure described in clause 5.4.1.3.7, item e"; TS 24.501 annex
+         * A.3: "already associated with one of the 5G security contexts stored
+         * in the UE". In use is the ngKSI of the current or of the non-current
+         * 5G NAS security context the UE holds, 7 ("no key") never. Checked
+         * after the stored-challenge shortcut above (a retransmission of the
+         * accepted challenge carries the ngKSI of its own partial context and
+         * gets the stored RES*), before the RAND goes to the USIM. The network
+         * picks another one (TS 24.501 §5.4.1.3.2, §5.4.1.3.4).
          */
         if (event->has_ngksi && event->ngksi != 7 &&
             ((ctx->nas_sec.active && ctx->nas_sec.ngksi == event->ngksi) ||
@@ -4601,13 +4588,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /*
          * Step 2, freshness, on the durable USIM state shared by NAS and IMS
          * (usim_state_check: TS 33.102 annex C.2.1, C.2.2, then the ring of
-         * accepted RANDs). 33102.txt:1197: "If SEQ <= SEQMS (i) the USIM
-         * shall generate a synchronisation failure message using the highest
+         * accepted RANDs). annex C.2.2: "If SEQ <= SEQMS (i) the USIM shall
+         * generate a synchronisation failure message using the highest
          * previously accepted sequence number anywhere in the array, i.e.
-         * SQNMS" (C.2.1, 1189, the same for a jump beyond Delta);
-         * 24501.txt:5150: Authentication Failure #21 "synch failure" with
-         * the AUTS (33102.txt:537: Conc(SQNMS) || MAC-S). Nothing is
-         * recorded.
+         * SQNMS" (C.2.1, the same for a jump beyond Delta); TS 24.501
+         * §5.4.1.3.6: Authentication Failure #21 "synch failure" with the AUTS
+         * (TS 33.102 §6.3.3: Conc(SQNMS) || MAC-S). Nothing is recorded.
          */
         {
             uint8_t sqn_ms[6], auts[14];
@@ -4627,8 +4613,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
             if (chal == USIM_CHAL_LOCK_REPLACED) {
                 /* The USIM's lock no longer names the inode this instance
                  * holds (another may hold the USIM): fail closed, neither
-                 * RES* nor AUTS until restart (design :1148). The module
-                 * logged the lock_replaced ERROR. */
+                 * RES* nor AUTS until restart. The module logged the
+                 * lock_replaced ERROR. */
                 LOG_ERR(NAS, "Authentication Request: the USIM state lock was replaced, "
                         "AKA refused until restart, not answered");
                 break;
@@ -4636,9 +4622,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
             if (chal == USIM_CHAL_NOT_DURABLE) {
                 /* An earlier state write failed and writing it again fails:
                  * neither a RES* nor an AUTS is computed from an SQN that
-                 * is not durable (NR1b-2 follow-up, design §9.8 "Échecs":
-                 * no fallback to memory alone). The module logged the
-                 * usim_state_io ERROR. */
+                 * is not durable (no fallback to memory alone). The module
+                 * logged the usim_state_io ERROR. */
                 LOG_ERR(NAS, "Authentication Request: the USIM state is not durable, "
                         "AKA refused, not answered");
                 break;
@@ -4646,7 +4631,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             if (chal == USIM_CHAL_RAND_SEEN) {
                 /* A RAND the USIM accepted already, under a fresh SQN: a
                  * network fault or a forgery, refused with no answer
-                 * (design §9.8, a hardening of VirtualLTE). */
+                 * (a hardening of VirtualLTE). */
                 ctx->auth_rand_seen_refused++;
                 LOG_ERR(NAS, "Authentication Request: RAND already accepted once, "
                         "challenge refused, not answered (%u so far)",
@@ -4704,16 +4689,15 @@ static void engine_process_nas_event(struct ue_context *ctx,
         }
 
         /*
-         * NR-F6: the partial native 5G NAS security context of this
-         * challenge (24501.txt:5056: its RAND, SQN xor AK, ABBA and keys)
-         * becomes the non-current one, kept, not used. The current context
-         * stays as it is, keys and ngKSI, until the Security Mode Command
-         * takes the new one into use (5058; 937, 944: design §9.8, step 7,
-         * in the SMC handler). The Authentication Response below and every
-         * message until then are protected with the current context.
-         * The SMC looks the new one up by the ngKSI the network assigned
-         * here (a re-registration after a radio off/on uses 1, not 0); its
-         * NAS COUNTs start at 0.
+         * The partial native 5G NAS security context of this challenge (TS
+         * 24.501 §5.4.1.3.1: its RAND, SQN xor AK, ABBA and keys) becomes the
+         * non-current one, kept, not used. The current context stays as it is,
+         * keys and ngKSI, until the Security Mode Command takes the new one
+         * into use (§5.4.1.3.1, §4.4.2.1.1; done in the SMC handler). The
+         * Authentication Response below and every message until then are
+         * protected with the current context. The SMC looks the new one up by
+         * the ngKSI the network assigned here (a re-registration after a radio
+         * off/on uses 1, not 0); its NAS COUNTs start at 0.
          */
         memset(&ctx->nas_sec_non_current, 0, sizeof(ctx->nas_sec_non_current));
         ctx->nas_sec_non_current.milenage = milenage;
@@ -4741,9 +4725,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
         if (nas_len > 0) {
             /*
              * Step 5: the challenge is accepted and recorded: its RAND and
-             * RES* are stored (24501.txt:5076), with the AUTN and ngKSI
-             * that make it the one context the stored answer is for, and
-             * T3516 starts, or is reset and restarted. Step 6: the answer.
+             * RES* are stored (TS 24.501 §5.4.1.3.3), with the AUTN and ngKSI
+             * that make it the one context the stored answer is for, and T3516
+             * starts, or is reset and restarted. Step 6: the answer.
              */
             engine_auth_stored_keep(ctx, event,
                                     ctx->nas_sec_non_current.keys.res_star);
@@ -4752,7 +4736,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             engine_send_nas_uplink(ctx, nas_buf, nas_len, false);
             /* Validated while T3520 runs, or not: the sequence of failures
              * ends, and the timers the first one stopped start again
-             * (24501.txt:5174, 5181). */
+             * (TS 24.501 §5.4.1.3.7). */
             ue_mm_on_auth_challenge_accepted(&ctx->mm, now_ms);
         }
         break;
@@ -4809,8 +4793,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
         /* The context the command names by its ngKSI. The one 5G AKA has
          * just created comes first: a core that reused the current ngKSI
-         * for it (against §5.4.1.3.2, 24501.txt:5063) means the new
-         * context, whose K_AMF is new. */
+         * for it (against §5.4.1.3.2) means the new context, whose K_AMF is
+         * new. */
         if (ctx->nas_sec_non_current_valid &&
             ctx->nas_sec_non_current.ngksi == ngksi) {
             target_ctx = &ctx->nas_sec_non_current;
@@ -4850,9 +4834,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
             smc_mac_ok = true;
         }
 
-        /* §5.4.2.3 (24501.txt:5284): the integrity check, then the
-         * replayed UE security capabilities; failing either, the command
-         * cannot be accepted (§5.4.2.5), the context in use stays. */
+        /* §5.4.2.3: the integrity check, then the replayed UE security capabilities;
+         * failing either, the command cannot be accepted (§5.4.2.5), the
+         * context in use stays. */
         if (!smc_mac_ok) {
             engine_send_security_mode_reject(
                 ctx, NAS_5GMM_CAUSE_SECURITY_MODE_REJECTED,
@@ -4870,11 +4854,11 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 "replayed UE security capabilities altered");
             break;
         }
-        /* The command is accepted: 24501.txt:5079, upon receipt of a
-         * SECURITY MODE COMMAND the stored RAND and RES* are deleted. One
-         * the UE refuses above (algorithms, ngKSI, MAC, replayed
-         * capabilities) does not delete them: the AMF's retransmission of
-         * the challenge is then still answered from them. */
+        /* The command is accepted: TS 24.501 §5.4.1.3.3, upon receipt of a SECURITY
+         * MODE COMMAND the stored RAND and RES* are deleted. One the UE
+         * refuses above (algorithms, ngKSI, MAC, replayed capabilities) does
+         * not delete them: the AMF's retransmission of the challenge is then
+         * still answered from them. */
         engine_auth_stored_forget(ctx);
 
         if (!duplicate_smc) {
@@ -4885,8 +4869,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
             if (event->has_ngksi)
                 target_ctx->ngksi = ngksi;
             /* The command passed its integrity check at its own COUNT,
-             * which is now the stored DL COUNT (§4.4.3.3, 5303-5304): a
-             * later downlink at or below it is a replay. */
+             * which is now the stored DL COUNT (§4.4.3.3, §5.4.2.3): a later
+             * downlink at or below it is a replay. */
             target_ctx->dl_count = smc_count;
             target_ctx->active = true;
             if (using_non_current) {
@@ -4911,12 +4895,12 @@ static void engine_process_nas_event(struct ue_context *ctx,
             ctx->smc_last_ngksi = ngksi;
         }
 
-        /* The NAS message container (§8.2.26.3, 24501.txt:18030-18032),
-         * only during an ongoing registration procedure: when the command
-         * asks for the initial message again (RINMR, §9.11.3.12 bit 2;
-         * 5326), or when the request went with no valid 5G NAS security
-         * context (ngKSI 7; 5329). Otherwise the network had the request
-         * as the UE protected it, and the Complete carries none. */
+        /* The NAS message container (§8.2.26.3), only during an ongoing registration
+         * procedure: when the command asks for the initial message again
+         * (RINMR, §9.11.3.12 bit 2; §5.4.2.3), or when the request went with
+         * no valid 5G NAS security context (ngKSI 7; §5.4.2.3). Otherwise the
+         * network had the request as the UE protected it, and the Complete
+         * carries none. */
         if (ue_mm_registration_active(&ctx->mm) &&
             ((event->has_additional_5g_sec_info &&
               (event->additional_5g_sec_info & 0x02)) ||
@@ -4962,9 +4946,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
     }
 
     case UE_NAS_EVENT_CONFIG_UPDATE_COMMAND: {
-        /* §5.5.2.2.6 e (24501.txt:9409): during a normal de-registration
-         * "the UE shall ignore the CONFIGURATION UPDATE COMMAND message and
-         * proceed with the de-registration procedure". */
+        /* §5.5.2.2.6 e: during a normal de-registration "the UE shall ignore the
+         * CONFIGURATION UPDATE COMMAND message and proceed with the
+         * de-registration procedure". */
         if (ue_mm_deregistration_running(&ctx->mm)) {
             LOG_INF(MM, "Configuration Update Command during the "
                     "de-registration: ignored");
@@ -5015,8 +4999,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /*
          * Network-initiated de-registration (§5.5.2.3). Not one of the
          * messages §4.4.4.2 lets the UE process without integrity
-         * protection (24501.txt:1100-1108), before or after secure exchange
-         * (1111): only one that passed the integrity check reaches here
+         * protection, before or after secure exchange (TS 24.501 §4.4.4.2):
+         * only one that passed the integrity check reaches here
          * (engine_dl_processed).
          */
         struct ue_mm_nw_dereg d = {
@@ -5067,9 +5051,9 @@ static void engine_process_nas_event(struct ue_context *ctx,
         /*
          * §5.4.1.3.5. Integrity checked: item 1. Not integrity protected:
          * §4.4.4.2 d processes it only before secure exchange is
-         * established (24501.txt:1105, 1111; engine_dl_processed), and
-         * item 2 only while authentication is under way (T3516 or T3520
-         * running); outside both items it is discarded.
+         * established (engine_dl_processed), and item 2 only while
+         * authentication is under way (T3516 or T3520 running); outside both
+         * items it is discarded.
          */
         bool under_way = ctx->auth_challenge_open &&
                          now_ms - ctx->auth_challenge_ms < ENGINE_T3516_MS;
@@ -5081,7 +5065,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                     "with no authentication under way: discarded");
             break;
         }
-        /* An Authentication Reject the UE acts on: 24501.txt:5082. */
+        /* An Authentication Reject the UE acts on: TS 24.501 §5.4.1.3.3. */
         engine_auth_stored_forget(ctx);
         ctx->auth_challenge_open = false;
         ctx->waiting_core_response = false;
@@ -5107,9 +5091,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * with no request waiting is a message not compatible with the
          * protocol state (§7.4): 5GMM STATUS #98, nothing processed. The
          * PDU session status, when present, is applied as an update's
-         * Accept does (24501.txt:10010-10012): a session it does not list
-         * is released locally. The user plane suspended in 5GMM-IDLE
-         * resumes.
+         * Accept does (TS 24.501 §5.6.1.4.1): a session it does not list is
+         * released locally. The user plane suspended in 5GMM-IDLE resumes.
          */
         struct ue_mm_service_accept sa;
 
@@ -5124,7 +5107,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
                 engine_send_nas_uplink(ctx, sbuf, slen, false);
             break;
         }
-        /* A Service Accept answering the request out: 24501.txt:5084. */
+        /* A Service Accept answering the request out: TS 24.501 §5.4.1.3.3. */
         engine_auth_stored_forget(ctx);
         /* §5.3.1.3 f facts. The request left from 5GMM-IDLE, where the
          * user-plane resources are released (ue_up_suspend_idle): what the
@@ -5180,7 +5163,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * Reject as it arrived. A plain one reaches here only before
          * secure exchange and not with #76 or #78 (engine_dl_processed).
          * The PDU session status is applied only when integrity protected
-         * (24501.txt:10177-10179).
+         * (TS 24.501 §5.6.1.5).
          */
         unsigned actions;
 
@@ -5201,7 +5184,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             }
             break;
         }
-        /* A Service Reject answering the request out: 24501.txt:5079. */
+        /* A Service Reject answering the request out: TS 24.501 §5.4.1.3.3. */
         engine_auth_stored_forget(ctx);
         engine_store_forbidden(ctx, (uint8_t)event->mm_cause,
                                UE_MM_REJ_SERVICE, integrity_ok, now_ms);
@@ -5222,7 +5205,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
 
     case UE_NAS_EVENT_MM_STATUS:
         /* A 5GMM STATUS reports an error at the network (§8.2.29): logged,
-         * nothing changes. It does not stop T3540 (24501.txt:3672). */
+         * nothing changes. It does not stop T3540 (TS 24.501 §5.3.1.3). */
         LOG_WRN(MM, "5GMM STATUS received: cause #%u%s",
                 (unsigned)event->mm_cause,
                 integrity_ok ? "" : " (not integrity protected)");
@@ -5284,8 +5267,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
 /*
  * ng-5G-S-TMSI-Part2 for the RRCSetupComplete: the leftmost 9 bits of the
  * 5G-S-TMSI whose Part1 the RRCSetupRequest carried, -1 when it carried a
- * random value (TS 38.331 §5.3.3.4, 38331.txt:3130-3133). The value the
- * request was built from: the gNB joins the two parts.
+ * random value (TS 38.331 §5.3.3.4). The value the request was built from: the
+ * gNB joins the two parts.
  */
 static int engine_setup_complete_part2(const struct ue_context *ctx)
 {
@@ -5903,17 +5886,16 @@ static int engine_draw_rrc_random39(uint64_t *out)
 
 /*
  * The 5G-S-TMSI the NAS provides to the lower layers for the connection
- * (TS 24.501 §5.3.1.1, 24501.txt:3534-3554): only when the UE holds a
- * 5G-GUTI (3551-3554) and the tracking area of the current cell is in the
- * registration area (rule e.1, 3549). Not for the registration a
- * Configuration Update Command asked for (rule a, 3535-3539), whatever the
- * Command carried besides (which is not kept): a random value then, and the
- * gNB does not route on the 5G-S-TMSI; the 5G-GUTI still rides the
- * Registration Request. The serving cell's tracking area is known once
- * its gNB's SIB1 was received; until then (the gNB repeats it every 10 s)
- * it is taken to be in the registration area while one is stored (a TAI
- * list); with none the area is empty and no 5G-S-TMSI is provided (rule
- * e.2, 3550).
+ * (TS 24.501 §5.3.1.1): only when the UE holds a 5G-GUTI and the tracking area
+ * of the current cell is in the registration area (rule e.1, §5.3.1.1). Not
+ * for the registration a Configuration Update Command asked for (rule a,
+ * §5.3.1.1), whatever the Command carried besides (which is not kept): a
+ * random value then, and the gNB does not route on the 5G-S-TMSI; the 5G-GUTI
+ * still rides the Registration Request. The serving cell's tracking area is
+ * known once its gNB's SIB1 was received; until then (the gNB repeats it every
+ * 10 s) it is taken to be in the registration area while one is stored (a TAI
+ * list); with none the area is empty and no 5G-S-TMSI is provided (rule e.2,
+ * TS 24.501 §5.3.1.1).
  */
 static bool engine_nas_provides_s_tmsi(const struct ue_context *ctx,
                                        uint64_t *s_tmsi48)
@@ -5937,12 +5919,11 @@ static bool engine_nas_provides_s_tmsi(const struct ue_context *ctx,
 
 /*
  * Initiate RRC connection setup by sending RRCSetupRequest (TS 38.331
- * §5.3.3.3, 38331.txt:3045-3049): ue-Identity is ng-5G-S-TMSI-Part1 when
- * the NAS provides a 5G-S-TMSI, otherwise a 39-bit random value drawn for
- * this request; the establishment cause is the one asked for
- * (rrc_pending_cause), mo-Signalling when none was. With no random value
- * to send nothing leaves: the request counts as made and unanswered, and
- * the setup timeout retries it.
+ * §5.3.3.3): ue-Identity is ng-5G-S-TMSI-Part1 when the NAS provides a
+ * 5G-S-TMSI, otherwise a 39-bit random value drawn for this request; the
+ * establishment cause is the one asked for (rrc_pending_cause), mo-Signalling
+ * when none was. With no random value to send nothing leaves: the request
+ * counts as made and unanswered, and the setup timeout retries it.
  */
 static void engine_initiate_rrc_setup(struct ue_context *ctx, uint64_t now_ms)
 {
@@ -5992,9 +5973,8 @@ static void engine_initiate_rrc_setup(struct ue_context *ctx, uint64_t now_ms)
 
 /*
  * The RRC establishment cause of a service request (Table 4.5.6.1 of
- * TS 24.501, 24501.txt:1748-1790): a response to paging is mt-Access; IMS
- * registration signalling and user data are mo-Data; the rest of the
- * signalling is mo-Signalling.
+ * TS 24.501): a response to paging is mt-Access; IMS registration signalling
+ * and user data are mo-Data; the rest of the signalling is mo-Signalling.
  */
 static enum ue_rrc_est_cause engine_sr_est_cause(const struct ue_context *ctx)
 {
@@ -6187,12 +6167,12 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
     /*
      * The service request that recovers an "RRC Connection failure" in
      * 5GMM-CONNECTED with uplink user data pending and no NAS procedure
-     * pending (§5.6.1.1 j, 24501.txt:9843) names "the PDU session(s) for
-     * which the UE has uplink user data pending and the PDU session(s) for
-     * which user-plane resources were active prior to receiving [...]
-     * "RRC Connection failure"" (§5.6.1.2.1, 24501.txt:9913): those read at
-     * the failure, that still exist. With a NAS procedure pending (case i)
-     * only the data pending is named (24501.txt:9905).
+     * pending (§5.6.1.1 j) names "the PDU session(s) for which the UE has
+     * uplink user data pending and the PDU session(s) for which user-plane
+     * resources were active prior to receiving [...] "RRC Connection failure""
+     * (§5.6.1.2.1): those read at the failure, that still exist. With a NAS
+     * procedure pending (case i) only the data pending is named (TS 24.501
+     * §5.6.1.2.1).
      */
     named = psis;
     if (recover && !connected && psis &&
@@ -6200,18 +6180,17 @@ static void engine_start_service_request_for_uplink(struct ue_context *ctx,
         named |= (uint16_t)(ctx->up_active_at_ll_failure &
                             ue_up_session_psis(&ctx->up));
     /*
-     * The SERVICE REQUEST carries a valid 5G-S-TMSI (24501.txt:9925), taken
-     * from the 5G-GUTI the AMF assigns at registration (24501.txt:3856).
-     * A UE holding none cannot make one: deciding it here, before the
-     * RRCSetupRequest, leaves no RRC connection set up for a message that
-     * cannot be built. The registration procedure for mobility updating,
-     * which a UE without a valid 5G-GUTI starts with its SUCI
-     * (§5.5.1.3.2, 24501.txt:7924-7931 for the identity), re-establishes
-     * the connection and the identity instead. Looked at only once 5GMM
-     * would start the request (a refusal for another procedure, a substate,
-     * a forbidden area or a timer is not turned into a registration), and
-     * the registration it asks for is itself 5GMM's to refuse or hold.
-     * Defensive: a compliant AMF always assigns a 5G-GUTI.
+     * The SERVICE REQUEST carries a valid 5G-S-TMSI (TS 24.501 §5.6.1.2.1),
+     * taken from the 5G-GUTI the AMF assigns at registration. A UE holding
+     * none cannot make one: deciding it here, before the RRCSetupRequest,
+     * leaves no RRC connection set up for a message that cannot be built. The
+     * registration procedure for mobility updating, which a UE without a valid
+     * 5G-GUTI starts with its SUCI (§5.5.1.3.2 for the identity),
+     * re-establishes the connection and the identity instead. Looked at only
+     * once 5GMM would start the request (a refusal for another procedure, a
+     * substate, a forbidden area or a timer is not turned into a
+     * registration), and the registration it asks for is itself 5GMM's to
+     * refuse or hold. Defensive: a compliant AMF always assigns a 5G-GUTI.
      */
     {
         uint64_t s_tmsi;
@@ -6264,8 +6243,8 @@ static void engine_on_effective_rlf(struct ue_context *ctx, uint64_t now_ms,
         ctx->ll_failure_while_connected = true;
         /* The sessions whose user plane is active now, before the failure
          * releases them (engine_enter_rrc_idle): the update f names them
-         * (24501.txt:8037). Added to those of a failure whose update has not
-         * completed yet: its retry is the same update, for the same user
+         * (TS 24.501 §5.5.1.3.2). Added to those of a failure whose update has
+         * not completed yet: its retry is the same update, for the same user
          * planes. */
         ctx->up_active_at_ll_failure |= ue_up_active_psis(&ctx->up);
     }
@@ -6518,7 +6497,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     /* The back-off timers that ran out (§6.2.7, §6.2.8). */
     ue_bo_on_tick(&ctx->backoffs, now_ms);
     /* A profile whose PDU session type changed is no longer the one a
-     * #28 reject named (24501.txt:13399). */
+     * #28 reject named (TS 24.501 §6.4.1.4.3). */
     engine_bo_profile_type_changed(ctx, &ctx->sm);
     engine_bo_profile_type_changed(ctx, &ctx->sm_ims);
     engine_bo_plmn_changed(ctx);
@@ -6557,7 +6536,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * reject, a network de-registration, an abort) or was switched off.
      * Its REGISTERED.* substates (attempting update, limited service, ...)
      * keep mm.state REGISTERED_HOME and the sessions with it. No 5GSM
-     * procedure runs without a 5GMM context (§6.1.1, 24501.txt:10741):
+     * procedure runs without a 5GMM context (§6.1.1):
      * the host's session ends through SM's tick (DROPPED, MM_CAUSE), and
      * the IMS session through its own context's, whatever the host's state.
      */
@@ -6797,16 +6776,16 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
     }
 
     /*
-     * 5a-bis. A cell of a forbidden PLMN is selected (§5.1.3.2.1.3.3, 24501.txt:3231:
+     * 5a-bis. A cell of a forbidden PLMN is selected (§5.1.3.2.1.3.3, TS
+     * 24.501 §5.1.3.2.1.3.3:
      * "the selected cell over 3GPP access is in a forbidden PLMN"): the UE
-     * leaves PLMN-SEARCH (24501.txt:3235: left "when a cell has been
-     * selected (the new substate is NORMAL-SERVICE or LIMITED-SERVICE)") for
-     * DEREGISTERED.LIMITED-SERVICE. NORMAL-SERVICE, which a power-on (radio
-     * on again while on, a RAN loss) enters, is no substate for it either
-     * (24501.txt:3229: chosen when "the PLMN ... is not in the forbidden
-     * list"). MM attempts no registration (ue_mm_registration_barred).
-     * Radio off erases the list and is the way out. Reported once, on the
-     * edge.
+     * leaves PLMN-SEARCH (§5.1.3.2.1.3.5: left "when a cell has been selected
+     * (the new substate is NORMAL-SERVICE or LIMITED-SERVICE)") for
+     * DEREGISTERED.LIMITED-SERVICE. NORMAL-SERVICE, which a power-on (radio on
+     * again while on, a RAN loss) enters, is no substate for it either (TS
+     * 24.501 §5.1.3.2.1.3.2: chosen when "the PLMN ... is not in the forbidden
+     * list"). MM attempts no registration (ue_mm_registration_barred). Radio
+     * off erases the list and is the way out. Reported once, on the edge.
      */
     if (link == UE_RAN_TRANSPORT_CONNECTED &&
         ctx->mm.state != UE_MM_REGISTERED_HOME &&
@@ -6941,13 +6920,12 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
      * the connection takes the form of §4.4.6, as from 5GMM-IDLE: with a
      * valid 5G NAS security context the cleartext IEs and the complete
      * message ciphered in a NAS message container, integrity protected
-     * (§5.5.1.2.2, 24501.txt:6836; SHT 1, 1202); with none, the plain
-     * message with its cleartext IEs (§4.4.6 a), which the Security Mode
-     * Complete that follows carries entire. After secure exchange, or for
-     * an update (whose container form §5.5.1.3.2, 8060-8061, keeps to
-     * 5GMM-IDLE), the complete message is sent, protected as every message
-     * on the connection (integrity protected, and ciphered once secure
-     * exchange is established, 1146).
+     * (§5.5.1.2.2; SHT 1, TS 24.501 §4.4.6); with none, the plain message with
+     * its cleartext IEs (§4.4.6 a), which the Security Mode Complete that
+     * follows carries entire. After secure exchange, or for an update (whose
+     * container form §5.5.1.3.2, keeps to 5GMM-IDLE), the complete message is
+     * sent, protected as every message on the connection (integrity protected,
+     * and ciphered once secure exchange is established, TS 24.501 §4.4.5).
      */
     if (ue_mm_registration_active(&ctx->mm) &&
         ctx->mm.register_requested &&
@@ -7457,8 +7435,8 @@ int ue_engine_set_radio(struct ue_engine *engine, bool on)
          * not collide with stale network-side context (the UE side keeps its
          * identity and security context, below).
          * The UE keeps its 5G-GUTI and its 5G NAS security context
-         * (24501.txt:968): the request uses one UL NAS COUNT, and the initial
-         * registration after radio ON goes on from the next one.
+         * (TS 24.501 §4.4.2.1.3): the request uses one UL NAS COUNT, and the
+         * initial registration after radio ON goes on from the next one.
          */
         if (engine->ctx.ran.state != UE_RAN_TRANSPORT_IDLE &&
             engine->ctx.nas_sec.active &&
@@ -7872,16 +7850,16 @@ uint32_t ue_engine_take_changed(struct ue_engine *engine)
 }
 
 /*
- * TS 24.501 §5.5.2.2.3 (24501.txt:9357): "The UE shall perform a local
- * release of the PDU session(s) established over 3GPP access": both end
- * here, before 5GMM leaves REGISTERED, with the UE's release as reason, so
- * the drop on leaving REGISTERED finds nothing more to count. A session
- * still being established is given up. The detach is the host's attach
- * wish going false (27007.txt:8633, NOTE 1: no context is activated again
- * while detached): nothing registers and nothing establishes until the host
- * attaches. The session's own wish (desired) is the host's Activate and
- * Deactivate alone and is left as it is, so an attach brings back what was
- * wanted. The procedure itself starts at the next tick.
+ * TS 24.501 §5.5.2.2.3: "The UE shall perform a local release of the PDU
+ * session(s) established over 3GPP access": both end here, before 5GMM leaves
+ * REGISTERED, with the UE's release as reason, so the drop on leaving
+ * REGISTERED finds nothing more to count. A session still being established is
+ * given up. The detach is the host's attach wish going false (TS 27.007
+ * §10.1.0, NOTE 1: no context is activated again while detached): nothing
+ * registers and nothing establishes until the host attaches. The session's own
+ * wish (desired) is the host's Activate and Deactivate alone and is left as it
+ * is, so an attach brings back what was wanted. The procedure itself starts at
+ * the next tick.
  */
 int ue_engine_request_deregistration(struct ue_engine *e)
 {

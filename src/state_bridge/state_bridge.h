@@ -45,16 +45,16 @@ int state_bridge_init_default_with_config(const struct ue_instance_config *cfg);
 void state_bridge_shutdown_default(void);
 
 /*
- * The durable USIM state (S3-5d, design §9.8). The bridge opens it at start,
- * before the engine starts, and hands it to the engine and to IMS. While it
- * is not open, no 5G registration starts (no Registration Request is sent),
- * and the engine's AKA gate drops any downlink Authentication Request, so
- * no NAS AKA runs; IMS AKA needs a registration (fail-closed at the
- * instance level). The radio still comes on, register, connect and attach
- * fail with -EACCES, and one ERROR carries the module's diagnosis and the
- * command that resolves it. Each host request for a registration (radio on,
- * register, connect, attach) reopens it while it is not open: no polling; a new
- * ERROR and a new event only when the state found changes.
+ * The durable USIM state. The bridge opens it at start, before the engine
+ * starts, and hands it to the engine and to IMS. While it is not open, no 5G
+ * registration starts (no Registration Request is sent), and the engine's AKA
+ * gate drops any downlink Authentication Request, so no NAS AKA runs; IMS AKA
+ * needs a registration (fail-closed at the instance level). The radio still
+ * comes on, register, connect and attach fail with -EACCES, and one ERROR
+ * carries the module's diagnosis and the command that resolves it. Each host
+ * request for a registration (radio on, register, connect, attach) reopens it
+ * while it is not open: no polling; a new ERROR and a new event only when the
+ * state found changes.
  */
 struct usim_paths;
 /* The instance's state directory (absolute, instance_state_dir()), set
@@ -74,8 +74,8 @@ const char *state_bridge_usim_state(void);
  * thread; 0 without a bridge. */
 uint32_t state_bridge_usim_generation(void);
 
-/* vlte usim status (S3-5e): 0 when the state is open, -ENOENT when it is
- * not, -ENODEV without a bridge. No id, SQN, RAND or lease. Any thread. */
+/* vlte usim status: 0 when the state is open, -ENOENT when it is not, -ENODEV
+ * without a bridge. No id, SQN, RAND or lease. Any thread. */
 struct state_bridge_usim_info {
     uint64_t generation;
     const char *origin;
@@ -85,11 +85,11 @@ struct state_bridge_usim_info {
 int state_bridge_usim_info(struct state_bridge_usim_info *out);
 /* The USIM verbs the daemon carries out itself, as its own uid: recover,
  * aka-reset (arg: a realm, or NULL for all). Provisioning is root's, by
- * virtuallte-usim (review I-2); the state it writes is opened at the next
- * host request that needs a registration. 0 done; > 0 the module's enum
- * usim_st_err, its diagnosis in why; -ENOENT aka-reset without an open
- * state, -ENODEV no SIM or no bridge. The state is opened again afterwards
- * (a change logs and publishes). EP0 thread. */
+ * virtuallte-usim; the state it writes is opened at the next host request that
+ * needs a registration. 0 done; > 0 the module's enum usim_st_err, its
+ * diagnosis in why; -ENOENT aka-reset without an open state, -ENODEV no SIM or
+ * no bridge. The state is opened again afterwards (a change logs and
+ * publishes). EP0 thread. */
 enum state_bridge_usim_op { SB_USIM_RECOVER, SB_USIM_AKA_RESET };
 int state_bridge_usim_admin(enum state_bridge_usim_op op, const char *arg, char *why,
                             size_t cap);
@@ -264,20 +264,20 @@ bool state_bridge_ims_enabled(void);
  * engine's. -ENODEV without a bridge or with IMS disabled. */
 int state_bridge_ims_recovery(const char **level, bool *has_next,
                               uint64_t *next_in_ms);
-/* `vlte ims ...` (S3-30): the generation of what the ims events carry
+/* `vlte ims ...`: the generation of what the ims events carry
  * (ims_service_generation; 0 without IMS), and the status and IPsec view
- * (either may be NULL), named and with times left on the service's clock.
- * Take the IMS service's lock only. -ENODEV without a bridge or with IMS
- * disabled. No key, salt, CK/IK, K or OPc. */
+ * (either may be NULL), named and with times left on the service's clock. Take
+ * the IMS service's lock only. -ENODEV without a bridge or with IMS disabled.
+ * No key, salt, CK/IK, K or OPc. */
 struct at_ims_status;
 struct at_ims_ipsec;
 struct ims_service_reg_info;
 struct ims_service_ipsec_info;
 uint32_t state_bridge_ims_generation(void);
 int state_bridge_ims_status(struct at_ims_status *st, struct at_ims_ipsec *ips);
-/* `vlte ims ipsec export --wireshark` (S3-32): ims_service_ipsec_export
- * (its codes), -ENODEV without a bridge or with IMS disabled. buf then
- * holds the ESP keys and salts: the caller wipes it, never logs it. */
+/* `vlte ims ipsec export --wireshark`: ims_service_ipsec_export (its codes),
+ * -ENODEV without a bridge or with IMS disabled. buf then holds the ESP keys
+ * and salts: the caller wipes it, never logs it. */
 int state_bridge_ims_ipsec_export(char *buf, size_t cap, size_t *len);
 /* The view of two published snapshots at now_ms (the service's clock):
  * what state_bridge_ims_status fills. Pure. */

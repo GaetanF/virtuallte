@@ -702,13 +702,12 @@ static void test_initial_nas_protected_with_container(void)
 }
 
 /*
- * SERVICE REQUEST, table 8.2.16.1.1 (24501.txt:16760-16790). The message
- * lists, after the message type, ngKSI and then service type, both half
- * octets: as in the Registration Request, whose 5GS registration type
- * (listed first) sits in bits 4-1 and ngKSI in bits 8-5, the first one
- * listed takes bits 4-1. ngKSI 7 and service type data (1): (1 << 4) | 7 =
- * 0x17. The 5G-S-TMSI is the LV-E of figure 9.11.3.4.5 (24501.txt:25440-
- * 25485): 00 07, then '1111' + spare 0 + type 100 = f4, the 10-bit AMF Set
+ * SERVICE REQUEST, table 8.2.16.1.1. The message lists, after the message
+ * type, ngKSI and then service type, both half octets: as in the Registration
+ * Request, whose 5GS registration type (listed first) sits in bits 4-1 and
+ * ngKSI in bits 8-5, the first one listed takes bits 4-1. ngKSI 7 and service
+ * type data (1): (1 << 4) | 7 = 0x17. The 5G-S-TMSI is the LV-E of figure
+ * 9.11.3.4.5: 00 07, then '1111' + spare 0 + type 100 = f4, the 10-bit AMF Set
  * ID and 6-bit AMF Pointer in two octets (0x4102: set 0x104, pointer 2), and
  * the 5G-TMSI 00 00 00 01.
  */
@@ -768,10 +767,10 @@ static void sr_test_ctx(struct ue_nas_security_ctx *sec)
 
 /*
  * §4.4.6 b: with a valid context the Service Request's cleartext IEs (ngKSI,
- * service type, 5G-S-TMSI, 24501.txt:1189-1196) go in the clear, SHT 1, and
- * the entire message, with 0x40 and 0x50, in the NAS message container
- * (0x71), its value ciphered at the COUNT the MAC uses. Without non-cleartext
- * IEs: SHT 1, no container.
+ * service type, 5G-S-TMSI, TS 24.501 §4.4.6) go in the clear, SHT 1, and the
+ * entire message, with 0x40 and 0x50, in the NAS message container (0x71), its
+ * value ciphered at the COUNT the MAC uses. Without non-cleartext IEs: SHT 1,
+ * no container.
  */
 static void test_service_request_protected_container(void)
 {
@@ -941,11 +940,10 @@ static void test_decode_service_reject_cause9(void)
 
 /*
  * DEREGISTRATION REQUEST (UE terminated), table 8.2.14.1.1: 7e 00 47, then
- * the De-registration type (§9.11.3.20, 24501.txt:29449-29498) in bits 4-1
- * with the spare half octet above: bit 4 switch off (spare in the network
- * to UE direction, "The network shall set this bit to zero"), bit 3
- * re-registration required, bits 2-1 access type (01 3GPP access). 0x05:
- * re-registration required, 3GPP access.
+ * the De-registration type (§9.11.3.20) in bits 4-1 with the spare half octet
+ * above: bit 4 switch off (spare in the network to UE direction, "The network
+ * shall set this bit to zero"), bit 3 re-registration required, bits 2-1
+ * access type (01 3GPP access). 0x05: re-registration required, 3GPP access.
  */
 static void test_decode_dereg_request_rereg(void)
 {
@@ -1020,17 +1018,16 @@ static void test_encode_dereg_accept(void)
 }
 
 /*
- * DEREGISTRATION REQUEST, UE originating (§8.2.12, table 8.2.12.1.1,
- * 24501.txt:16409 sq.): extended protocol discriminator 7e, security header
- * type 0 under a spare half octet (00), message type 45 (table 9.7.1,
- * 24501.txt:21043, 0100 0101); then the De-registration type and the ngKSI,
- * two half octets in one, the De-registration type listed first and so in
- * bits 4-1: switch off 0 "Normal de-registration" (§9.11.3.20, 29485), bit
- * 3 "In the UE to network direction bit 3 is spare" (29514), access type
- * 01 "3GPP access" (29527); ngKSI 2 above: 0x21. Then the 5GS mobile
- * identity, LV-E (6-n): length 00 0b, the 5G-GUTI f2 00 f1 10 01 41 02 00
- * 00 00 01 (§9.11.3.4: type 010 under 1111, the PLMN, AMF region, set,
- * pointer, 5G-TMSI).
+ * DEREGISTRATION REQUEST, UE originating (§8.2.12, table 8.2.12.1.1 sq.):
+ * extended protocol discriminator 7e, security header type 0 under a spare
+ * half octet (00), message type 45 (table 9.7.1, 0100 0101); then the
+ * De-registration type and the ngKSI, two half octets in one, the
+ * De-registration type listed first and so in bits 4-1: switch off 0 "Normal
+ * de-registration" (§9.11.3.20), bit 3 "In the UE to network direction bit 3
+ * is spare", access type 01 "3GPP access" (TS 24.501 §9.11.3.20); ngKSI 2
+ * above: 0x21. Then the 5GS mobile identity, LV-E (6-n): length 00 0b, the
+ * 5G-GUTI f2 00 f1 10 01 41 02 00 00 00 01 (§9.11.3.4: type 010 under 1111,
+ * the PLMN, AMF region, set, pointer, 5G-TMSI).
  */
 static void test_encode_dereg_request_ue(void)
 {
@@ -1055,10 +1052,9 @@ static void test_encode_dereg_request_ue(void)
 }
 
 /*
- * DEREGISTRATION ACCEPT, UE originating (§8.2.13, table 8.2.13.1.1,
- * 24501.txt:16485 sq., network to UE): 7e 00 46 (table 9.7.1, 21053,
- * 0100 0110). Distinct from the UE terminated pair: 47 the network's
- * request, 48 the UE's accept.
+ * DEREGISTRATION ACCEPT, UE originating (§8.2.13, table 8.2.13.1.1 sq.,
+ * network to UE): 7e 00 46 (table 9.7.1, §9.7, 0100 0110). Distinct from the
+ * UE terminated pair: 47 the network's request, 48 the UE's accept.
  */
 static void test_decode_dereg_accept_ue(void)
 {
@@ -1199,7 +1195,7 @@ static void test_config_update_red_bit(void)
         assert(ev.config_update_red == rows[i].red);
     }
     /* No other IE after the indication: D2 and D3 are the whole message
-     * (24501.txt:3620 iii); one more IE (here the 5G-GUTI IEI 77 and its
+     * (TS 24.501 §5.3.1.3 iii); one more IE (here the 5G-GUTI IEI 77 and its
      * length) is "another information element". */
     pdu[3] = 0xD2;
     assert(ue_nas_decode_event(pdu, sizeof(pdu), &ev) == 0);
@@ -1273,8 +1269,8 @@ static void test_config_update_ie_walk(void)
     assert(ev.config_update_red && ev.config_update_ack_requested);
 
     /* UE radio capability ID (67) is TLV in table 8.2.19.1.1
-     * (24501.txt:17281-17286: "67 / UE radio capability ID / 9.11.3.68 /
-     * O / TLV / 3-n"): one length octet, here 2, then allowed NSSAI. */
+     * (TS 24.501 §8.2.19.1: "67 / UE radio capability ID / 9.11.3.68 / O / TLV
+     * / 3-n"): one length octet, here 2, then allowed NSSAI. */
     BUILD(0xD2, 0x67, 0x02, 0xAB, 0xCD, 0x15, 0x02, 0x01, 0x01);
     printf("  CUC with UE radio capability ID: red=%d allowed_nssai=%d\n",
            (int)ev.config_update_red,

@@ -13,22 +13,22 @@
  * reason is a short constant string (ims_regevent_reason()) that carries
  * nothing of the body, so it may be logged. The body itself never is.
  *
- * What is read (rfc3680.txt:599-748, the schema at 851-973):
+ * What is read (RFC 3680 §5.1, the schema at 851-973):
  *  - <reginfo version state>, in the namespace urn:ietf:params:xml:ns:reginfo
- *    (rfc3680.txt:597), as the default namespace or through a prefix;
+ *    (§5.1), as the default namespace or through a prefix;
  *  - each <registration aor id state> child of it;
  *  - each <contact id state event [expires] [retry-after]> child of a
  *    registration, and its <uri>.
  * Everything else (display-name, unknown-param, elements and attributes of
  * other namespaces such as GRUU's, unknown elements of this one) is skipped,
  * never an error: "elements or attributes from unknown namespaces MUST be
- * ignored" (rfc3680.txt:606-607). An unknown value of an enumerated
- * attribute is reported as UNKNOWN, not an error.
+ * ignored" (RFC 3680 §5.1). An unknown value of an enumerated attribute is
+ * reported as UNKNOWN, not an error.
  *
  * XML handled by the hand-written tokenizer:
- *  - UTF-8 only (rfc3680.txt:590-591): an invalid sequence, a NUL or a
- *    control character other than TAB, LF, CR is rejected; a UTF-8 BOM and
- *    a leading XML declaration (encoding UTF-8, if given) are accepted;
+ *  - UTF-8 only (§5.1): an invalid sequence, a NUL or a control character
+ *    other than TAB, LF, CR is rejected; a UTF-8 BOM and a leading XML
+ *    declaration (encoding UTF-8, if given) are accepted;
  *  - no DTD: <!DOCTYPE, <!ENTITY or any other <! markup but a comment or a
  *    CDATA section is rejected, so no entity is ever declared or expanded;
  *  - references: the five predefined entities and numeric character
@@ -50,10 +50,10 @@
 #define IMS_REGEVENT_MAX_BODY 16384u
 /* reginfo/registration/contact/uri is 4 deep; the rest leaves 12 levels to
  * extension subtrees (the <pub-gruu> and <temp-gruu> elements of
- * 24229a.txt:5716 sit in a contact, at 4), and bounds the tag stack. */
+ * TS 24.229 §5.1.2.1 sit in a contact, at 4), and bounds the tag stack. */
 #define IMS_REGEVENT_MAX_DEPTH 16u
 /* Per element, namespace declarations included: <contact> has 9 attributes
- * in the schema (rfc3680.txt:933-970). */
+ * in the schema (RFC 3680 §5.4). */
 #define IMS_REGEVENT_MAX_ATTRS 16u
 /* An attribute value as written, in bytes; and a name. */
 #define IMS_REGEVENT_MAX_ATTR_LEN 1024u
@@ -109,7 +109,7 @@ enum ims_regevent_contact_state {
     IMS_REGEVENT_CONTACT_TERMINATED,
 };
 
-/* rfc3680.txt:702-705 */
+/* RFC 3680 §5.1 */
 enum ims_regevent_event {
     IMS_REGEVENT_EV_UNKNOWN = 0,
     IMS_REGEVENT_EV_REGISTERED,
@@ -129,10 +129,9 @@ struct ims_regevent_contact {
     unsigned reg;               /* its registration's index */
     enum ims_regevent_contact_state state;
     enum ims_regevent_event event;
-    /* xs:unsignedLong seconds (rfc3680.txt:707-716, 965-966); 0 is a
-     * value, hence the flags. A value that is not such a number is
-     * dropped alone: its flag false, as when it is missing, the rest of
-     * the document kept. */
+    /* xs:unsignedLong seconds (RFC 3680 §5.1, §5.4); 0 is a value, hence the
+     * flags. A value that is not such a number is dropped alone: its flag
+     * false, as when it is missing, the rest of the document kept. */
     bool has_expires;
     uint64_t expires;
     bool has_retry_after;
@@ -150,7 +149,7 @@ struct ims_regevent_registration {
 };
 
 struct ims_regevent_doc {
-    uint32_t version;           /* rfc3680.txt:610-624: 32 bits */
+    uint32_t version;           /* RFC 3680 §5.1: 32 bits */
     enum ims_regevent_doc_state state;
     unsigned n_regs, n_contacts;
     struct ims_regevent_registration regs[IMS_REGEVENT_MAX_REGS];
@@ -165,13 +164,13 @@ enum ims_regevent_status ims_regevent_parse(const char *body, size_t len,
                                             struct ims_regevent_doc *doc);
 
 /*
- * SIP URI equality, RFC 3261 §19.1.4 (rfc3261.txt:8556-8634):
+ * SIP URI equality, RFC 3261 §19.1.4:
  *  - the scheme: sip and sips never equal, case-insensitive;
  *  - userinfo (user, password): case-sensitive; host: case-insensitive
  *    (an IPv6 reference compared as an address); port: present in both
  *    with the same value, or in neither;
- *  - a character outside the reserved set (rfc3261.txt:12274) equals its
- *    %HEX HEX escape;
+ *  - a character outside the reserved set (RFC 3261 §25.1) equals its %HEX HEX
+ *    escape;
  *  - uri-parameters in any order: one in both must have the same value; a
  *    user, ttl, method, maddr or transport parameter in only one never
  *    matches; any other in only one is ignored;
@@ -183,8 +182,8 @@ enum ims_regevent_status ims_regevent_parse(const char *body, size_t len,
  */
 bool ims_regevent_uri_equal(const char *a, const char *b);
 
-/* Where our binding stands in a document (24229a.txt:5554-5563 and
- * 5692-5700 read it per public user identity, then per contact). */
+/* Where our binding stands in a document (TS 24.229 §5.1.1.5A, §5.1.1.6.6,
+ * §5.1.1.7 read it per public user identity, then per contact). */
 enum ims_regevent_found {
     IMS_REGEVENT_AOR_ABSENT = 0,    /* no registration of our identity */
     IMS_REGEVENT_CONTACT_ABSENT,    /* our identity, not our contact */
@@ -217,21 +216,19 @@ struct ims_regevent_match {
  * Which identities to pass: the caller calls this once per public user
  * identity it holds, the one it registered and every P-Associated-URI
  * entry of the last 2xx (sip and tel alike). The S-CSCF lists only the
- * non-barred identities (24229a.txt:8897), each in its own <registration>
- * (8880, 5709-5716): the identity registered (a temporary IMPU by default)
- * may be barred and absent while the others carry our contact. `contact`
- * is the Contact exactly as the last REGISTER sent it (with a port that
- * security agreement rewrote, the rewritten one). A registration
- * "terminated" for the identity holds no binding (8882-8886): with
- * CONTACT_ABSENT, reg_state says so.
+ * non-barred identities (TS 24.229 §5.4.1.5), each in its own <registration>:
+ * the identity registered (a temporary IMPU by default) may be barred and
+ * absent while the others carry our contact. `contact` is the Contact exactly
+ * as the last REGISTER sent it (with a port that security agreement rewrote,
+ * the rewritten one). A registration "terminated" for the identity holds no
+ * binding (TS 24.229 §5.4.1.5): with CONTACT_ABSENT, reg_state says so.
  */
 void ims_regevent_match(const struct ims_regevent_doc *doc, const char *aor,
                         const char *contact, struct ims_regevent_match *out);
 
 /*
- * Document order within one subscription, RFC 3680 §5.2
- * (rfc3680.txt:763-775). Versions are scoped within a subscription
- * (rfc3680.txt:613-614): a new one starts with a reset tracker.
+ * Document order within one subscription, RFC 3680 §5.2. Versions are scoped
+ * within a subscription (§5.1): a new one starts with a reset tracker.
  */
 struct ims_regevent_version {
     bool have;          /* a document was processed */

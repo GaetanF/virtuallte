@@ -138,8 +138,8 @@ struct ue_qos_model {
     bool nb_n1;                  /* the UE is in NB-N1 mode */
 };
 
-/* Rule operation code (bits 8 to 6 of octet 7, 24501.txt:40100-40106);
- * 0 and 7 are reserved. */
+/* Rule operation code (bits 8 to 6 of octet 7, TS 24.501 §9.11.4.13); 0 and 7
+ * are reserved. */
 enum ue_qos_rule_opc {
     QR_CREATE = 1,               /* create new QoS rule */
     QR_DELETE = 2,               /* delete existing QoS rule */
@@ -166,15 +166,14 @@ struct ue_qos_rule_op {
 
 /*
  * What the parser found wrong: the item of TS 24.501 §6.3.2.4 it falls
- * under, which fixes the 5GSM cause a consumer answers with
- * (24501.txt:12118-12147): UE_QOS_ERR_B(x) is item b) x, a syntactical
- * error in QoS operations (#84); UE_QOS_ERR_D(x) is item d) x, a
- * syntactical error in packet filters (#45). UE_QOS_ERR_CAPACITY is no
- * syntax error: more rules than the caller made room for (#26,
- * insufficient resources). A rule is judged for its syntax before the room
- * is, and so is every rule after the first one that does not fit: a syntax
- * error anywhere in the IE wins over capacity.
- * Every packet filter the length field can carry fits.
+ * under, which fixes the 5GSM cause a consumer answers with: UE_QOS_ERR_B(x)
+ * is item b) x, a syntactical error in QoS operations (#84); UE_QOS_ERR_D(x)
+ * is item d) x, a syntactical error in packet filters (#45).
+ * UE_QOS_ERR_CAPACITY is no syntax error: more rules than the caller made room
+ * for (#26, insufficient resources). A rule is judged for its syntax before
+ * the room is, and so is every rule after the first one that does not fit: a
+ * syntax error anywhere in the IE wins over capacity. Every packet filter the
+ * length field can carry fits.
  *
  * The parser knows neither the PDU session type nor the model. It reports
  * item b) 1 itself where the operation alone decides it (a modification that
@@ -190,9 +189,9 @@ struct ue_qos_syntax_err { uint8_t item; };
 
 /*
  * Parse the value part of a QoS rules information element (the octets after
- * its IEI and two-octet length: octet 4 on, 24501.txt:39713-39769) into at
- * most `max` operations; *n is their count. 0 on success; -1 and *err on an
- * error: *n is then 0 and the operations parsed before it are cleared.
+ * its IEI and two-octet length: octet 4 on, TS 24.501 §9.11.4.13) into at most
+ * `max` operations; *n is their count. 0 on success; -1 and *err on an error:
+ * *n is then 0 and the operations parsed before it are cleared.
  */
 int ue_qos_parse_rules(const uint8_t *ie, size_t len, struct ue_qos_rule_op *ops,
                        size_t max, size_t *n, struct ue_qos_syntax_err *err);
@@ -240,12 +239,12 @@ struct ue_qos_flow_op {
  * IEI and two-octet length: octet 4 on) into at most `max` descriptions; *n
  * is their count. 0 on success; -1 and *err on an error, *n is then 0 and
  * the descriptions parsed before it are cleared. Every syntax error is item
- * b) 5 of §6.3.2.4 (24501.txt:12129): a reserved operation code, the QFI 0
- * of an operation other than delete, an E bit or a number of parameters
- * against the rules of table 9.11.4.12.1, a parameter whose length is not
- * that of its identifier, a parameter list that is cut or too short, and a
- * request for 0 kbps in both MFBR. More descriptions than `max` is
- * UE_QOS_ERR_CAPACITY, judged after the syntax of the whole IE.
+ * b) 5 of §6.3.2.4: a reserved operation code, the QFI 0 of an operation other
+ * than delete, an E bit or a number of parameters against the rules of table
+ * 9.11.4.12.1, a parameter whose length is not that of its identifier, a
+ * parameter list that is cut or too short, and a request for 0 kbps in both
+ * MFBR. More descriptions than `max` is UE_QOS_ERR_CAPACITY, judged after the
+ * syntax of the whole IE.
  *
  * What the parser does not decide, the consumer does: the semantic items
  * a) 12 to 16, the mandatory parameters of a GBR flow (item b) 8, which
@@ -292,7 +291,7 @@ int ue_qos_parse_flows(const uint8_t *ie, size_t len, struct ue_qos_flow_op *ops
  * 8: the QoS flow descriptions that complete a rule) is judged after the
  * last operation. A rejected or released outcome carries no repair list.
  *
- * What is decided here: the room (24501.txt:12087-12090: 16 rules, 32 packet
+ * What is decided here: the room (TS 24.501 §6.3.2.4: 16 rules, 32 packet
  * filters shared by the rules of a session, 8 flow descriptions, all
  * implementation limits; cause #26), items a) 1 to 18, b) 1 to 3 and 5 to 8
  * and d) 1, 2, and c) for the two conflicts of components that no packet can
@@ -424,7 +423,7 @@ bool ue_qos_commit(struct ue_qos_model *stored, const struct ue_qos_model *work,
                    uint32_t *gen);
 
 /*
- * UL user data packet matching (TS 24.501 §6.2.5.1.3, 24501.txt:11273-11284).
+ * UL user data packet matching (TS 24.501 §6.2.5.1.3).
  *
  * Associate an UL IP packet (`pkt`, `len` octets, starting at the IP header)
  * with the QFI of one of the model's QoS rules: the rules are evaluated in
@@ -443,18 +442,18 @@ bool ue_qos_commit(struct ue_qos_model *stored, const struct ue_qos_model *work,
  *
  * Filter components are read from the filter's `raw` contents, according to
  * table 9.11.4.13.1; all components of a filter must match. In an UL packet
- * "remote" (an external network entity, 24501.txt:40158) is the destination
- * and "local" (the UE) the source. Supported: match-all, IPv4 and IPv6 remote
- * and local address (mask / prefix length), protocol identifier / next header,
- * single and range local and remote port, type of service / traffic class and
- * IPv6 flow label. Any other component ((S)RTP multiplexed media
- * identification, SPI, the Ethernet ones, a reserved type) makes its filter
- * never match: the rules of this file hold no knowledge of what carries which
- * media, and no port is assumed. Derived QoS rules (b) of the clause, i.e.
- * reflective QoS) are not modelled: the UE does not support reflective QoS
- * (§6.2.5.1.4.1, "may"). A PDU session of Ethernet type is not distinguished
- * from an IP one by the model; its packets are not IP packets, so nothing
- * matches.
+ * "remote" (an external network entity, TS 24.501 §9.11.4.13) is the
+ * destination and "local" (the UE) the source. Supported: match-all, IPv4 and
+ * IPv6 remote and local address (mask / prefix length), protocol identifier /
+ * next header, single and range local and remote port, type of service /
+ * traffic class and IPv6 flow label. Any other component ((S)RTP multiplexed
+ * media identification, SPI, the Ethernet ones, a reserved type) makes its
+ * filter never match: the rules of this file hold no knowledge of what carries
+ * which media, and no port is assumed. Derived QoS rules (b) of the clause,
+ * i.e. reflective QoS) are not modelled: the UE does not support reflective
+ * QoS (§6.2.5.1.4.1, "may"). A PDU session of Ethernet type is not
+ * distinguished from an IP one by the model; its packets are not IP packets,
+ * so nothing matches.
  *
  * The packet is read within `len`. It must be an IPv4 packet (IHL of at least
  * 5 and within `len`) or an IPv6 packet (fixed header within `len`): any other

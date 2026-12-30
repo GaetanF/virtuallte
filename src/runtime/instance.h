@@ -44,7 +44,7 @@ const char *instance_runtime_base(void);
  * -EADDRINUSE (lock held), or -errno. */
 int instance_runtime_open(const char *name, struct instance_runtime *out);
 
-/* The instance's USIM state directory (design §9.8), first match wins:
+/* The instance's USIM state directory, first match wins:
  *   1. cfg_dir, [sim] state_dir, when non-empty;
  *   2. state_directory, $STATE_DIRECTORY (systemd StateDirectory=), when
  *      non-empty: exactly one element, so a ':' is refused;

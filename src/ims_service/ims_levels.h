@@ -23,7 +23,7 @@
  *    from the first failure in a row).
  *    "all P-CSCFs known by the UE have been used ... the UE shall release
  *    the PDU session ... used only for the transport of SIP signalling"
- *    (TS 24.229 annex U, 24229a.txt:23745-23755).
+ *    (TS 24.229 annex U).
  *
  * Escalation goes one way and never skips a level. A 2xx to a REGISTER ends
  * N1..N3 (c1, c2, c3 back to 0). A new IMS PDU session (or its loss) resets

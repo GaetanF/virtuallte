@@ -857,12 +857,12 @@ static bool listened(void)
     return ctl_port_subscribers() > 0;
 }
 
-/* ---- ims events (S3-30) ----------------------------------------------------
- * One family, "ims", coalesced by the IMS generation: each look compares
- * what the service publishes now with what the last events carried, and
- * tells each change once. A transition missed between two looks (an
- * established set re-keyed and re-keyed again) shows in the counters
- * (rekeys, the AKA counts) the events carry. */
+/* ---- ims events ---------------------------------------------------- One
+ * family, "ims", coalesced by the IMS generation: each look compares what the
+ * service publishes now with what the last events carried, and tells each
+ * change once. A transition missed between two looks (an established set
+ * re-keyed and re-keyed again) shows in the counters (rekeys, the AKA counts)
+ * the events carry. */
 
 /* The largest ims reply: the ims status, its identity 6 bytes per byte at
  * worst, the rest short names and numbers. */
@@ -1738,8 +1738,8 @@ static void sms_pending_end(struct sms_pending *p)
     ctl_client_done(c);
 }
 
-/* The client left: abandon the tracking (A3: an already submitted MESSAGE
- * is not recalled), no reply, release the client. */
+/* The client left: abandon the tracking (an already submitted MESSAGE is not
+ * recalled), no reply, release the client. */
 static void sms_pending_abandon(struct sms_pending *p, const char *reason)
 {
     g.ops->sms_cancel(g.user, p->ref);
@@ -1940,10 +1940,10 @@ static void cmd_diag(struct ctl_client *c, const char *id, const char *args)
     }
 }
 
-/* ---- vlte usim (S3-5e) -----------------------------------------------------
- * The verbs a running daemon carries out on its own USIM state. The peer is
- * checked here, whatever the socket mode: status for root, the daemon's
- * uid or a member of the daemon's group (supplementary groups included,
+/* ---- vlte usim ----------------------------------------------------- The
+ * verbs a running daemon carries out on its own USIM state. The peer is
+ * checked here, whatever the socket mode: status for root, the daemon's uid or
+ * a member of the daemon's group (supplementary groups included,
  * getgrouplist); the changing verbs for root or the daemon's uid. The root
  * verbs (setup-host, migrate, reprovision, lab-zero, transfer, evict,
  * --rebuild-registry) run on the host as root (vlte usim), never here. */
@@ -2051,7 +2051,7 @@ static void usim_admin(struct ctl_client *c, const char *id, enum at_usim_op op,
 }
 
 /* usim status | recover confirm | aka-reset [REALM]. Provisioning is
- * root's, by virtuallte-usim on the host (review I-2): never the daemon's. */
+ * root's, by virtuallte-usim on the host: never the daemon's. */
 static void cmd_usim(struct ctl_client *c, const char *id, const char *args)
 {
     char buf[CTL_LINE_MAX], *w[ARGS_MAX];
@@ -2101,9 +2101,9 @@ static void cmd_usim(struct ctl_client *c, const char *id, const char *args)
     }
 }
 
-/* ---- ims (S3-30): status, IPsec status and counters ------------------------
- * Read-only, from the IMS service's published snapshots: no key, salt,
- * CK/IK, K or OPc reaches them. */
+/* ---- ims: status, IPsec status and counters ------------------------
+ * Read-only, from the IMS service's published snapshots: no key, salt, CK/IK,
+ * K or OPc reaches them. */
 
 /* The AKAv2 learning as the USIM state and the registration hold it: a
  * learning whose write failed is "pending (not durable)", never reported
@@ -2263,14 +2263,13 @@ _Static_assert(6 * AT_IMS_EXPORT_MAX + 256 <= CTL_CMD_JSON_MAX,
                "worst-case ims ipsec export does not fit CTL_CMD_JSON_MAX");
 
 /*
- * ims ipsec export wireshark (S3-32, owner decision S3-A3): the ESP keys
- * and salts of the sets held, as Wireshark esp_sa lines, returned in the
- * reply; the client writes the file as the requesting user. The daemon
- * opens no path for it (the request carries none). Checked in order:
- * the peer (root, the daemon's uid or a member of its group, supplementary
- * groups included, whatever the socket mode let through), the crypto
- * diagnostic on, a set held. The export and the reply line are wiped once
- * handed to the client, never logged, never in an event.
+ * ims ipsec export wireshark: the ESP keys and salts of the sets held, as
+ * Wireshark esp_sa lines, returned in the reply; the client writes the file as
+ * the requesting user. The daemon opens no path for it (the request carries
+ * none). Checked in order: the peer (root, the daemon's uid or a member of its
+ * group, supplementary groups included, whatever the socket mode let through),
+ * the crypto diagnostic on, a set held. The export and the reply line are
+ * wiped once handed to the client, never logged, never in an event.
  */
 static void ims_ipsec_export(struct ctl_client *c, const char *id)
 {
@@ -2445,8 +2444,8 @@ int ctl_cmd_init(const struct at_ops *ops, void *user, const char *instance)
 
 /* While nobody is subscribed no event work at all (in particular no
  * voice_list, which takes the IMS lock): subscribe runs the comparison
- * itself first and resynchronises the references (A2). Deferred sms sends
- * are polled only while one exists. */
+ * itself first and resynchronises the references. Deferred sms sends are
+ * polled only while one exists. */
 uint64_t ctl_cmd_tick(void)
 {
     uint64_t next = UINT64_MAX;

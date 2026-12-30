@@ -1,20 +1,16 @@
 /*
  * The 5GSM back-off timers by normative scope (TS 24.501).
  *
- * 24501.txt:11411-11427 (§6.2.7): T3396 is started and stopped per DNN; a
- * running or deactivated T3396 blocks an establishment for that DNN, and no
- * other.
- * 24501.txt:11432-11439 (§6.2.8): T3584 per S-NSSAI and DNN, T3585 per
- * S-NSSAI.
- * 24501.txt:12289, 13125: "The UE shall not stop timer T3396 upon a PLMN
- * change, SNPN change, or inter-system change".
- * 24501.txt:12259-12281 (§6.3.3.3), 6550-6556 (§5.4.5.3.3 k): a network
- * 5GSM message for the PDU session (a release command without the Back-off
- * timer value or with #39; CIoT user data) stops T3396 for its DNN, T3584
- * for its [S-NSSAI, DNN] and T3585 for its S-NSSAI.
- * 24501.txt:12309, 13145: T3396 is kept running while the UE remains
- * switched on.
- * 24501.txt:9486 (§5.5.2.3.2): a network de-registration with
+ * §6.2.7: T3396 is started and stopped per DNN; a running or
+ * deactivated T3396 blocks an establishment for that DNN, and no other. §6.2.8
+ * (§6.2.8): T3584 per S-NSSAI and DNN, T3585 per S-NSSAI. §6.3.3.3,
+ * §6.4.1.4.2: "The UE shall not stop timer T3396 upon a PLMN change, SNPN
+ * change, or inter-system change". TS 24.501 §6.3.3.3, 6550-6556
+ * (§5.4.5.3.3 k): a network 5GSM message for the PDU session (a release
+ * command without the Back-off timer value or with #39; CIoT user data) stops
+ * T3396 for its DNN, T3584 for its [S-NSSAI, DNN] and T3585 for its S-NSSAI.
+ * §6.3.3.3, §6.4.1.4.2: T3396 is kept running while the UE remains switched
+ * on. TS 24.501 §5.5.2.3.2: a network de-registration with
  * re-registration required stops T3346, T3396, T3584, T3585 and the 5GSM
  * back-off timers not related to congestion control (§6.2.12).
  */
@@ -86,7 +82,7 @@ static void test_67_t3584_snssai_dnn_scope(void)
     assert(ue_bo_blocks(&b, &k, 29999, &cause) && cause == 67);
     assert(!ue_bo_blocks(&b, &other_slice, 0, NULL));
     assert(!ue_bo_blocks(&b, &other_dnn, 0, NULL));
-    /* Kept for the registered PLMN (24501.txt:11432). */
+    /* Kept for the registered PLMN (TS 24.501 §6.2.8). */
     other_slice = key("internet", 1, PLMN_B);
     assert(!ue_bo_blocks(&b, &other_slice, 0, NULL));
     assert(!ue_bo_blocks(&b, &k, 30000, NULL));
@@ -107,7 +103,7 @@ static void test_69_t3585_snssai_scope(void)
     assert(ue_bo_blocks(&b, &k, 5000, &cause) && cause == 69);
     assert(ue_bo_blocks(&b, &same_slice_other_dnn, 5000, NULL));
     assert(!ue_bo_blocks(&b, &other_slice, 5000, NULL));
-    /* Kept for the registered PLMN (24501.txt:11433). */
+    /* Kept for the registered PLMN (TS 24.501 §6.2.8). */
     other_slice = key("internet", 1, PLMN_B);
     assert(!ue_bo_blocks(&b, &other_slice, 5000, NULL));
     assert(!ue_bo_blocks(&b, &k, 125000, NULL));
@@ -182,7 +178,7 @@ static void test_t3396_stopped_by_nw_message(void)
     ue_bo_add(&b, UE_BO_DNN, &k, 26, 90000, false, 0);
     ue_bo_on_nw_5gsm_message(&b, &k);
     /* T3396 of that DNN, T3584 of that [S-NSSAI, DNN] and T3585 of that
-     * S-NSSAI stop (24501.txt:6551-6554); the other DNN's T3396 runs. */
+     * S-NSSAI stop (TS 24.501 §5.4.5.3.3); the other DNN's T3396 runs. */
     assert(ue_bo_blocks(&b, &ims, 1000, NULL));
     {
         uint8_t cause = 0;
@@ -203,7 +199,7 @@ static void test_t3396_not_stopped_by_plmn_change(void)
     memset(&b, 0, sizeof(b));
     ue_bo_apply_nw_timer(&b, UE_BO_DNN, &k, 26, 60000, 0);
     gen = b.gen;
-    /* 24501.txt:12289: not stopped upon a PLMN change; T3396 is per DNN. */
+    /* TS 24.501 §6.3.3.3: not stopped upon a PLMN change; T3396 is per DNN. */
     assert(ue_bo_blocks(&b, &moved, 1000, NULL));
     assert(b.gen == gen && b.e[0].used);
     /* T3584 and T3585 are per registered PLMN: another PLMN is not held. */
@@ -265,7 +261,7 @@ static void test_radio_cycle_keeps_network_timers(void)
     ue_bo_add(&b, UE_BO_DNN, &ims, 26, 90000, false, 0);
     gen = b.gen;
     /* The radio off and on: the network's timers run on, by the clock; the
-     * UE's own is dropped (24501.txt:12309: kept running when the UE
+     * UE's own is dropped (TS 24.501 §6.3.3.3: kept running when the UE
      * "remains switched on"). */
     ue_bo_on_radio_cycle(&b);
     assert(b.gen == gen + 1);
@@ -395,7 +391,7 @@ static void test_replace_and_full_table(void)
 }
 
 /* A block on a PDU session type ends when the profile's type for the DNN is
- * another one (24501.txt:13399); other DNNs and the type itself keep it. */
+ * another one (TS 24.501 §6.4.1.4.3); other DNNs and the type itself keep it. */
 static void test_pdu_type_block_ends_on_type_change(void)
 {
     struct ue_sm_backoffs b;
@@ -421,8 +417,8 @@ static void test_pdu_type_block_ends_on_type_change(void)
 
 
 /*
- * The UE's own back-off (24501.txt:11579-11581): 2 s doubling to 120 s, a
- * draw in the middle of the range gives the plain values.
+ * The UE's own back-off (TS 24.501 §6.2.12): 2 s doubling to 120 s, a draw in
+ * the middle of the range gives the plain values.
  */
 static void test_impl_sequence_2_4_8_to_120(void)
 {
@@ -615,10 +611,10 @@ static void test_100_instances_spread(void)
 }
 
 /*
- * #50, #51, #57, #58, #61 (24501.txt:13405-13416): the type the network
- * allows may be sent, any other may not, for the PLMN, DNN and S-NSSAI, until
- * another PLMN; not a timer, so nothing of a radio cycle, a host action or a
- * network de-registration lifts it.
+ * #50, #51, #57, #58, #61 (TS 24.501 §6.4.1.4.3): the type the network allows
+ * may be sent, any other may not, for the PLMN, DNN and S-NSSAI, until another
+ * PLMN; not a timer, so nothing of a radio cycle, a host action or a network
+ * de-registration lifts it.
  */
 static void test_allowed_type_block(void)
 {
@@ -677,14 +673,14 @@ static void test_ssc_mode_block(void)
 }
 
 /*
- * The back-off a PDU SESSION MODIFICATION REJECT starts (§6.4.2.4.3 a, b,
- * 24501.txt:13999-14012): per [PLMN, DNN, S-NSSAI]; it holds a modification
- * request and never an establishment; a value of zero stops it, deactivated
- * holds until switch-off; a PLMN change does not lift it (24501.txt:14034-
- * 14036: it "remains deactivated"), it only has a key the other PLMN does
- * not match; a de-registration that requires re-registration stops it
- * (24501.txt:9486, a 5GSM back-off timer not related to congestion control);
- * a radio cycle does not; switch-off or USIM removal does.
+ * The back-off a PDU SESSION MODIFICATION REJECT starts (§6.4.2.4.3 a, b): per
+ * [PLMN, DNN, S-NSSAI]; it holds a modification request and never an
+ * establishment; a value of zero stops it, deactivated holds until switch-off;
+ * a PLMN change does not lift it (TS 24.501 §6.4.2.4.3: it "remains
+ * deactivated"), it only has a key the other PLMN does not match; a
+ * de-registration that requires re-registration stops it (§5.5.2.3.2, a 5GSM
+ * back-off timer not related to congestion control); a radio cycle does not;
+ * switch-off or USIM removal does.
  */
 static void test_modify_backoff_scope_and_lifts(void)
 {
@@ -752,8 +748,8 @@ static void test_modify_backoff_scope_and_lifts(void)
 
 /* A modification request is held by T3396, T3584, T3585 and the back-off of
  * the modification procedure, not by what only concerns an establishment
- * (§6.2.12, a block on a PDU session type or an SSC mode, 24501.txt:13563-
- * 13565 for the ones that hold). */
+ * (§6.2.12, a block on a PDU session type or an SSC mode for the ones that
+ * hold). */
 static void test_modify_blocked_by_congestion_not_establishment_only(void)
 {
     struct ue_bo_key k = { .plmn = { 0x02, 0xF8, 0x10 }, .dnn = "internet",

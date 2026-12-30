@@ -15,10 +15,9 @@ atomic_int g_shutdown_requested;
 #include "usim_test_tree.h"
 #include <assert.h>
 
-/* The bridge's USIM state (S3-5d): without it no host request that needs a
- * registration (register, connect, attach) is taken. One tree for the run,
- * the default configuration's USIM provisioned in it before the bridge
- * starts. */
+/* The bridge's USIM state: without it no host request that needs a
+ * registration (register, connect, attach) is taken. One tree for the run, the
+ * default configuration's USIM provisioned in it before the bridge starts. */
 static struct usim_tt g_usim_tree;
 
 static void usim_tree_free(void)
@@ -1633,8 +1632,8 @@ static uint32_t expect_call_list_ind(uint32_t *state0)
     return get_le32(info);
 }
 
-/* The control socket's IMS views (S3-30) through the AT port's real op
- * table: the bridge's generation and its views, registered. */
+/* The control socket's IMS views through the AT port's real op table: the
+ * bridge's generation and its views, registered. */
 static void expect_ims_ops_forward(void)
 {
     const struct at_ops *ops = at_port_ops();

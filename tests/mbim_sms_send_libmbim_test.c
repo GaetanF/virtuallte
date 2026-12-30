@@ -115,8 +115,8 @@ int main(void)
     assert(libmbim_parse(resp, resp_len, 75, &mr, err, sizeof(err)) == 0);
     assert(mr == TP_MR);
 
-    /* The reply before the fix: SUCCESS without InformationBuffer, which
-     * libmbim refuses ("Message does not have information buffer"). */
+    /* A wrong reply: SUCCESS without InformationBuffer, which libmbim refuses
+     * ("Message does not have information buffer"). */
     put_le32(&resp[4], 48);
     put_le32(&resp[44], 0);
     assert(libmbim_parse(resp, 48, 75, &mr, err, sizeof(err)) != 0);

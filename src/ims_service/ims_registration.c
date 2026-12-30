@@ -15,9 +15,8 @@
 #include "ims_digest.h"
 
 #define IMS_REG_MAX_AUTH_ROUNDS     2
-/* TS 24.229 §5.1.1.5, "Abnormal procedures for all security mechanisms"
- * (24229a.txt:5552-5553): "A UE shall only respond to two consecutive
- * invalid challenges". */
+/* TS 24.229 §5.1.1.5, "Abnormal procedures for all security mechanisms": "A UE
+ * shall only respond to two consecutive invalid challenges". */
 #define IMS_REG_MAX_INVALID_CHALLENGES 2
 /* 423s answered again in one attempt, each with a larger Min-Expires. */
 #define IMS_REG_MAX_423             2
@@ -290,7 +289,7 @@ static uint64_t uniform(struct ims_registration *reg, uint64_t lo, uint64_t hi)
  * The wait a Retry-After asks for: never before it, at most 10 % after it
  * (spread, so that instances told the same do not come back together).
  * Honoured as given: "shall not ... for the amount of time indicated"
- * (24229a.txt:5137). The value is the RFC 3261 §20.33 parser's, at most
+ * (TS 24.229 §5.1.1.2.1). The value is the RFC 3261 §20.33 parser's, at most
  * 2^31 - 1 s (PJSIP drops a message with a larger one), so the wait fits.
  */
 static uint64_t retry_after_wait_ms(struct ims_registration *reg,
@@ -302,11 +301,11 @@ static uint64_t retry_after_wait_ms(struct ims_registration *reg,
 }
 
 /*
- * RFC 5626 §4.5 (rfc5626.txt:1193, 1203-1207):
+ * RFC 5626 §4.5:
  * W = min(max-time, base-time * 2^consecutive-failures), the delay drawn
  * uniformly in 50..100 % of W. consecutive-failures counts the failure
  * just made: the first retry comes 30 to 60 s after the first failure
- * (rfc5626.txt:1213-1216).
+ * (§4.5).
  */
 static uint64_t retry_delay_ms(struct ims_registration *reg)
 {
@@ -348,13 +347,13 @@ static bool pcscf_marked(const struct ims_reg_pcscf *p, uint64_t now_ms)
 
 /*
  * The P-CSCF of an initial registration starting at `now_ms`: the one in
- * use while it is listed, neither tried in this cycle nor marked (24229a.txt:
- * 5147-5148: "continues using the currently used P-CSCF address"); else the
- * first of the list (the network's priority, 24229a.txt:23798) neither tried
- * nor marked; else, every one tried, a new cycle: the first not marked; else
- * every one marked: the first whose bar (a Retry-After's) ends first, the
- * others' marks barring nothing (24229a.txt:5132-5135: with no P-CSCF left,
- * the text has the UE get a new set and register: here the list it has).
+ * use while it is listed, neither tried in this cycle nor marked (TS 24.229
+ * §5.1.1.2.1: "continues using the currently used P-CSCF address"); else the
+ * first of the list (the network's priority, annex U.2.2.1C) neither tried nor
+ * marked; else, every one tried, a new cycle: the first not marked; else every
+ * one marked: the first whose bar (a Retry-After's) ends first, the others'
+ * marks barring nothing (TS 24.229 §5.1.1.2.1: with no P-CSCF left, the text
+ * has the UE get a new set and register: here the list it has).
  */
 static int pcscf_choose(struct ims_registration *reg, uint64_t now_ms)
 {
@@ -475,7 +474,7 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
 }
 
 /* A mark for "the last duration of the retry delay time ... plus 5
- * minutes" (24229a.txt:5127-5128, 5152-5153). */
+ * minutes" (TS 24.229 §5.1.1.2.1). */
 #define IMS_REG_PCSCF_MARK_EXTRA_MS 300000u
 
 /*
@@ -564,26 +563,26 @@ static void wait_bars(struct ims_registration *reg, uint64_t now_ms)
 
 /*
  * The one place that decides what follows a failure of the P-CSCF in use
- * (the REGISTER's Timer F or transport error, 24229a.txt:5126-5136; a
- * re-REGISTER's Timer F, 5359-5370; a 503 with a Retry-After above Timer F,
- * 5138-5146; a 305, 5115-5122; a request of the bound contact lost by
- * Timer F, a transport error or a 503, 5951-5996). The attempt is counted
- * and the P-CSCF marked as its rule says: `mark_delay` for the retry delay
- * plus 5 minutes, `held_until` for a Retry-After, neither for a P-CSCF only
- * to be left. Then "a locally stored P-CSCF address ... different from the
- * currently used P-CSCF address and ... not marked as unavailable" is used
- * at once for an initial registration (new Call-ID), if one was not tried
- * in this cycle. When every known one was, the retry delay applies (RFC
- * 5626 §4.5, rfc5626.txt:1182-1189, base-time "if all failed"), a new
- * cycle starts, and a Retry-After barring every one is waited out; the text
- * lets the UE get a new set of P-CSCF addresses then (5132-5135, annex U
- * 23745-23753): that is the IMS session's, not this registration's.
- * After a REGISTER's own Timer F or transport error (register_flows_failed)
- * the flow is dead: the service wipes its IPsec security associations, and
- * the next initial REGISTER is the unprotected bootstrap. After the other
- * failures (305, a long 503, a request that lost the binding) the service
- * keeps the set in use: the next initial REGISTER goes on it (24229a.txt:
- * 5021) and the calls on it go on. Without IPsec there are none.
+ * (the REGISTER's Timer F or transport error, TS 24.229 §5.1.1.2.1; a
+ * re-REGISTER's Timer F; a 503 with a Retry-After above Timer F; a 305; a
+ * request of the bound contact lost by Timer F, a transport error or a 503,
+ * §5.1.2A.1.6). The attempt is counted and the P-CSCF marked as
+ * its rule says: `mark_delay` for the retry delay plus 5 minutes, `held_until`
+ * for a Retry-After, neither for a P-CSCF only to be left. Then "a locally
+ * stored P-CSCF address ... different from the currently used P-CSCF address
+ * and ... not marked as unavailable" is used at once for an initial
+ * registration (new Call-ID), if one was not tried in this cycle. When every
+ * known one was, the retry delay applies (RFC 5626 §4.5, base-time "if all
+ * failed"), a new cycle starts, and a Retry-After barring every one is waited
+ * out; the text lets the UE get a new set of P-CSCF addresses then (TS 24.229
+ * §5.1.1.2.1, annex U TS 24.229 annex U.2.2.1): that is the IMS session's, not this
+ * registration's. After a REGISTER's own Timer F or transport error
+ * (register_flows_failed) the flow is dead: the service wipes its IPsec
+ * security associations, and the next initial REGISTER is the unprotected
+ * bootstrap. After the other failures (305, a long 503, a request that lost
+ * the binding) the service keeps the set in use: the next initial REGISTER
+ * goes on it (TS 24.229 §5.1.1.2.1) and the calls on it go on. Without IPsec
+ * there are none.
  */
 static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
                                bool mark_delay, uint64_t held_until)
@@ -621,12 +620,12 @@ static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
  * the retry delay drawn: the P-CSCF used is marked as its rule
  * says, and tried. With a Retry-After to a 4xx, 5xx except 503 or 6xx, "no
  * initial registration via ... the same P-CSCF for the amount of time
- * indicated" (24229a.txt:5137): a bar for that time, the count's reset
+ * indicated" (TS 24.229 §5.1.1.2.1): a bar for that time, the count's reset
  * deferred to its end; another P-CSCF may be used. Without a Retry-After,
  * "unavailable for the last duration of the retry delay time ... plus 5
- * minutes" (5149-5157), the next attempt after the delay, via another one
- * not marked if any. A 503 with a Retry-After not above Timer F keeps the
- * P-CSCF (5147-5148): no mark.
+ * minutes" (§5.1.1.2.1), the next attempt after the delay, via another one not
+ * marked if any. A 503 with a Retry-After not above Timer F keeps the P-CSCF
+ * (TS 24.229 §5.1.1.2.1): no mark.
  */
 static void mark_answer(struct ims_registration *reg,
                         const struct ims_reg_response *rsp, uint64_t now_ms)
@@ -651,11 +650,11 @@ static bool next_at_once(const struct ims_registration *reg, uint64_t now_ms)
 }
 
 /*
- * A Retry-After to the REGISTER (24229a.txt:5137 for a 4xx, 5xx except 503
- * or 6xx, 5138-5146 for a 503 above Timer F; 5147-5148 keep the P-CSCF for one
- * below), the next attempt via the same P-CSCF: not before it. The wait is
+ * A Retry-After to the REGISTER (TS 24.229 §5.1.1.2.1 for a 4xx, 5xx except
+ * 503 or 6xx, 5138-5146 for a 503 above Timer F; 5147-5148 keep the P-CSCF for
+ * one below), the next attempt via the same P-CSCF: not before it. The wait is
  * drawn in [Retry-After, Retry-After + 10 %], never below; the retry delay
- * wins when longer (rfc5626.txt:1208-1211).
+ * wins when longer (RFC 5626 §4.5).
  */
 static void apply_retry_after(struct ims_registration *reg,
                               uint32_t retry_after_s, uint64_t now_ms)
@@ -670,9 +669,9 @@ static void apply_retry_after(struct ims_registration *reg,
  * An initial registration starts (a new Call-ID): after a 4xx, 5xx (not
  * 503) or 6xx with a Retry-After, "If no initial registration occurs within
  * the time period indicated by the Retry-After header field, the counter
- * of unsuccessful initial registration attempts is reset" (24229a.txt:5137,
- * as written): the count goes back to 0 when this one comes after the
- * period, and goes on when it comes within it (via another P-CSCF).
+ * of unsuccessful initial registration attempts is reset" (TS 24.229
+ * §5.1.1.2.1, as written): the count goes back to 0 when this one comes after
+ * the period, and goes on when it comes within it (via another P-CSCF).
  */
 static void initial_attempt_starts(struct ims_registration *reg,
                                    uint64_t now_ms)
@@ -1068,7 +1067,8 @@ void ims_reg_reset(struct ims_registration *reg)
     reg->n_kept_bars = nb;
     /* RFC 5626 §4.5's consecutive failures go on until a 2xx: no reset by
      * a new session (the retry delay keeps growing across recycles), and
-     * the reset a Retry-After's period may bring with them (5137). */
+     * the reset a Retry-After's period may bring with them (TS 24.229
+     * §5.1.1.2.1). */
     reg->failures = keep.failures;
     reg->count_reset_at_ms = keep.count_reset_at_ms;
     reg->cycles_ended = keep.cycles_ended;
@@ -1180,16 +1180,16 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
 /*
  * An initial registration asked from outside the registration's own
  * schedule: the IMS session's address changed, or its new P-CSCF list no
- * longer holds the P-CSCF in use (TS 24.229 annex U, 24229a.txt:23798,
- * 23802). It goes at once via the list, except that:
+ * longer holds the P-CSCF in use (TS 24.229 annex U). It goes at once via the
+ * list, except that:
  *  - a retry delay running (RFC 5626 §4.5) is kept when the list holds no
  *    P-CSCF that is neither marked nor tried in this cycle: every one left
  *    already failed in it;
  *  - a P-CSCF barred by a Retry-After is not used before the bar ends
  *    ("shall not automatically attempt an initial registration via ... the
- *    same P-CSCF for the amount of time indicated", 24229a.txt:5137, 5139,
- *    5987): when the one chosen is barred, every one is, and the attempt
- *    waits for the first bar to end, on the retry deadline.
+ *    same P-CSCF for the amount of time indicated", TS 24.229 §5.1.1.2.1,
+ *    §5.1.2A.1.6): when the one chosen is barred, every one is, and the
+ *    attempt waits for the first bar to end, on the retry deadline.
  */
 enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
                                    const uint8_t local_ip[4],
@@ -1266,8 +1266,8 @@ enum ims_reg_event ims_reg_stop(struct ims_registration *reg, uint64_t now_ms)
     reg->challenge_fresh = false;
     /* The binding kept for its replacement is still the one in use: it is
      * removed too. Expires 0 removes a contact's binding whatever the
-     * Call-ID (RFC 3261 §10.3, rfc3261.txt:3647-3653): the current one is
-     * used, the binding's own while the replacement only waits. */
+     * Call-ID (RFC 3261 §10.3): the current one is used, the binding's own
+     * while the replacement only waits. */
     if (reg->keep_binding &&
         (reg->state == IMS_REG_REGISTERING || reg->state == IMS_REG_BACKOFF)) {
         reg->keep_binding = false;
@@ -1366,8 +1366,8 @@ static int select_challenge(const struct ims_sip_challenge *ch, int n,
     const char *first_why = NULL;
     int i;
 
-    /* TS 24.229 §5.1.1.5.1 (24229a.txt:5460): the first challenge, in the
-     * network's order, whose algorithm the UE supports. */
+    /* TS 24.229 §5.1.1.5.1: the first challenge, in the network's order, whose
+     * algorithm the UE supports. */
     for (i = 0; i < n; i++) {
         const char *w = not_answered(&ch[i], pol, floor);
 
@@ -1418,16 +1418,16 @@ enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE,
 /*
  * The judgement of a challenge, when its 401 arrives: the one place where
  * the MAC, the SQN and the durable record are decided, in the order of
- * TS 24.229 §5.1.1.5.1 (24229a.txt:5460-5466) and of the authentication
- * sequence of the USIM state (verify, check freshness, record durably,
- * only then answer). Nothing answers a challenge but through it: the
- * REGISTER built afterwards only formats what it decided.
+ * TS 24.229 §5.1.1.5.1 and of the authentication sequence of the USIM state
+ * (verify, check freshness, record durably, only then answer). Nothing answers
+ * a challenge but through it: the REGISTER built afterwards only formats what
+ * it decided.
  *
  * VALID: authenticated, fresh and recorded; CK and IK in reg->aka for the
  * security associations (ims_reg_take_aka_keys), RES wiped (the answer
  * computes it again, from the same nonce and keys). INVALID: answered as
- * invalid, §5.1.1.5.3 (24229a.txt:5492-5500): an empty response (MAC), or
- * AUTS (SQN). UNANSWERABLE: no REGISTER answers it, the attempt ends.
+ * invalid, §5.1.1.5.3: an empty response (MAC), or AUTS (SQN). UNANSWERABLE:
+ * no REGISTER answers it, the attempt ends.
  *
  * With the security agreement (reg->sec, ipsec = required), two inputs of
  * the IPsec state, read in this same call so that nothing comes between
@@ -1436,15 +1436,15 @@ enum { CHALLENGE_VALID, CHALLENGE_INVALID, CHALLENGE_UNANSWERABLE,
  * recorded or answered; the last verdict's outcome and AUTS kept, the
  * keys of the challenge answered wiped before the verdict as on any 401);
  * after the check and the round limit, the 401's Security-Server
- * (24229a.txt:5464-5467) judged keyless: refused,
- * SEC_FAILED, nothing recorded, no key kept, no answer. The accept is
- * USIM_USE_IMS_SA (with_sa) only for a 401 that came over a set.
+ * (TS 24.229 §5.1.1.5.1) judged keyless: refused, SEC_FAILED, nothing
+ * recorded, no key kept, no answer. The accept is USIM_USE_IMS_SA (with_sa)
+ * only for a 401 that came over a set.
  */
 /* The security agreement judges every REGISTER's challenge: the initial
  * registration's, and a re-authentication's on a refresh or a de-REGISTER
- * (TS 24.229 §5.1.1.5.1, 24229a.txt:5453: "re-authenticated during
- * subsequent reregistrations, deregistrations"; §5.1.1.6.1: a 401 to the
- * de-REGISTER as in §5.1.1.5.1). */
+ * (TS 24.229 §5.1.1.5.1, §5.1.1.4.6: "re-authenticated during subsequent
+ * reregistrations, deregistrations"; §5.1.1.6.1: a 401 to the de-REGISTER as
+ * in §5.1.1.5.1). */
 static bool sec_now(const struct ims_registration *reg)
 {
     return reg->sec && (reg->state == IMS_REG_REGISTERING ||
@@ -1474,7 +1474,7 @@ static int challenge_verdict(struct ims_registration *reg,
     memset(sqn_ms, 0, sizeof(sqn_ms));
     *chosen = NULL;
     /* 1. The challenge answered: the first the UE supports, in the
-     *    network's order (24229a.txt:5460), under [ims] aka_policy, none
+     *    network's order (TS 24.229 §5.1.1.5.1), under [ims] aka_policy, none
      *    weaker than one already answered in this attempt. Once AKAv2 was
      *    learned for the identity, AKAv2 only: a 401 without it is refused,
      *    never answered in AKAv1. */
@@ -1500,9 +1500,9 @@ static int challenge_verdict(struct ims_registration *reg,
     }
     c = &ch[idx];
     alg = ims_reg_challenge_alg(c);
-    /* 2. RAND and AUTN extracted, XMAC against MAC (24229a.txt:5462-5463;
-     *    TS 33.102 6.3.3). A MAC failure records nothing and asks nothing
-     *    of the USIM state: an empty response (24229a.txt:5493-5494). */
+    /* 2. RAND and AUTN extracted, XMAC against MAC (TS 24.229 §5.1.1.5.1; TS
+     *    33.102 6.3.3). A MAC failure records nothing and asks nothing of the
+     *    USIM state: an empty response (TS 24.229 §5.1.1.5.3). */
     memset(&a, 0, sizeof(a));
     rc = aka_compute(&reg->id, c->nonce, &a);
     /* 2b. Authenticated, and the RAND of the temporary set: a 401 already
@@ -1539,7 +1539,7 @@ static int challenge_verdict(struct ims_registration *reg,
         rc = CHALLENGE_UNANSWERABLE;
         goto out;
     }
-    /* 3. "the SQN ... must be within the correct range" (24229a.txt:5463):
+    /* 3. "the SQN ... must be within the correct range" (TS 24.229 §5.1.1.5.1):
      *    the USIM state's array (TS 33.102 C.2.1, C.2.2), then its ring of
      *    accepted RANDs. Records nothing. */
     if (!reg->usim || !reg->usim->check) {
@@ -1557,7 +1557,7 @@ static int challenge_verdict(struct ims_registration *reg,
     }
     if (chal == USIM_CHAL_SYNC_FAILURE) {
         /* Out of range: AUTS = Conc(SQN_MS) || MAC-S (TS 33.102 6.3.3),
-         *    the next REGISTER carries it (24229a.txt:5495-5496). */
+         *    the next REGISTER carries it (TS 24.229 §5.1.1.5.3). */
         if (usim_auts(reg->id.k, reg->id.opc, a.rand, sqn_ms,
                       reg->auts) != 0) {
             LOG_ERR(IMS, "IMS AKA: SQN out of range, no AUTS computed: "
@@ -1599,9 +1599,9 @@ static int challenge_verdict(struct ims_registration *reg,
         rc = CHALLENGE_UNANSWERABLE;
         goto out;
     }
-    /* 4. With IPsec, the Security-Server (24229a.txt:5464-5467): no
-     *    mechanism the temporary set can be made of, and the challenge is
-     *    neither recorded nor answered (nothing built from its nonce). */
+    /* 4. With IPsec, the Security-Server (TS 24.229 §5.1.1.5.1): no mechanism the
+     *    temporary set can be made of, and the challenge is neither recorded
+     *    nor answered (nothing built from its nonce). */
     if (sec_now(reg) && (!reg->sec->judge || reg->sec->judge(reg->sec->u, a.rand) != 0)) {
         reg->auth_fail = IMS_REG_AUTH_SECAGREE;
         LOG_WRN(IMS, "IMS AKA: challenge authenticated, its security "
@@ -1669,13 +1669,12 @@ static enum ims_digest_alg digest_alg(enum ims_reg_aka_alg a)
 }
 
 /*
- * SQN out of range (TS 24.229 §5.1.1.5.3, 24229a.txt:5495-5496): "auts",
- * and a "response" computed with the empty password, as RFC 3310 §3.4
- * asks once auts is present (rfc3310.txt:404-409). The AUTS, computed by
- * the verdict, stays in reg->auts until the next challenge is judged or
- * a de-REGISTER ends (a REGISTER built again for this one carries it
- * again); building the REGISTER does not wipe it. It is sent in clear:
- * not key material.
+ * SQN out of range (TS 24.229 §5.1.1.5.3): "auts", and a "response" computed
+ * with the empty password, as RFC 3310 §3.4 asks once auts is present. The
+ * AUTS, computed by the verdict, stays in reg->auts until the next challenge
+ * is judged or a de-REGISTER ends (a REGISTER built again for this one carries
+ * it again); building the REGISTER does not wipe it. It is sent in clear: not
+ * key material.
  */
 static int build_resync(struct ims_registration *reg, char *out, size_t cap,
                         const char *uri)
@@ -1740,7 +1739,7 @@ static int build_authorization(struct ims_registration *reg, char *out,
     if (!reg->have_challenge) {
         /* The initial REGISTER, with or without IPsec, carries the private
          * identity in an Authorization header with an empty nonce and
-         * response (TS 24.229 §5.1.1.2.2, 24229a.txt:5170-5175). */
+         * response (TS 24.229 §5.1.1.2.2). */
         snprintf(out, cap,
                  "Digest username=\"%s\", realm=\"%s\", uri=\"%s\", "
                  "nonce=\"\", response=\"\"",
@@ -1751,8 +1750,8 @@ static int build_authorization(struct ims_registration *reg, char *out,
     if (reg->challenge_refused && reg->resync)
         return build_resync(reg, out, cap, uri);
     if (reg->challenge_refused) {
-        /* TS 24.229 §5.1.1.5.3 (24229a.txt:5493-5494): the challenge is
-         * deemed invalid, said with no "auts" and an empty "response". */
+        /* TS 24.229 §5.1.1.5.3: the challenge is deemed invalid, said with no "auts"
+         * and an empty "response". */
         rc = snprintf(out, cap,
                       "Digest username=\"%s\", realm=\"%s\", nonce=\"%s\", "
                       "uri=\"%s\", response=\"\", algorithm=%s",
@@ -1883,13 +1882,12 @@ int ims_reg_build_request(struct ims_registration *reg,
     /* With the security agreement, an answer to an accepted challenge no
      * 2xx has answered yet (auth_unfinished; an ordinary refresh answers
      * the stored one of a completed authentication) goes only on the
-     * temporary set built for it (33203.txt:1477, :1569): any other
-     * REGISTER gives that authentication up, with no response in it, and
-     * its data goes (:1561). That holds whatever ended the attempt that
-     * answered it (a stop, a short 503, a REGISTER never sent): the
-     * initial registration starts again unprotected on a new Call-ID; a
-     * refresh or a de-REGISTER goes on the set in use, the challenge
-     * dropped. */
+     * temporary set built for it (TS 33.203 §7.2, §7.4.1a): any other REGISTER
+     * gives that authentication up, with no response in it, and its data goes
+     * (§7.4.1a). That holds whatever ended the attempt that answered it (a
+     * stop, a short 503, a REGISTER never sent): the initial registration
+     * starts again unprotected on a new Call-ID; a refresh or a de-REGISTER
+     * goes on the set in use, the challenge dropped. */
     if (sec_now(reg) && reg->have_challenge && reg->challenge_accepted &&
         reg->auth_unfinished && !reg->auth_register) {
         if (reg->state == IMS_REG_REGISTERING) {
@@ -1919,11 +1917,10 @@ int ims_reg_build_request(struct ims_registration *reg,
         return -1;
 
     /* With IPsec, the protected server port in the Contact (TS 24.229
-     * §5.1.1.2.2, 24229a.txt:5177; the REGISTER answering the challenge
-     * repeats the challenged one's header fields, :5473, so the unprotected
-     * initial REGISTER carries it too), and the security agreement (RFC
-     * 3329 via §5.1.1.2.2, :5179; §5.1.1.5.1, :5481). Without it, the
-     * historical REGISTER. */
+     * §5.1.1.2.2; the REGISTER answering the challenge repeats the challenged
+     * one's header fields, §5.1.1.5.1, so the unprotected initial REGISTER
+     * carries it too), and the security agreement (RFC 3329 via §5.1.1.2.2, TS
+     * 24.229 §5.1.1.2.2; §5.1.1.5.1). Without it, the historical REGISTER. */
     if (reg->contact_port)
         contact_build(reg, reg->contact_port);
     out->headers[n++] = (struct ims_sip_header){ "Authorization", out->authorization };
@@ -2090,8 +2087,7 @@ static bool register_left(const struct ims_reg_response *rsp)
  * The class of a REGISTER that failed (it left the UE). Read before the
  * failure clears the challenge: a 403 is an authentication failure only
  * when it answers a response to a challenge of this attempt (TS 24.229
- * §5.1.1.5.1, 24229a.txt:5489-5490); on an unchallenged REGISTER it is one
- * of the 4xx below.
+ * §5.1.1.5.1); on an unchallenged REGISTER it is one of the 4xx below.
  */
 static enum ims_reg_class register_class(const struct ims_registration *reg,
                                          const struct ims_reg_response *rsp)
@@ -2110,8 +2106,7 @@ static enum ims_reg_class register_class(const struct ims_registration *reg,
         return IMS_REG_CLASS_PERMANENT;
     /* 408, 480 and every 5xx say the server, not the request, failed; 600
      * is one of the answers after which an initial registration may be
-     * tried again (24229a.txt:5125); a Retry-After says when to come back
-     * (24229a.txt:5137). */
+     * tried again (TS 24.229 §5.1.1.2.1); a Retry-After says when to come back. */
     if (st == 408 || st == 480 || (st >= 500 && st < 600) || st == 600 ||
         rsp->has_retry_after)
         return IMS_REG_CLASS_TEMPORARY;
@@ -2199,21 +2194,20 @@ static enum ims_reg_event resend(struct ims_registration *reg, bool rereg)
 
 /*
  * The security agreement of the initial registration failed (TS 24.229
- * §5.1.1.5.1, 24229a.txt:5464-5467: "abandon the authentication procedure
- * and send a new REGISTER request with a new Call-ID"): an authentication
- * failure, never the P-CSCF's (no mark, no P-CSCF tried, no flow failed).
- * The first in a row: at once, a new Call-ID (the service offers a new
- * Security-Client). The next: counted, the retry delay.
+ * §5.1.1.5.1: "abandon the authentication procedure and send a new
+ * REGISTER request with a new Call-ID"): an authentication failure, never the
+ * P-CSCF's (no mark, no P-CSCF tried, no flow failed). The first in a row: at
+ * once, a new Call-ID (the service offers a new Security-Client). The next:
+ * counted, the retry delay.
  */
 static enum ims_reg_event sec_failed(struct ims_registration *reg,
                                      const struct ims_reg_response *rsp,
                                      uint64_t now_ms)
 {
     /* A refresh's re-authentication: the binding is not lost (the set in
-     * use is kept, 24229a.txt:5489-5490), the new REGISTER on a new
-     * Call-ID (:5467) is the initial registration that replaces it, at
-     * once, as after a refresh's 403 (:5350). Its own failures are an
-     * initial registration's. */
+     * use is kept, TS 24.229 §5.1.1.5.1), the new REGISTER on a new Call-ID is
+     * the initial registration that replaces it, at once, as after a refresh's
+     * 403 (§5.1.1.4.1). Its own failures are an initial registration's. */
     if (reg->state == IMS_REG_REFRESHING && reg->expires_at_ms > now_ms) {
         enum ims_reg_event ev;
 
@@ -2367,9 +2361,9 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     if (sec_now(reg) && (rsp->status == 494 || rsp->status == 421))
         return sec_failed(reg, rsp, now_ms);
 
-    /* 423 Interval Too Brief (24229a.txt:5123-5124, 5348-5349; RFC 3261
-     * §10.2.8): again at once, the same registration, asking for at least
-     * the Min-Expires. Each value once, two at most in an attempt. */
+    /* 423 Interval Too Brief (TS 24.229 §5.1.1.2.1, §5.1.1.4.1; RFC 3261 §10.2.8):
+     * again at once, the same registration, asking for at least the
+     * Min-Expires. Each value once, two at most in an attempt. */
     if (rsp->status == 423 && rsp->has_min_expires &&
         rsp->min_expires > reg->last_min_expires &&
         reg->n_423 < IMS_REG_MAX_423) {
@@ -2383,13 +2377,13 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     }
 
     /* Timer F of a re-REGISTER that left the UE, a radio loss in between or
-     * not (TS 24.229 §5.1.1.4.1, 24229a.txt:5359-5373): the flow failed.
-     * The binding is lost at once; the dialogs and transactions of the
-     * flow are the caller's to stop (FLOW_FAILED); then the next step. */
+     * not (TS 24.229 §5.1.1.4.1): the flow failed. The binding is lost at
+     * once; the dialogs and transactions of the flow are the caller's to stop
+     * (FLOW_FAILED); then the next step. */
     if (rereg && rsp->status == 0 && rsp->outcome == IMS_SIP_OUTCOME_TIMEOUT &&
         rsp->sent) {
         register_loss(reg, rsp);
-        /* No mark of its own (5362-5363: "may select a different P-CSCF
+        /* No mark of its own (TS 24.229 §5.1.1.4.1: "may select a different P-CSCF
          * address"): tried, so that another known one goes first. */
         after_flow_failure(reg, now_ms, false, 0);
         reg->register_flows_failed++;
@@ -2400,12 +2394,12 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     }
 
     /* 503 with a Retry-After not above Timer F to a re-REGISTER
-     * (24229a.txt:5377-5384): a reregistration to the same P-CSCF may be
-     * attempted once it elapsed. The binding is not voided: it stays in
-     * use, and the refresh comes again after the Retry-After, unless the
-     * binding expires first. Not counted, once: a second one in a row
-     * takes the counted path below, so a P-CSCF answering every refresh so
-     * never holds the UE in a stream of REGISTERs. */
+     * (TS 24.229 §5.1.1.4.1): a reregistration to the same P-CSCF may be
+     * attempted once it elapsed. The binding is not voided: it stays in use,
+     * and the refresh comes again after the Retry-After, unless the binding
+     * expires first. Not counted, once: a second one in a row takes the
+     * counted path below, so a P-CSCF answering every refresh so never holds
+     * the UE in a stream of REGISTERs. */
     if (reg->state == IMS_REG_REFRESHING && rsp->status == 503 &&
         rsp->has_retry_after && !reg->short_503 &&
         (uint64_t)rsp->retry_after_s * 1000u <= IMS_SIP_TIMER_F_MS) {
@@ -2421,10 +2415,10 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         return IMS_REG_EV_NONE;
     }
 
-    /* 403, 408, 500 or 504 to a re-REGISTER (24229a.txt:5350): an initial
-     * registration at once, on a new Call-ID, after a Retry-After if one
-     * came (24229a.txt:5137). The text does not void the binding: it stays
-     * in use until that attempt ends, unless it expires first. */
+    /* 403, 408, 500 or 504 to a re-REGISTER (TS 24.229 §5.1.1.4.1): an initial
+     * registration at once, on a new Call-ID, after a Retry-After if one came
+     * (§5.1.1.2.1). The text does not void the binding: it stays in use until
+     * that attempt ends, unless it expires first. */
     if (reg->state == IMS_REG_REFRESHING &&
         (rsp->status == 403 || rsp->status == 408 || rsp->status == 500 ||
          rsp->status == 504)) {
@@ -2448,9 +2442,9 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     }
 
     /* Timer F, or a transport error (an "other means" the text leaves to
-     * the implementation, 24229a.txt:5136, 5371), of any other REGISTER:
+     * the implementation, TS 24.229 §5.1.1.2.1, §5.1.1.4.1), of any other REGISTER:
      * the P-CSCF marked unavailable for the retry delay plus 5 minutes,
-     * another known one at once (24229a.txt:5126-5135). */
+     * another known one at once (§5.1.1.2.1). */
     if (rsp->status == 0) {
         register_loss(reg, rsp);
         after_flow_failure(reg, now_ms, true, 0);
@@ -2462,8 +2456,8 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
     }
 
     /* 305 (Use Proxy): "select a P-CSCF address, which is different from
-     * the previously used address" and register (24229a.txt:5115-5122,
-     * 5351-5358), the Contact ignored. The P-CSCF is left, not marked:
+     * the previously used address" and register (TS 24.229 §5.1.1.2.1,
+     * §5.1.1.4.1), the Contact ignored. The P-CSCF is left, not marked:
      * another known one at once; with none, the retry delay. */
     if (rsp->status == 305) {
         register_loss(reg, rsp);
@@ -2474,10 +2468,10 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
         return IMS_REG_EV_FAILED;
     }
 
-    /* 503 with a Retry-After above Timer F (24229a.txt:5138-5146; to a
-     * reregistration, 5372-5380, where the mark is a "may", taken): the
-     * P-CSCF "unavailable for the time indicated by the Retry-After header
-     * field", another known one at once; with none, the Retry-After. */
+    /* 503 with a Retry-After above Timer F (TS 24.229 §5.1.1.2.1; to a
+     * reregistration, where the mark is a "may", taken): the P-CSCF
+     * "unavailable for the time indicated by the Retry-After header field",
+     * another known one at once; with none, the Retry-After. */
     if (rsp->status == 503 && rsp->has_retry_after &&
         (uint64_t)rsp->retry_after_s * 1000u > IMS_SIP_TIMER_F_MS) {
         uint64_t held = now_ms + (uint64_t)rsp->retry_after_s * 1000u;
@@ -2495,9 +2489,10 @@ enum ims_reg_event ims_reg_on_response(struct ims_registration *reg,
 
     register_loss(reg, rsp);
     enter_backoff(reg, now_ms);
-    /* The marks are the initial registration's (5149-5157); a Retry-After
-     * bars the P-CSCF after a reregistration too: what follows is an
-     * initial registration, not "via ... the same P-CSCF" (5137). */
+    /* The marks are the initial registration's (TS 24.229 §5.1.1.2.1); a
+     * Retry-After bars the P-CSCF after a reregistration too: what follows is
+     * an initial registration, not "via ... the same P-CSCF" (TS 24.229
+     * §5.1.1.2.1). */
     if (!rereg || rsp->has_retry_after)
         mark_answer(reg, rsp, now_ms);
     /* No other P-CSCF left for the attempt after the delay: the cycle is
@@ -2596,17 +2591,17 @@ bool ims_reg_loss_of_request(const struct ims_req_end *end,
     memset(out, 0, sizeof(*out));
     switch (end->outcome) {
     case IMS_SIP_OUTCOME_TIMEOUT:
-        /* Timer F in "Trying", Timer B in "Calling" (24229a.txt:5953,
-         * 5955): not after a provisional response. A request none of whose
-         * transmissions left the UE (all held for a connection that never
-         * came) says nothing about the P-CSCF or the binding. */
+        /* Timer F in "Trying", Timer B in "Calling" (TS 24.229 §5.1.2A.1.6): not after
+         * a provisional response. A request none of whose transmissions left
+         * the UE (all held for a connection that never came) says nothing
+         * about the P-CSCF or the binding. */
         if (end->provisional || !end->sent)
             return false;
         out->reason = IMS_REG_LOSS_TIMEOUT;
         out->cls = IMS_REG_CLASS_TRANSPORT;
         return true;
     case IMS_SIP_OUTCOME_TRANSPORT:
-        /* A fatal transport error in the same states (5954, 5956). */
+        /* A fatal transport error in the same states (TS 24.229 §5.1.2A.1.6). */
         if (end->provisional)
             return false;
         out->reason = IMS_REG_LOSS_TRANSPORT;
@@ -2616,15 +2611,16 @@ bool ims_reg_loss_of_request(const struct ims_req_end *end,
         out->status = end->status;
         out->cls = IMS_REG_CLASS_TEMPORARY;
         if (end->status == 504 && end->restoration) {
-            /* S-CSCF restoration (5936-5946). */
+            /* S-CSCF restoration (TS 24.229 §5.1.2A.1.6). */
             out->reason = IMS_REG_LOSS_RESTORATION;
             return true;
         }
         if (end->status != 503)
             return false;
-        /* Without Retry-After (5968), or with one above Timer F for a non-
-         * INVITE request, Timer B for an INVITE (5981-5983); both are
-         * 64*T1. At or below it, the P-CSCF stays in use (5997). */
+        /* Without Retry-After (TS 24.229 §5.1.2A.1.6), or with one above Timer F for a
+         * non- INVITE request, Timer B for an INVITE (TS 24.229 §5.1.2A.1.6);
+         * both are 64*T1. At or below it, the P-CSCF stays in use (TS 24.229
+         * §5.1.2A.1.6). */
         if (end->has_retry_after &&
             (uint64_t)end->retry_after_s * 1000u <= IMS_SIP_TIMER_F_MS)
             return false;
@@ -2662,14 +2658,14 @@ enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
     reg->loss = *why;
     if (reg->loss.cls == IMS_REG_CLASS_NONE)
         reg->loss.cls = loss_class(why->reason);
-    /* "Not bound to any public user identity" (24229a.txt:5958): the
-     * binding is gone, an initial registration (new Call-ID) follows. After
-     * Timer F or B, a transport error or a 503, the P-CSCF is marked
-     * unavailable (5958, 5972: for no time the text gives, so for the
-     * REGISTER's own, the retry delay plus 5 minutes) and another known one
-     * is used at once; else, and after a 504 asking for restoration (the
-     * S-CSCF, not the P-CSCF, 5936-5948), the retry delay, never before a
-     * Retry-After already waited for (a binding kept while it runs). */
+    /* "Not bound to any public user identity" (TS 24.229 §5.1.2A.1.6): the binding
+     * is gone, an initial registration (new Call-ID) follows. After Timer F or
+     * B, a transport error or a 503, the P-CSCF is marked unavailable
+     * (§5.1.2A.1.6: for no time the text gives, so for the REGISTER's own, the
+     * retry delay plus 5 minutes) and another known one is used at once; else,
+     * and after a 504 asking for restoration (the S-CSCF, not the P-CSCF, TS
+     * 24.229 §5.1.2A.1.6), the retry delay, never before a Retry-After already
+     * waited for (a binding kept while it runs). */
     {
         uint64_t waited = reg->state == IMS_REG_BACKOFF ? reg->retry_at_ms : 0;
 
@@ -2684,7 +2680,8 @@ enum ims_reg_event ims_reg_invalidate(struct ims_registration *reg,
                 break;
             }
             /* "unavailable for the time indicated by the Retry-After
-             * header field" (5987): with no other P-CSCF, not before it. */
+             * header field" (TS 24.229 §5.1.2A.1.6): with no other P-CSCF, not
+             * before it. */
             after_flow_failure(reg, now_ms, false,
                                now_ms + (uint64_t)why->retry_after_s * 1000u);
             if (!next_at_once(reg, now_ms) && !reg->n_pcscf)
@@ -2735,7 +2732,7 @@ static void binding_expired(struct ims_registration *reg, uint64_t now_ms)
         reg->retry_at_ms = now_ms + retry_delay_ms(reg);
         /* A short 503's Retry-After still running: "after the time
          * indicated by the Retry-After header field elapses"
-         * (24229a.txt:5381-5383), the initial registration included. */
+         * (TS 24.229 §5.1.1.4.1), the initial registration included. */
         if (reg->retry_after_until_ms > reg->retry_at_ms)
             reg->retry_at_ms = reg->retry_after_until_ms;
         reg->retry_after_until_ms = 0;
