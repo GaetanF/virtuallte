@@ -20,7 +20,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential debhelper devscripts pkg-config curl ca-certificates
+          sudo apt-get install -y --no-install-recommends build-essential debhelper devscripts pkg-config libssl-dev curl ca-certificates
 
       - name: Cache pinned pjproject
         uses: actions/cache@v4
@@ -37,22 +37,17 @@ jobs:
       - name: Collect artifacts
         run: |
           mkdir -p dist
-          cp ../virtuallte_*.deb dist/
+          cp ../virtuallte_*.deb ../virtuallte-tools_*.deb dist/
 
       - name: Extract version from tag
         id: version
         run: echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
 
       - name: Extract changelog entry
-        id: changelog
         run: |
-          # Grab lines between first version header and the next blank line
-          NOTES=$(sed -n '/^virtuallte (/,$ { /^virtuallte (/d; /^$/q; p; }' debian/changelog)
-          {
-            echo "body<<EOF"
-            echo "$NOTES"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+          # The first entry of the changelog, without its header and signature
+          sed -n '2,/^ -- /{/^ -- /d;p;}' debian/changelog > notes.txt
+          test -s notes.txt
 
       - name: Create GitHub Release
         env:
@@ -61,5 +56,6 @@ jobs:
           gh release create "${{ steps.version.outputs.tag }}" \
             --repo "${{ github.repository }}" \
             --title "${{ steps.version.outputs.tag }}" \
-            --notes "${{ steps.changelog.outputs.body }}" \
+            --notes-file notes.txt \
+            --draft \
             dist/*.deb

@@ -16,7 +16,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev curl ca-certificates
 
       - name: Cache pinned pjproject
         uses: actions/cache@v4
@@ -44,7 +44,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential debhelper devscripts pkg-config curl ca-certificates
+          sudo apt-get install -y --no-install-recommends build-essential debhelper devscripts pkg-config libssl-dev curl ca-certificates
 
       - name: Cache pinned pjproject
         uses: actions/cache@v4
@@ -61,7 +61,7 @@ jobs:
       - name: Collect package artifacts
         run: |
           mkdir -p dist
-          cp ../virtuallte_*.deb ../virtuallte_*.buildinfo ../virtuallte_*.changes dist/
+          cp ../virtuallte_*.deb ../virtuallte-tools_*.deb ../virtuallte_*.buildinfo ../virtuallte_*.changes dist/
 
       - name: Upload package artifacts
         uses: actions/upload-artifact@v4
