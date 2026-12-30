@@ -1,7 +1,8 @@
-/* ipv4_frag.c - IPv4 reassembly, see ipv4_frag.h. */
+/* ipv4_frag.c - IPv4 reassembly and fragmentation, see ipv4_frag.h. */
 
 #include "ipv4_frag.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -330,4 +331,35 @@ enum ipv4_reasm_result ipv4_reasm_input(struct ipv4_reasm *r, int psi,
 malformed:
     r->st.rejected++;
     return IPV4_REASM_MALFORMED;
+}
+
+int ipv4_fragment(const uint8_t *pkt, size_t len, size_t mtu, uint16_t id,
+                  ipv4_frag_emit emit, void *arg)
+{
+    uint8_t frag[IPV4_REASM_MAX_DGRAM];
+    size_t step, pay;
+
+    if (mtu > sizeof(frag))
+        mtu = sizeof(frag);
+    if (mtu < IPV4_MTU_MIN || len <= mtu || pkt[0] != 0x45 || rd16(pkt + 2) != len ||
+        ipv4_is_fragment(pkt, len))
+        return -EINVAL;
+    pay = len - 20;
+    step = (mtu - 20) / 8 * 8;
+    memcpy(frag, pkt, 20);
+    wr16(frag + 4, id);
+    for (size_t off = 0; off < pay; off += step) {
+        size_t n = pay - off < step ? pay - off : step;
+        int rc;
+
+        memcpy(frag + 20, pkt + 20 + off, n);
+        wr16(frag + 2, 20 + n);
+        wr16(frag + 6, off / 8 | (off + n < pay ? 0x2000u : 0u));
+        wr16(frag + 10, 0);
+        wr16(frag + 10, header_checksum(frag, 20));
+        rc = emit(frag, 20 + n, arg);
+        if (rc < 0)
+            return rc;
+    }
+    return 0;
 }

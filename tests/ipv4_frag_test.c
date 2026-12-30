@@ -1,11 +1,12 @@
 /*
- * ipv4_frag_test: IPv4 reassembly alone (src/ue_engine/ipv4_frag.c), on a
+ * ipv4_frag_test: IPv4 reassembly and fragmentation alone (src/ue_engine/ipv4_frag.c), on a
  * clock the test holds.
  */
 #include "../src/ims_service/ims_ip.h"
 #include "../src/ue_engine/ipv4_frag.h"
 #include "ue_up_rig.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -387,6 +388,63 @@ static void test_random(void)
     printf("test_random: ok\n");
 }
 
+static struct ipv4_reasm *g_r;
+static size_t g_mtu;
+static unsigned g_emitted;
+static size_t g_done_len;
+
+static int emit(const uint8_t *p, size_t n, void *arg)
+{
+    bool more = p[6] & 0x20;
+
+    if (arg)                            /* the second one fails */
+        return g_emitted++ == 1 ? -1 : 0;
+    g_emitted++;
+    assert(n <= g_mtu && n > 20 && up_rig_csum(p, 20) == 0);
+    assert((p[6] & 0x40) == 0 && (p[4] << 8 | p[5]) == 0xbeef);
+    assert(!more || (n - 20) % 8 == 0);
+    assert(!g_done_len);
+    if (raw(g_r, 2, p, n) == IPV4_REASM_COMPLETE)
+        g_done_len = g_out_len;
+    return 0;
+}
+
+/* Every length and MTU: whole again at the other end, no fragment over the
+ * MTU, the fewest there can be. */
+static void test_fragment(void)
+{
+    static const size_t mtus[] = { 68, 75, 76, 576, 1280, 1499, 1500 };
+
+    g_r = ipv4_reasm_new();
+    for (size_t m = 0; m < sizeof(mtus) / sizeof(mtus[0]); m++) {
+        g_mtu = mtus[m];
+        for (size_t total = g_mtu + 1; total <= 4224; total += total < g_mtu + 40 ? 1 : 97) {
+            size_t step = (g_mtu - 20) / 8 * 8;
+
+            mk(&A, 50, SRC, 0xbeef, total, (uint8_t)total);
+            g_emitted = 0;
+            g_done_len = 0;
+            assert(ipv4_fragment(A.p, A.n, g_mtu, 0xbeef, emit, NULL) == 0);
+            assert(g_done_len == total && g_emitted == (total - 20 + step - 1) / step);
+            whole(&A);
+        }
+    }
+    ipv4_reasm_free(g_r);
+    mk(&A, 50, SRC, 1, 2000, 1);
+    assert(ipv4_fragment(A.p, A.n, 2000, 1, emit, NULL) == -EINVAL);    /* fits */
+    assert(ipv4_fragment(A.p, A.n, 67, 1, emit, NULL) == -EINVAL);
+    assert(ipv4_fragment(A.p, A.n - 1, 1500, 1, emit, NULL) == -EINVAL);
+    A.p[6] = 0x20;
+    assert(ipv4_fragment(A.p, A.n, 1500, 1, emit, NULL) == -EINVAL);
+    A.p[6] = 0x40;
+    A.p[0] = 0x46;
+    assert(ipv4_fragment(A.p, A.n, 1500, 1, emit, NULL) == -EINVAL);
+    A.p[0] = 0x45;
+    g_emitted = 0;
+    assert(ipv4_fragment(A.p, A.n, 576, 1, emit, A.p) == -1 && g_emitted == 2);
+    printf("test_fragment: ok\n");
+}
+
 int main(void)
 {
     test_order();
@@ -397,6 +455,7 @@ int main(void)
     test_timeout();
     test_saturation();
     test_random();
+    test_fragment();
     printf("ipv4_frag_test: OK\n");
     return 0;
 }

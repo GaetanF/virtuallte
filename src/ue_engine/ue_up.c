@@ -16,8 +16,11 @@
 #include "ipv4_frag.h"
 #include "ue_ran_transport.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/random.h>
 
 #include "../common/log.h"
 #include "../runtime/ue_timers.h"
@@ -39,6 +42,8 @@ void ue_up_init(struct ue_up_ctx *up)
     up->dl_callback_data = NULL;
     up->internal_dl_callback = NULL;
     up->internal_dl_callback_data = NULL;
+    if (getentropy(&up->ul_ip_id, sizeof(up->ul_ip_id)) != 0)
+        up->ul_ip_id = (uint16_t)ue_timers_now_ms();
 }
 
 void ue_up_set_transport(struct ue_up_ctx *up,
@@ -309,6 +314,18 @@ int ue_up_send_uplink(struct ue_up_ctx *up,
                                                            ip_packet, len), len);
 }
 
+struct ul_frag {
+    struct ue_ran_transport_ctx *transport;
+    int psi;
+};
+
+static int send_ul_fragment(const uint8_t *pkt, size_t len, void *arg)
+{
+    const struct ul_frag *f = arg;
+
+    return ue_ran_transport_send_data_pdu(f->transport, f->psi, pkt, len);
+}
+
 int ue_up_send_internal_uplink(struct ue_up_ctx *up,
                                int psi,
                                const uint8_t *ip_packet, size_t len)
@@ -316,6 +333,10 @@ int ue_up_send_internal_uplink(struct ue_up_ctx *up,
     struct ue_ran_transport_ctx *transport;
     void (*wake)(void *);
     void *wake_arg;
+    uint32_t mtu;
+    uint16_t ip_id = 0;
+    bool cut;
+    int rc;
 
     if (!up || !ip_packet || len == 0 || psi < 0 || psi > 15)
         return -1;
@@ -343,11 +364,30 @@ int ue_up_send_internal_uplink(struct ue_up_ctx *up,
             wake(wake_arg);
         return UE_UP_UL_LATCHED;
     }
+    /* This stack is the packet's source: it cuts what its link does not
+     * carry whole (RFC 1122 §3.3.3), ESP packets included, after ESP (RFC
+     * 4303 §3.3.4). */
+    mtu = up->sessions[psi].mtu;
+    cut = mtu != 0 && len > mtu;
+    if (cut)
+        ip_id = up->ul_ip_id++;
     pthread_mutex_unlock(&up->lock);
 
     LOG_TRC(UP, "internal UL send %zu bytes psi=%d", len, psi);
-    return count_uplink(up, ue_ran_transport_send_data_pdu(transport, psi,
-                                                           ip_packet, len), len);
+    if (cut) {
+        struct ul_frag f = { transport, psi };
+
+        rc = ipv4_fragment(ip_packet, len, mtu, ip_id, send_ul_fragment, &f);
+        if (rc == -EINVAL)
+            LOG_WRN(UP, "internal UL drop %zu bytes psi=%d: over the MTU (%u) and "
+                    "cannot be fragmented", len, psi, mtu);
+        else
+            LOG_DBG(UP, "IPv4 datagram of %zu bytes sent in fragments psi=%d "
+                    "(MTU %u, ip id 0x%04x)", len, psi, mtu, ip_id);
+    } else {
+        rc = ue_ran_transport_send_data_pdu(transport, psi, ip_packet, len);
+    }
+    return count_uplink(up, rc, len);
 }
 
 /* up->lock held: a warning, one per UP_FRAG_LOG_MS at most; the next one

@@ -2,13 +2,14 @@
 #define IPV4_FRAG_H
 
 /*
- * ipv4_frag - IPv4 reassembly (RFC 791 §3.2, RFC 1122 §3.3.2) for the PDU sessions whose IP endpoint is the UE itself
+ * ipv4_frag - IPv4 reassembly and fragmentation (RFC 791 §3.2, RFC 1122
+ * §3.3.2, §3.3.3) for the PDU sessions whose IP endpoint is the UE itself
  * (ue_up's internal sessions). What the host's session carries is the
  * host's to reassemble and never comes here.
  *
  * It knows IPv4 only: not the transport protocol, a port, ESP or a DNN. A
  * datagram comes out whole or not at all, so ESP is processed after
- * reassembly (RFC 4303 §3.4.1).
+ * reassembly and before fragmentation (RFC 4303 §3.4.1, §3.3.4).
  *
  * No clock, no thread, no lock: the caller serialises the calls and passes
  * the time. Fragments are not authenticated, so everything is bounded:
@@ -100,5 +101,22 @@ uint64_t ipv4_reasm_next_deadline(const struct ipv4_reasm *r);
 void ipv4_reasm_get_stats(const struct ipv4_reasm *r, struct ipv4_reasm_stats *out);
 /* The datagram buffers allocated now, in bytes. */
 size_t ipv4_reasm_memory(const struct ipv4_reasm *r);
+
+/* RFC 791 §3.2: every link carries 68 bytes unfragmented. */
+#define IPV4_MTU_MIN 68u
+
+/* A fragment to send; a negative return stops the fragmentation. */
+typedef int (*ipv4_frag_emit)(const uint8_t *pkt, size_t len, void *arg);
+
+/*
+ * Cut the IPv4 packet pkt, larger than mtu, into fragments of at most mtu
+ * bytes under identification id, first to last. Only for a packet of this
+ * host, whose own stack is the one to cut it: its DF, which speaks to the
+ * routers, is cleared. 0, emit's negative return, or -EINVAL with nothing
+ * emitted for what is not cut: not one whole IPv4 packet, a fragment, IP
+ * options (the internal stack sends none), an mtu below IPV4_MTU_MIN.
+ */
+int ipv4_fragment(const uint8_t *pkt, size_t len, size_t mtu, uint16_t id,
+                  ipv4_frag_emit emit, void *arg);
 
 #endif

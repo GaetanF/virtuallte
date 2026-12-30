@@ -4,6 +4,7 @@
  */
 #include "../src/ims_service/ims_ip.h"
 #include "../src/runtime/ue_timers.h"
+#include "../src/ue_engine/ipv4_frag.h"
 #include "ue_up_rig.h"
 
 #include <stdio.h>
@@ -405,6 +406,73 @@ static void test_concurrent_rebind(void)
     printf("test_concurrent_rebind: ok\n");
 }
 
+/* n uplink DATA PDUs reached the gNB, and no more. */
+static void wait_ul(struct up_rig *r, unsigned n)
+{
+    uint64_t end = mono_now_ms() + 2000;
+    unsigned got;
+
+    do {
+        usleep(2000);
+        pthread_mutex_lock(&r->lock);
+        got = r->uls;
+        pthread_mutex_unlock(&r->lock);
+    } while (got < n && mono_now_ms() < end);
+    usleep(20000);
+    pthread_mutex_lock(&r->lock);
+    assert(r->uls == n);
+    pthread_mutex_unlock(&r->lock);
+}
+
+/* The uplink of the internal session: over the MTU, fragments; otherwise,
+ * and for the host whatever the size, the packet as it is. */
+static void test_uplink(void)
+{
+    uint8_t pkt[4096], net[3000];
+    struct ipv4_reasm *r = ipv4_reasm_new();
+    const uint8_t *out = NULL;
+    size_t n, len = 0;
+    uint16_t id[2];
+
+    setup();
+    n = datagram(pkt, sizeof(pkt), PCSCF, 1500, 1);
+    assert(ue_up_send_internal_uplink(&g_rig.up, 0, pkt, n) == 0);
+    wait_ul(&g_rig, 1);
+    assert(g_rig.ul[0].len == n && !memcmp(g_rig.ul[0].data, pkt, n));
+
+    n = datagram(pkt, sizeof(pkt), PCSCF, 2376, 1);
+    for (int k = 0; k < 2; k++) {
+        assert(ue_up_send_internal_uplink(&g_rig.up, 0, pkt, n) == 0);
+        wait_ul(&g_rig, 3 + 2 * (unsigned)k);
+        for (int i = 1 + 2 * k; i < 3 + 2 * k; i++) {
+            const uint8_t *f = g_rig.ul[i].data;
+
+            assert(g_rig.ul[i].psi == PSI_IMS && g_rig.ul[i].len <= 1500);
+            id[k] = (uint16_t)(f[4] << 8 | f[5]);
+            assert(ipv4_reasm_input(r, 2, f, g_rig.ul[i].len, 1, &out, &len) ==
+                   (i % 2 ? IPV4_REASM_HELD : IPV4_REASM_COMPLETE));
+        }
+        assert(len == n && !memcmp(out + 20, pkt + 20, n - 20));
+    }
+    assert((uint16_t)(id[0] + 1) == id[1]);
+    ipv4_reasm_free(r);
+
+    n = datagram(net, sizeof(net), PCSCF, sizeof(net), 4);
+    assert(ue_up_send_uplink(&g_rig.up, net, n) == 0);
+    wait_ul(&g_rig, 6);
+    assert(g_rig.ul[5].psi == PSI_NET && g_rig.ul[5].len == n &&
+           !memcmp(g_rig.ul[5].data, net, n));
+    assert(g_rig.up.ul_packets == 4 && g_rig.up.ul_drops == 0);
+
+    /* The user plane released: latched, nothing leaves. */
+    ue_up_suspend_idle(&g_rig.up);
+    n = datagram(pkt, sizeof(pkt), PCSCF, 2376, 1);
+    assert(ue_up_send_internal_uplink(&g_rig.up, 0, pkt, n) == UE_UP_UL_LATCHED);
+    wait_ul(&g_rig, 6);
+    up_rig_stop(&g_rig);
+    printf("test_uplink: ok\n");
+}
+
 int main(void)
 {
     test_lab_two_fragments();
@@ -414,6 +482,7 @@ int main(void)
     test_deadline_and_wakes();
     test_bad_burst();
     test_concurrent_rebind();
+    test_uplink();
     printf("ue_up_frag_test: OK\n");
     return 0;
 }

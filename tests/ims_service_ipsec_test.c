@@ -42,6 +42,7 @@
 #include "../src/ims_service/ims_service_internal.h"
 #include "../src/ims_service/ims_sip_engine.h"
 #include "../src/runtime/ue_instance_config.h"
+#include "../src/ue_engine/ipv4_frag.h"
 
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 #define SLOW_SANITIZER 1
@@ -1902,7 +1903,72 @@ static void test_esp_fragmented_invite(void)
     printf("test_esp_fragmented_invite: ok\n");
 }
 
-/* The same without IPsec: plain SIP over UDP. */
+static int frag_path_ul(const uint8_t *pkt, size_t len, void *ud)
+{
+    return ue_up_send_internal_uplink(&((struct frag_path *)ud)->rig.up, 0, pkt, len);
+}
+
+/*
+ * The uplink too: on a session of MTU 300 the UE's ESP packets leave in
+ * fragments, cut after ESP (RFC 4303 §3.3.4): what the P-CSCF's stack puts
+ * together again opens, and an MO SMS gets its 200.
+ */
+static void test_esp_fragmented_uplink(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static struct frag_path f;
+    static struct ims_service *svc;
+    struct ipv4_reasm *r = ipv4_reasm_new();
+    uint64_t end;
+    unsigned at = 0, whole = 0;
+    uint32_t ref = 0;
+    struct peer_msg m;
+
+    svc = start_on_set(&peer, &esp, k_accept, 2);
+    while (peer_wait(&peer, NULL, 200, &m) == 0)
+        ;
+    frag_path_start(&f, svc, &peer);
+    pthread_mutex_lock(&f.rig.up.lock);
+    f.rig.up.sessions[2].mtu = 300;
+    pthread_mutex_unlock(&f.rig.up.lock);
+    ims_service_set_tx_callback(svc, frag_path_ul, &f);
+    assert(ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref) == 0);
+    end = test_now_ms() + 2000;
+    while (whole == 0 && test_now_ms() < end) {
+        static uint8_t pkt[4096];
+        const uint8_t *out;
+        size_t n = 0;
+
+        pthread_mutex_lock(&f.rig.lock);
+        if (at < f.rig.uls) {
+            n = f.rig.ul[at].len;
+            memcpy(pkt, f.rig.ul[at++].data, n);
+        }
+        pthread_mutex_unlock(&f.rig.lock);
+        if (n == 0) {
+            ms_sleep(2);
+            continue;
+        }
+        assert(n <= 300 && ipv4_is_fragment(pkt, n) && pkt[9] == IMS_IP_PROTO_ESP);
+        if (ipv4_reasm_input(r, 2, pkt, n, 1, &out, &n) == IPV4_REASM_COMPLETE) {
+            assert(peer_tx(out, n, &peer) == 0);
+            whole++;
+        }
+    }
+    assert(whole == 1 && at > 1);
+    assert(peer_wait(&peer, "MESSAGE", 1000, &m) == 0 && m.esp_set == 0);
+    assert(sms_result(svc, ref, 100) != IMS_SMS_RESULT_SEND_FAILED);
+    assert(peer_esp_plain_requests(&peer) == 0);
+    ims_service_set_tx_callback(svc, peer_tx, &peer);
+    peer.deliver = NULL;
+    up_rig_stop(&f.rig);
+    ipv4_reasm_free(r);
+    finish(svc, &esp);
+    printf("test_esp_fragmented_uplink: ok\n");
+}
+
+/* A fragmented request without IPsec: plain SIP over UDP. */
 static void test_plain_fragmented_sip(void)
 {
     static struct sip_peer peer;
@@ -7463,6 +7529,7 @@ int main(int argc, char **argv)
     RUN(test_required_plain_inbound_message_dropped_in_offered);
     RUN(test_esp_dl_decapsulated_to_engine);
     RUN(test_esp_fragmented_invite);
+    RUN(test_esp_fragmented_uplink);
     RUN(test_plain_fragmented_sip);
     RUN(test_disabled_esp_dropped_counted);
     RUN(test_disabled_never_creates_ipsec_object);

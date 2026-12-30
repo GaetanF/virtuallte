@@ -170,6 +170,10 @@ struct ue_up_ctx {
     uint64_t reasm_timer_ms;
     uint64_t frag_log_ms;       /* the last warning about fragments */
     unsigned frag_log_suppressed;
+    /* The identification of the next datagram cut on an internal session's
+     * uplink (RFC 6864 §4.3); starts at random, so that a restart does not
+     * repeat the last ones. */
+    uint16_t ul_ip_id;
 
     /* Statistics */
     uint64_t ul_packets;
@@ -285,7 +289,8 @@ int ue_up_send_uplink(struct ue_up_ctx *up,
  */
 #define UE_UP_UL_LATCHED (-2)
 
-/* psi 0: the bound internal session (the IMS PDU), if any. Returns 0 when
+/* psi 0: the bound internal session (the IMS PDU), if any. An IPv4 packet
+ * larger than the session's MTU leaves in fragments. Returns 0 when
  * the packet went to the RAN transport, UE_UP_UL_LATCHED (above), -1 when
  * it was dropped (no such session, no transport, RLS link not connected,
  * socket send failed). */
