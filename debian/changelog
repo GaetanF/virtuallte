@@ -1,3 +1,21 @@
+virtuallte (0.3.1) unstable; urgency=medium
+
+  * Upgrading from 0.3.0 needs manual steps, or the instances no longer
+    register: see /usr/share/doc/virtuallte/docs/upgrade.md.
+  * USIM: save the authentication sequence numbers on disk, refuse replayed
+    challenges, support resynchronisation. New "vlte usim" commands.
+  * SIM: [sim] mnc_length is required; [sim] op is now an OP, not an OPc.
+  * 5G: add registration updates, service request, paging, network back-off
+    timers, QoS rules, and recovery from a lost radio link.
+  * IMS: add optional IPsec, AKAv2-SHA-256 and recovery from a failed P-CSCF.
+  * IMS: reassemble and send IPv4 fragments; large INVITEs were lost.
+  * MBIM, AT: report the attach, session and registration states accurately.
+  * vlte: add data, attach and IMS commands.
+  * Reduce idle wake-ups.
+  * Depend on OpenSSL 3 and procps.
+
+ -- Gaëtan Ferez <gaetan@ferez.fr>  Wed, 30 Dec 2026 15:11:38 +0100
+
 virtuallte (0.3.0) unstable; urgency=medium
 
   * Add vlte, a command-line client for every running instance, over a
