@@ -11,9 +11,9 @@
 
 static void test_build_mo_with_sca(void)
 {
-    /* MBIM PDU: SCA = +33650764264 (len 7), then a 5-byte TPDU. */
+    /* MBIM PDU: SCA = +33600000001 (len 7), then a 5-byte TPDU. */
     static const uint8_t mbim[] = {
-        0x07, 0x91, 0x33, 0x56, 0x70, 0x46, 0x62, 0xf4,  /* [SCA-len][SCA]   */
+        0x07, 0x91, 0x33, 0x06, 0x00, 0x00, 0x00, 0xf1,  /* [SCA-len][SCA]   */
         0x11, 0x00, 0x05, 0xaa, 0xbb                      /* TPDU (5 bytes)   */
     };
     uint8_t out[64];
@@ -59,7 +59,7 @@ static void test_parse_mt(void)
     /* RP-DATA (n->ms): MTI=01, MR, OA = SCA LV (len 7), DA len 0, UD len 5. */
     static const uint8_t rp[] = {
         0x01, 0x2a,
-        0x07, 0x91, 0x33, 0x56, 0x70, 0x46, 0x62, 0xf4,  /* RP-OA LV */
+        0x07, 0x91, 0x33, 0x06, 0x00, 0x00, 0x00, 0xf1,  /* RP-OA LV */
         0x00,                                            /* RP-DA len 0 */
         0x05, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4               /* RP-UD len + TPDU */
     };
