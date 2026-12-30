@@ -1008,12 +1008,13 @@ static void skip(const char *why)
 static char *slurp(const char *path)
 {
     FILE *f = fopen(path, "r");
-    static char buf[16384];
+    static char buf[262144];
     size_t n;
 
     if (!f)
         return NULL;
     n = fread(buf, 1, sizeof(buf) - 1, f);
+    CHECK(feof(f));             /* whole: the Makefile grows */
     fclose(f);
     buf[n] = '\0';
     return buf;
