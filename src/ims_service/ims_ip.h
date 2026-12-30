@@ -18,8 +18,9 @@ struct ims_udp_packet {
 };
 
 /*
- * IPv4 on the internal IMS PDU: no options, never fragmented (DF set on
- * what is built, fragments refused on what is parsed: no reassembly).
+ * IPv4 on the internal IMS PDU: no options, whole datagrams only (DF set on
+ * what is built, fragments refused on what is parsed). Reassembly, and the
+ * fragmentation of what exceeds the MTU, are the user plane's (ue_up).
  */
 
 /* One IPv4 header (TTL 64, DF) before `payload` of protocol `proto`, into

@@ -2868,8 +2868,8 @@ int ims_service_poll_sms_result(struct ims_service *svc, uint32_t reference,
 }
 
 /* Warn about a datagram the receive path cannot carry: larger than
- * IMS_IP_PACKET_MAX, or an IPv4 fragment (no reassembly). Size and IP header
- * fields only, never payload. One line per second at most; the packets
+ * IMS_IP_PACKET_MAX, or an IPv4 fragment (the user plane reassembles them
+ * first). Size and IP header fields only, never payload. One line per second at most; the packets
  * dropped in between are counted in the next line. */
 static void ims_rx_drop_warn(struct ims_service *svc, const uint8_t *packet,
                              size_t packet_len, const char *why)
@@ -2917,8 +2917,9 @@ int ims_service_receive_ip(struct ims_service *svc, int psi,
         ims_rx_drop_warn(svc, packet, packet_len, "oversize");
         return -1;
     }
-    /* No IPv4 reassembly: a fragment of a UDP datagram is not a SIP
-     * message (a fragment of an ESP packet is refused by its parse below). */
+    /* The user plane reassembles (ue_up), so a fragment is not expected
+     * here; one of a UDP datagram is not a SIP message (one of an ESP
+     * packet is refused by its parse below). */
     if (packet_len >= 20 && (packet[0] >> 4) == 4 && packet[9] == 17 &&
         ((packet[6] & 0x3f) | packet[7]) != 0) {
         ims_rx_drop_warn(svc, packet, packet_len, "fragmented");
