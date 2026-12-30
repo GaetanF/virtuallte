@@ -1958,7 +1958,12 @@ static void test_esp_fragmented_uplink(void)
     }
     assert(whole == 1 && at > 1);
     assert(peer_wait(&peer, "MESSAGE", 1000, &m) == 0 && m.esp_set == 0);
-    assert(sms_result(svc, ref, 100) != IMS_SMS_RESULT_SEND_FAILED);
+    /* The peer's 200 is taken: no retransmission (T1 50 ms), no failure. */
+    ms_sleep(600);
+    pthread_mutex_lock(&f.rig.lock);
+    assert(f.rig.uls == at);
+    pthread_mutex_unlock(&f.rig.lock);
+    assert(sms_result(svc, ref, 10) != IMS_SMS_RESULT_SEND_FAILED);
     assert(peer_esp_plain_requests(&peer) == 0);
     ims_service_set_tx_callback(svc, peer_tx, &peer);
     peer.deliver = NULL;
@@ -1974,9 +1979,12 @@ static void test_plain_fragmented_sip(void)
     static struct sip_peer peer;
     static struct frag_path f;
     static char req[LAB_SIP + 1];
-    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_DISABLED, k_accept, 2);
+    struct ims_service *svc;
     struct peer_msg m;
 
+    g_voice = true;
+    svc = make(&peer, NULL, UE_IMS_IPSEC_DISABLED, k_accept, 2);
+    g_voice = false;
     peer_activate(&peer);
     assert(wait_until(is_registered, svc, 3000) == 0);
     frag_path_start(&f, svc, &peer);
@@ -1985,7 +1993,7 @@ static void test_plain_fragmented_sip(void)
         big_request(req, LAB_SIP, k ? "INVITE" : "MESSAGE", 10 + k);
         peer_inject(&peer, req);
         assert(f.cut == k + 1);
-        assert(peer_wait(&peer, k ? "SIP/2.0 " : "SIP/2.0 200", 2000, &m) == 0);
+        assert(peer_wait(&peer, k ? "SIP/2.0 180" : "SIP/2.0 200", 2000, &m) == 0);
     }
     up_rig_stop(&f.rig);
     peer.deliver = NULL;

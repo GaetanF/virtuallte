@@ -381,7 +381,7 @@ int ue_up_send_internal_uplink(struct ue_up_ctx *up,
         if (rc == -EINVAL)
             LOG_WRN(UP, "internal UL drop %zu bytes psi=%d: over the MTU (%u) and "
                     "cannot be fragmented", len, psi, mtu);
-        else
+        else if (rc == 0)
             LOG_DBG(UP, "IPv4 datagram of %zu bytes sent in fragments psi=%d "
                     "(MTU %u, ip id 0x%04x)", len, psi, mtu, ip_id);
     } else {
@@ -453,6 +453,13 @@ static int reassemble_locked(struct ue_up_ctx *up, int psi, const uint8_t *pkt,
             *armed = true;
         }
     }
+    /* Fragments of two datagrams under one identification, with no overlap:
+     * only the transport's checksum tells (ESP has its ICV). */
+    if (rc == IPV4_REASM_COMPLETE && !ipv4_udp_checksum_ok(*out, *out_len)) {
+        ipv4_reasm_release(up->reasm);
+        frag_warn_locked(up, now, psi, "UDP checksum of the whole datagram", pkt, len);
+        return -1;
+    }
     if (rc == IPV4_REASM_COMPLETE) {
         LOG_DBG(UP, "IPv4 datagram reassembled psi=%d: %zu bytes, ip id 0x%04x, "
                 "proto %u", psi, *out_len, (unsigned)(pkt[4] << 8 | pkt[5]),
@@ -515,26 +522,15 @@ int ue_up_process_downlink(struct ue_up_ctx *up)
         return -1;
 
     /*
-     * Drain whenever the RAN transport is connected and at least one session is
-     * bound — host OR internal. up->state/has_session track only the host
-     * session, so gating on them would starve an internal-only session (e.g. the
-     * IMS PDU session) of its downlink SIP/SMS packets. Per-PSI routing below
-     * dispatches host vs internal correctly.
+     * Drained at every pass of the RLS thread, whatever is bound and
+     * whatever the link's state: a packet waits for no later session.
+     * Routing below drops, and counts, those of no session.
      */
     pthread_mutex_lock(&up->lock);
     transport = up->transport;
-    {
-        bool any_session = up->has_session;
-        for (int i = 1; i <= 15 && !any_session; i++)
-            if (up->sessions[i].used)
-                any_session = true;
-        if (!transport || !any_session ||
-            !ue_ran_transport_is_connected(transport)) {
-            pthread_mutex_unlock(&up->lock);
-            return transport ? 0 : -1;
-        }
-    }
     pthread_mutex_unlock(&up->lock);
+    if (!transport)
+        return -1;
 
     /*
      * Drain all pending downlink data PDUs from RAN transport.

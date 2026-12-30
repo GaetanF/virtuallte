@@ -97,6 +97,33 @@ void ipv4_reasm_free(struct ipv4_reasm *r)
     free(r);
 }
 
+bool ipv4_udp_checksum_ok(const uint8_t *pkt, size_t len)
+{
+    size_t ihl = (size_t)(pkt[0] & 0x0f) * 4, n;
+    const uint8_t *udp = pkt + ihl;
+    uint32_t sum = 17;
+
+    if (pkt[9] != 17)
+        return true;
+    if (len < ihl + 8)
+        return false;
+    n = rd16(udp + 4);
+    if (n < 8 || n > len - ihl)
+        return false;
+    if (rd16(udp + 6) == 0)
+        return true;
+    for (size_t i = 12; i < 20; i += 2)
+        sum += rd16(pkt + i);
+    sum += (uint32_t)n;
+    for (size_t i = 0; i + 1 < n; i += 2)
+        sum += rd16(udp + i);
+    if (n % 2)
+        sum += (uint32_t)udp[n - 1] << 8;
+    while (sum >> 16)
+        sum = (sum & 0xffffu) + (sum >> 16);
+    return sum == 0xffffu;
+}
+
 void ipv4_reasm_release(struct ipv4_reasm *r)
 {
     free(r->done);

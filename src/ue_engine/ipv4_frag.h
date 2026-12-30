@@ -7,7 +7,7 @@
  * (ue_up's internal sessions). What the host's session carries is the
  * host's to reassemble and never comes here.
  *
- * It knows IPv4 only: not the transport protocol, a port, ESP or a DNN. A
+ * Reassembly knows IPv4 only: no transport protocol, port, ESP or DNN. A
  * datagram comes out whole or not at all, so ESP is processed after
  * reassembly and before fragmentation (RFC 4303 §3.4.1, §3.3.4).
  *
@@ -88,6 +88,10 @@ enum ipv4_reasm_result ipv4_reasm_input(struct ipv4_reasm *r, int psi,
                                         const uint8_t *pkt, size_t len,
                                         uint64_t now_ms, const uint8_t **out,
                                         size_t *out_len);
+
+/* False for a whole IPv4 datagram of UDP whose checksum is wrong (RFC 1122
+ * §4.1.3.4); true for a right one, none (0), or another protocol. */
+bool ipv4_udp_checksum_ok(const uint8_t *pkt, size_t len);
 
 /* The datagram ipv4_reasm_input gave is used: its buffer is freed. */
 void ipv4_reasm_release(struct ipv4_reasm *r);

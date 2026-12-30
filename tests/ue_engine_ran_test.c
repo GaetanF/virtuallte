@@ -20118,6 +20118,11 @@ static bool paging_dl_reached(struct engine_rig *r)
     return paging_dl_target->n >= 1;
 }
 
+static bool frag_held(struct engine_rig *r)
+{
+    return ue_up_next_deadline(&r->e.ctx.up) != UINT64_MAX;
+}
+
 /*
  * IDLE, REGISTERED, the host session and the IMS one up: the paging brings
  * one RRCSetupRequest, mt-Access (Table 4.5.6.1), and a SERVICE REQUEST of
@@ -20176,6 +20181,30 @@ static void test_paging_triggers_mt_sr(void)
     assert(rig_pump(&r, 3000, paging_dl_reached));
     assert(up_released(&r.e.ctx.up, ims));
     cnt.n = 0;
+
+    /* An IPv4 fragment held on the IMS session is a deadline of the engine,
+     * which its tick clears. */
+    {
+        uint8_t frag[28] = { 0x45, 0, 0, 28, 0, 7, 0x20, 0, 64, 17 };
+        uint64_t at, sum = 0;
+
+        memcpy(frag + 12, r.e.ctx.up.sessions[ims].ipv4_addr, 4);
+        memcpy(frag + 16, r.e.ctx.up.sessions[ims].ipv4_addr, 4);
+        for (int i = 0; i < 20; i += 2)
+            sum += (uint64_t)(frag[i] << 8 | frag[i + 1]);
+        sum = (sum & 0xffff) + (sum >> 16);
+        sum = ~((sum & 0xffff) + (sum >> 16));
+        frag[10] = (uint8_t)(sum >> 8);
+        frag[11] = (uint8_t)sum;
+        assert(ue_up_next_deadline(&r.e.ctx.up) == UINT64_MAX);
+        rig_send_dl_data(&r, ims, frag, sizeof(frag));
+        assert(rig_pump(&r, 3000, frag_held));
+        at = ue_up_next_deadline(&r.e.ctx.up);
+        assert(ue_engine_next_deadline(&r.e) == at);
+        if (at > rig_now(&r))
+            rig_advance(&r, at - rig_now(&r));
+        assert(ue_up_next_deadline(&r.e.ctx.up) == UINT64_MAX && cnt.n == 0);
+    }
 
     req0 = r.setup_requests;
     setups_wanted = r.setup_completes + 1;

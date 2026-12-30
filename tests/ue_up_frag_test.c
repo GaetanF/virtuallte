@@ -247,6 +247,55 @@ static void test_session_lifecycle(void)
     printf("test_session_lifecycle: ok\n");
 }
 
+/* The internal session alone: fragments that come while nothing is bound
+ * are not kept for the next session. */
+static void test_unbound_gap(void)
+{
+    uint8_t pkt[2376];
+    unsigned seen = 0;
+    uint64_t drops, end = mono_now_ms() + 2000;
+
+    setup();
+    ue_up_unbind_session(&g_rig.up);
+    datagram(pkt, sizeof(pkt), UE_IMS, 2376, 1);
+    expect(&g_rig, &g_int, &seen, 0);
+    ue_up_unbind_session_psi(&g_rig.up, PSI_IMS);
+    drops = up_drops(&g_rig);
+    send_frag(&g_rig, PSI_IMS, pkt, 7, 0, 1736);
+    while (up_drops(&g_rig) == drops && mono_now_ms() < end)
+        usleep(1000);
+    assert(up_drops(&g_rig) == drops + 1);
+    bind_session(PSI_IMS, UE_IMS, false);
+    send_frag(&g_rig, PSI_IMS, pkt, 7, 1736, 620);
+    expect(&g_rig, &g_int, &seen, 0);
+    up_rig_stop(&g_rig);
+    printf("test_unbound_gap: ok\n");
+}
+
+/* The head of one datagram and the tail of another under one
+ * identification: no overlap, the UDP checksum refuses it. */
+static void test_spliced_udp(void)
+{
+    uint8_t a[2376], b[2376];
+    unsigned seen = 0;
+
+    setup();
+    datagram(a, sizeof(a), UE_IMS, 2376, 1);
+    datagram(b, sizeof(b), UE_IMS, 2376, 2);
+    b[2000] ^= 0x55;
+    send_frag(&g_rig, PSI_IMS, b, 7, 1736, 620);
+    send_frag(&g_rig, PSI_IMS, a, 7, 0, 1736);
+    expect(&g_rig, &g_int, &seen, 0);
+    assert(up_drops(&g_rig) == 1);
+    /* No checksum (0) is none to check. */
+    a[26] = a[27] = 0;
+    send_frag(&g_rig, PSI_IMS, a, 8, 0, 1736);
+    send_frag(&g_rig, PSI_IMS, a, 8, 1736, 620);
+    expect(&g_rig, &g_int, &seen, 1);
+    up_rig_stop(&g_rig);
+    printf("test_spliced_udp: ok\n");
+}
+
 /* Two instances, the same session, address and identification. */
 static void test_instances(void)
 {
@@ -478,6 +527,8 @@ int main(void)
     test_lab_two_fragments();
     test_host_untouched();
     test_session_lifecycle();
+    test_unbound_gap();
+    test_spliced_udp();
     test_instances();
     test_deadline_and_wakes();
     test_bad_burst();
