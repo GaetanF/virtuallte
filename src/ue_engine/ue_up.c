@@ -13,12 +13,17 @@
  */
 
 #include "ue_up.h"
+#include "ipv4_frag.h"
 #include "ue_ran_transport.h"
 
 #include <stdint.h>
 #include <string.h>
 
 #include "../common/log.h"
+#include "../runtime/ue_timers.h"
+
+/* One warning about the fragments per second at most. */
+#define UP_FRAG_LOG_MS 1000u
 
 void ue_up_init(struct ue_up_ctx *up)
 {
@@ -72,6 +77,17 @@ void ue_up_set_internal_downlink_callback(struct ue_up_ctx *up,
     pthread_mutex_unlock(&up->lock);
 }
 
+/* up->lock held: session psi ends, or starts. Nothing left to time out: the
+ * engine is not to wake up for it. */
+static void reasm_flush_locked(struct ue_up_ctx *up, int psi)
+{
+    if (!up->reasm)
+        return;
+    ipv4_reasm_flush(up->reasm, psi);
+    if (ipv4_reasm_next_deadline(up->reasm) == UINT64_MAX)
+        up->reasm_timer_ms = 0;
+}
+
 int ue_up_bind_session(struct ue_up_ctx *up,
                        int psi,
                        const char *dnn,
@@ -94,6 +110,7 @@ int ue_up_bind_session_ex(struct ue_up_ctx *up,
         return -1;
 
     pthread_mutex_lock(&up->lock);
+    reasm_flush_locked(up, psi);
     s = &up->sessions[psi];
     memset(s, 0, sizeof(*s));
     s->used = true;
@@ -214,6 +231,7 @@ void ue_up_unbind_session_psi(struct ue_up_ctx *up, int psi)
     LOG_INF(UP, "unbind session psi=%d", psi);
     pthread_mutex_lock(&up->lock);
     latch_clear_locked(up, (uint16_t)(1u << psi));
+    reasm_flush_locked(up, psi);
     memset(&up->sessions[psi], 0, sizeof(up->sessions[psi]));
     if (up->internal_psi == psi)
         up->internal_psi = 0;
@@ -332,6 +350,113 @@ int ue_up_send_internal_uplink(struct ue_up_ctx *up,
                                                            ip_packet, len), len);
 }
 
+/* up->lock held: a warning, one per UP_FRAG_LOG_MS at most; the next one
+ * counts those left out. pkt: the fragment refused, NULL for a timeout. */
+static void frag_warn_locked(struct ue_up_ctx *up, uint64_t now, int psi,
+                             const char *what, const uint8_t *pkt, size_t len)
+{
+    if (up->frag_log_ms != 0 && now - up->frag_log_ms < UP_FRAG_LOG_MS) {
+        up->frag_log_suppressed++;
+        return;
+    }
+    up->frag_log_ms = now ? now : 1;
+    if (pkt)
+        LOG_WRN(UP, "IPv4 fragment dropped psi=%d: %s (%zu bytes, ip id 0x%04x, "
+                "%soffset %u, proto %u); %u similar since the last warning",
+                psi, what, len, (unsigned)(pkt[4] << 8 | pkt[5]),
+                (pkt[6] & 0x20) ? "MF, " : "",
+                (unsigned)((pkt[6] & 0x1f) << 8 | pkt[7]) * 8, (unsigned)pkt[9],
+                up->frag_log_suppressed);
+    else
+        LOG_WRN(UP, "IPv4 reassembly: incomplete datagram(s) discarded: %s; %u "
+                "similar since the last warning", what, up->frag_log_suppressed);
+    up->frag_log_suppressed = 0;
+}
+
+/*
+ * up->lock held: a fragment received on internal session psi. 1 with the
+ * datagram in *out (valid until the next fragment) when it completes it, 0
+ * when it is held, -1 when it is dropped. *armed: the engine has a new
+ * deadline and is to be woken.
+ */
+static int reassemble_locked(struct ue_up_ctx *up, int psi, const uint8_t *pkt,
+                             size_t len, const uint8_t **out, size_t *out_len,
+                             bool *armed)
+{
+    static const uint8_t none[4];
+    const struct ue_up_session *s = &up->sessions[psi];
+    struct ipv4_reasm_stats before, after;
+    uint64_t now = ue_timers_now_ms();
+    enum ipv4_reasm_result rc;
+
+    /* Only what is addressed to the session takes a place in the table. */
+    if (memcmp(s->ipv4_addr, none, 4) != 0 && memcmp(pkt + 16, s->ipv4_addr, 4) != 0) {
+        frag_warn_locked(up, now, psi, "not for the session's address", pkt, len);
+        return -1;
+    }
+    if (!up->reasm && !(up->reasm = ipv4_reasm_new())) {
+        frag_warn_locked(up, now, psi, "out of memory", pkt, len);
+        return -1;
+    }
+    ipv4_reasm_get_stats(up->reasm, &before);
+    rc = ipv4_reasm_input(up->reasm, psi, pkt, len, now, out, out_len);
+    ipv4_reasm_get_stats(up->reasm, &after);
+    if (after.expired != before.expired)
+        frag_warn_locked(up, now, psi, "timeout", NULL, 0);
+    if (after.evicted != before.evicted)
+        frag_warn_locked(up, now, psi, "too many at once, the oldest goes", NULL, 0);
+    if (up->reasm_timer_ms == 0) {
+        uint64_t d = ipv4_reasm_next_deadline(up->reasm);
+
+        if (d != UINT64_MAX) {
+            up->reasm_timer_ms = d;
+            *armed = true;
+        }
+    }
+    if (rc == IPV4_REASM_COMPLETE) {
+        LOG_DBG(UP, "IPv4 datagram reassembled psi=%d: %zu bytes, ip id 0x%04x, "
+                "proto %u", psi, *out_len, (unsigned)(pkt[4] << 8 | pkt[5]),
+                (unsigned)pkt[9]);
+        return 1;
+    }
+    if (rc == IPV4_REASM_HELD) {
+        LOG_TRC(UP, "IPv4 fragment held psi=%d %zu bytes", psi, len);
+        return 0;
+    }
+    frag_warn_locked(up, now, psi, ipv4_reasm_result_name(rc), pkt, len);
+    return -1;
+}
+
+/*
+ * up->lock held: a packet for internal session psi, to its callback, which
+ * is given whole datagrams only. Packets delivered: 0 or 1.
+ */
+static int deliver_internal_locked(struct ue_up_ctx *up, int psi, const uint8_t *pkt,
+                                   size_t len, bool *armed)
+{
+    bool fragment = ipv4_is_fragment(pkt, len);
+    int delivered;
+
+    if (fragment) {
+        const uint8_t *whole;
+        size_t whole_len;
+        int rc = reassemble_locked(up, psi, pkt, len, &whole, &whole_len, armed);
+
+        if (rc <= 0) {
+            up->dl_drops += rc < 0;
+            return 0;
+        }
+        pkt = whole;
+        len = whole_len;
+    }
+    delivered = up->internal_dl_callback(psi, pkt, len,
+                                         up->internal_dl_callback_data) == 0;
+    up->dl_drops += !delivered;
+    if (fragment)
+        ipv4_reasm_release(up->reasm);
+    return delivered;
+}
+
 /*
  * RLS thread (on_data_rx): route the queued downlink. Each packet is routed
  * and delivered under up->lock, so a callback replaced or removed by
@@ -407,10 +532,15 @@ int ue_up_process_downlink(struct ue_up_ctx *up)
         }
         if (psi != up->host_psi) {
             if (psi >= 1 && psi <= 15 && up->sessions[psi].used &&
-                !up->sessions[psi].host_visible && up->internal_dl_callback &&
-                up->internal_dl_callback(psi, pkt_buf, (size_t)pkt_len,
-                                         up->internal_dl_callback_data) == 0) {
-                delivered++;
+                !up->sessions[psi].host_visible && up->internal_dl_callback) {
+                bool armed = false;
+
+                delivered += deliver_internal_locked(up, psi, pkt_buf,
+                                                     (size_t)pkt_len, &armed);
+                if (armed) {
+                    wake = up->wake;
+                    wake_arg = up->wake_arg;
+                }
             } else {
                 up->dl_drops++;
             }
@@ -433,10 +563,19 @@ int ue_up_process_downlink(struct ue_up_ctx *up)
 
 int ue_up_tick(struct ue_up_ctx *up, uint64_t now_ms)
 {
-    (void)now_ms;
-
     if (!up)
         return -1;
+
+    pthread_mutex_lock(&up->lock);
+    if (up->reasm_timer_ms != 0 && now_ms >= up->reasm_timer_ms) {
+        uint64_t next;
+
+        if (ipv4_reasm_expire(up->reasm, now_ms) > 0)
+            frag_warn_locked(up, now_ms, 0, "timeout", NULL, 0);
+        next = ipv4_reasm_next_deadline(up->reasm);
+        up->reasm_timer_ms = next != UINT64_MAX ? next : 0;
+    }
+    pthread_mutex_unlock(&up->lock);
 
     /* State transitions based on transport availability. The state and
      * idle_suspended are also written by the RLS thread (the first downlink
@@ -520,6 +659,18 @@ uint16_t ue_up_session_psis(const struct ue_up_ctx *up)
 static pthread_mutex_t *up_lock_of(const struct ue_up_ctx *up)
 {
     return (pthread_mutex_t *)(uintptr_t)&up->lock;
+}
+
+uint64_t ue_up_next_deadline(const struct ue_up_ctx *up)
+{
+    uint64_t at;
+
+    if (!up)
+        return UINT64_MAX;
+    pthread_mutex_lock(up_lock_of(up));
+    at = up->reasm_timer_ms;
+    pthread_mutex_unlock(up_lock_of(up));
+    return at ? at : UINT64_MAX;
 }
 
 bool ue_up_user_plane_set_up(const struct ue_up_ctx *up)
@@ -695,6 +846,7 @@ void ue_up_deinit(struct ue_up_ctx *up)
     if (!up)
         return;
     ue_up_unbind_session(up);
+    ipv4_reasm_free(up->reasm);
     pthread_mutex_destroy(&up->lock);
     memset(up, 0, sizeof(*up));
 }

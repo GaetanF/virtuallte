@@ -33,6 +33,7 @@
 #include "sip_test_peer.h"
 #include "ims_usim_fake.h"
 #include "aka_test_vectors.h"
+#include "ue_up_rig.h"
 
 #include "../src/common/log.h"
 #include "../src/ims_service/ims_ip.h"
@@ -275,6 +276,7 @@ static struct seam install(struct ims_service *svc, struct sip_peer *peer, unsig
 /* [pcap] inner_path of the next make(), "" none. */
 static char g_inner_path[256];
 static char g_main_path[256];      /* [pcap] path (enabled when set) */
+static bool g_voice;               /* [voice] enabled of the next make() */
 
 static struct ims_service *make(struct sip_peer *peer, struct esp_peer *esp,
                                 enum ue_ims_ipsec_mode ipsec, const struct peer_rule *rules,
@@ -287,6 +289,7 @@ static struct ims_service *make(struct sip_peer *peer, struct esp_peer *esp,
     ims_reg_test_set_backoff(1000, 60000);
     assert(ue_instance_config_set_defaults(&cfg) == 0);
     cfg.ims.ipsec = ipsec;
+    cfg.voice.enabled = g_voice;
     snprintf(cfg.pcap.inner_path, sizeof(cfg.pcap.inner_path), "%s", g_inner_path);
     if (g_main_path[0]) {
         cfg.pcap.enabled = true;
@@ -1714,6 +1717,214 @@ static void test_esp_dl_decapsulated_to_engine(void)
     assert(peer_esp_plain_requests(&peer) == 0);
     finish(svc, &esp);
     printf("test_esp_dl_decapsulated_to_engine: ok\n");
+}
+
+/* ------------------------------------------------------------------------ */
+/* fragmented on the way, through the RLS transport and the user plane       */
+/* ------------------------------------------------------------------------ */
+
+/* The peer's datagrams reach the service through a fake gNB, RLS and ue_up,
+ * cut in fragments of at most first bytes of payload when larger. */
+struct frag_path {
+    struct up_rig rig;
+    struct ims_service *svc;
+    size_t first;
+    bool last_first;
+    uint16_t id;
+    unsigned cut;                       /* datagrams sent in fragments */
+    uint8_t last[4096];                 /* the last of them, whole */
+    size_t last_len;
+};
+
+static int frag_path_dl(int psi, const uint8_t *data, size_t len, void *ud)
+{
+    return ims_service_receive_ip(((struct frag_path *)ud)->svc, psi, data, len);
+}
+
+static void frag_path_send(struct frag_path *f, const uint8_t *pkt, size_t len)
+{
+    static _Thread_local uint8_t frag[4096];
+    size_t pay = len - 20, k = (pay + f->first - 1) / f->first;
+    uint16_t id = f->id++;
+
+    for (size_t i = 0; i < k; i++) {
+        size_t off = (f->last_first ? k - 1 - i : i) * f->first;
+        size_t n = pay - off < f->first ? pay - off : f->first;
+
+        up_rig_dl(&f->rig, 2, frag, up_rig_frag(pkt, id, off, n, frag));
+    }
+}
+
+static void frag_path_deliver(void *ud, const uint8_t *pkt, size_t len)
+{
+    struct frag_path *f = ud;
+
+    if (len - 20 <= f->first) {
+        up_rig_dl(&f->rig, 2, pkt, len);
+        return;
+    }
+    assert(len <= sizeof(f->last));
+    memcpy(f->last, pkt, len);
+    f->last_len = len;
+    f->cut++;
+    frag_path_send(f, pkt, len);
+}
+
+static void frag_path_start(struct frag_path *f, struct ims_service *svc,
+                            struct sip_peer *peer)
+{
+    struct ue_engine_runtime_ip ip = { .mtu = 1500 };
+
+    f->svc = svc;
+    f->first = 1736;
+    f->last_first = false;
+    f->id = 0x1c46;
+    f->cut = 0;
+    up_rig_start(&f->rig);
+    memcpy(ip.ipv4_addr, peer->ue_ip, 4);
+    ue_up_set_internal_downlink_callback(&f->rig.up, frag_path_dl, f);
+    assert(ue_up_bind_session_ex(&f->rig.up, 2, "ims", "ipv4", &ip, false) == 0);
+    peer->deliver_ud = f;
+    peer->deliver = frag_path_deliver;
+}
+
+/* A request of exactly len bytes, padded by a header; k makes its
+ * transaction, dialog and Call-ID its own. */
+static void big_request(char *out, size_t len, const char *method, unsigned k)
+{
+    bool invite = !strcmp(method, "INVITE");
+    static const char sdp[] =
+        "v=0\r\no=- 1 1 IN IP4 10.45.0.1\r\ns=-\r\nc=IN IP4 10.45.0.1\r\nt=0 0\r\n"
+        "m=audio 49170 RTP/AVP 8 0 101\r\na=rtpmap:101 telephone-event/8000\r\n";
+    const char *body = invite ? sdp : "hi";
+    int n = snprintf(out, len + 1,
+        "%s sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKbig%u\r\n"
+        "From: <sip:+33600000002@ims.test>;tag=big%u\r\n"
+        "To: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>\r\n"
+        "Contact: <sip:+33600000002@10.45.0.1:5060>\r\n"
+        "Call-ID: big-%u\r\nCSeq: 1 %s\r\nMax-Forwards: 70\r\n"
+        "Content-Type: %s\r\nContent-Length: %zu\r\nX-Pad: ",
+        method, k, k, k, method, invite ? "application/sdp" : "text/plain", strlen(body));
+    size_t end = strlen(body) + 4;
+
+    assert(n > 0 && (size_t)n + end < len);
+    memset(out + n, 'p', len - (size_t)n - end);
+    snprintf(out + len - end, end + 1, "\r\n\r\n%s", body);
+}
+
+/* 2314 bytes of SIP: a 2376-byte ESP packet (AES-GCM), the lab's. */
+#define LAB_SIP 2314u
+
+/*
+ * NR6: an INVITE whose ESP packet, 2376 bytes, comes in fragments of 1756
+ * and 640 bytes rings; reassembled before ESP is opened (RFC 4303
+ * §3.4.1). ESP's checks see the datagram as sent whole: a changed octet
+ * fails the ICV, a replay under a new IP identification is refused, half a
+ * packet is nothing.
+ */
+static void test_esp_fragmented_invite(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static struct frag_path f;
+    static char req[LAB_SIP + 1];
+    struct ims_service *svc;
+    struct ims_service_ipsec_info a;
+    struct peer_msg m;
+
+    g_voice = true;
+    svc = start_on_set(&peer, &esp, k_accept, 2);
+    g_voice = false;
+    frag_path_start(&f, svc, &peer);
+    while (peer_wait(&peer, NULL, 200, &m) == 0)
+        ;
+    a = ipinfo(svc);
+    big_request(req, LAB_SIP, "INVITE", 1);
+    peer_inject(&peer, req);
+    assert(f.cut == 1 && f.last_len == 2376);
+    assert(peer_wait(&peer, "SIP/2.0 180", 2000, &m) == 0 && m.esp_set == 0);
+    WAIT_INFO(svc, i.rx_esp_opened == a.rx_esp_opened + 1);
+
+    /* The last fragment first, then several fragments. */
+    f.last_first = true;
+    big_request(req, LAB_SIP, "MESSAGE", 2);
+    peer_inject(&peer, req);
+    assert(peer_wait(&peer, "SIP/2.0 200", 2000, &m) == 0 && m.esp_set == 0);
+    f.first = 504;
+    big_request(req, LAB_SIP, "MESSAGE", 3);
+    peer_inject(&peer, req);
+    assert(peer_wait(&peer, "SIP/2.0 200", 2000, &m) == 0 && f.cut == 3);
+    WAIT_INFO(svc, i.rx_esp_opened == a.rx_esp_opened + 3);
+    assert(ipinfo(svc).rx_esp_dropped == a.rx_esp_dropped);
+
+    /* The same ESP packet again, reassembled again: a replay. */
+    a = ipinfo(svc);
+    frag_path_send(&f, f.last, f.last_len);
+    WAIT_INFO(svc, i.status.totals.replay == a.status.totals.replay + 1);
+    assert(ipinfo(svc).status.totals.replay == a.status.totals.replay + 1);
+    assert(ipinfo(svc).rx_esp_opened == a.rx_esp_opened);
+
+    /* One octet changed on the way: the ICV. */
+    a = ipinfo(svc);
+    pthread_mutex_lock(&peer.lock);
+    peer.corrupt_next_esp = true;
+    pthread_mutex_unlock(&peer.lock);
+    big_request(req, LAB_SIP, "MESSAGE", 4);
+    peer_inject(&peer, req);
+    WAIT_INFO(svc, i.status.totals.icv_fail == a.status.totals.icv_fail + 1);
+    assert(ipinfo(svc).status.totals.icv_fail == a.status.totals.icv_fail + 1);
+    assert(ipinfo(svc).rx_esp_opened == a.rx_esp_opened);
+
+    /* A part missing: ESP never sees it, the registration stays. */
+    a = ipinfo(svc);
+    {
+        uint8_t frag[4096];
+
+        up_rig_dl(&f.rig, 2, frag, up_rig_frag(f.last, 0x7777, 0, 1736, frag));
+    }
+    assert(peer_wait(&peer, "SIP/2.0 200", 300, &m) != 0);
+    assert(ipinfo(svc).rx_esp_opened == a.rx_esp_opened &&
+           ipinfo(svc).rx_esp_dropped == a.rx_esp_dropped);
+    assert(ims_service_registered(svc));
+    assert(peer_esp_plain_requests(&peer) == 0);
+
+    /* In plaintext, fragmented: reassembled, and refused as when whole. */
+    peer_esp(&peer, NULL);
+    big_request(req, LAB_SIP, "MESSAGE", 5);
+    peer_inject(&peer, req);
+    peer_esp(&peer, &esp);
+    WAIT_INFO(svc, i.rx_refused_unprotected == a.rx_refused_unprotected + 1);
+    assert(ipinfo(svc).rx_refused_unprotected == a.rx_refused_unprotected + 1);
+    up_rig_stop(&f.rig);
+    peer.deliver = NULL;
+    finish(svc, &esp);
+    printf("test_esp_fragmented_invite: ok\n");
+}
+
+/* The same without IPsec: plain SIP over UDP. */
+static void test_plain_fragmented_sip(void)
+{
+    static struct sip_peer peer;
+    static struct frag_path f;
+    static char req[LAB_SIP + 1];
+    struct ims_service *svc = make(&peer, NULL, UE_IMS_IPSEC_DISABLED, k_accept, 2);
+    struct peer_msg m;
+
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    frag_path_start(&f, svc, &peer);
+    for (unsigned k = 0; k < 2; k++) {
+        f.last_first = k;
+        big_request(req, LAB_SIP, k ? "INVITE" : "MESSAGE", 10 + k);
+        peer_inject(&peer, req);
+        assert(f.cut == k + 1);
+        assert(peer_wait(&peer, k ? "SIP/2.0 " : "SIP/2.0 200", 2000, &m) == 0);
+    }
+    up_rig_stop(&f.rig);
+    peer.deliver = NULL;
+    finish(svc, NULL);
+    printf("test_plain_fragmented_sip: ok\n");
 }
 
 /* With ipsec = disabled an ESP packet is dropped and counted; nothing of
@@ -7251,6 +7462,8 @@ int main(int argc, char **argv)
     RUN(test_required_plain_bye_refused_in_none);
     RUN(test_required_plain_inbound_message_dropped_in_offered);
     RUN(test_esp_dl_decapsulated_to_engine);
+    RUN(test_esp_fragmented_invite);
+    RUN(test_plain_fragmented_sip);
     RUN(test_disabled_esp_dropped_counted);
     RUN(test_disabled_never_creates_ipsec_object);
     RUN(test_esp_unknown_spi_dropped);

@@ -36,6 +36,7 @@
  * Forward declarations - ue_up needs pointers to transport for send/recv.
  */
 struct ue_ran_transport_ctx;
+struct ipv4_reasm;
 
 /*
  * User plane data path state.
@@ -154,6 +155,21 @@ struct ue_up_ctx {
 
     ue_up_internal_downlink_cb internal_dl_callback;
     void *internal_dl_callback_data;
+
+    /*
+     * The IPv4 fragments received on the internal sessions, whose IP
+     * endpoint is the UE: their callback is given whole datagrams only. The
+     * host reassembles its own session's. Allocated by the first fragment,
+     * NULL until then; what a session holds is dropped when it is bound or
+     * unbound, so that no fragment outlives its session.
+     */
+    struct ipv4_reasm *reasm;
+    /* When the engine is to discard the incomplete ones, 0: not asked. The
+     * RLS thread sets it, and wakes the engine, only when it is 0: at most
+     * one wake-up per reassembly timeout, whatever is received. */
+    uint64_t reasm_timer_ms;
+    uint64_t frag_log_ms;       /* the last warning about fragments */
+    unsigned frag_log_suppressed;
 
     /* Statistics */
     uint64_t ul_packets;
@@ -291,9 +307,12 @@ int ue_up_send_internal_uplink(struct ue_up_ctx *up,
 int ue_up_process_downlink(struct ue_up_ctx *up);
 
 /*
- * Periodic tick: check transport state, process pending downlink data.
+ * Periodic tick: check transport state, discard the IPv4 reassemblies past
+ * their timeout.
  */
 int ue_up_tick(struct ue_up_ctx *up, uint64_t now_ms);
+/* When ue_up_tick has a reassembly to discard; UINT64_MAX: never. */
+uint64_t ue_up_next_deadline(const struct ue_up_ctx *up);
 
 /*
  * Suspend/resume data path (e.g. when RAN transport is lost/recovered).
@@ -345,8 +364,10 @@ void ue_up_abandon_dl_resume(struct ue_up_ctx *up);
 
 /*
  * The engine's wake-up for the latch (state_bridge: the engine worker's).
- * Called from the data paths' threads, only on the latch's rise, with no
- * lock of the user plane held; it must be safe from any thread.
+ * Called from the data paths' threads, only on the latch's rise, when a
+ * downlink PDU sets a session up again, or when a first IPv4 fragment sets
+ * a deadline (ue_up_next_deadline), with no lock of the user plane held; it
+ * must be safe from any thread.
  */
 void ue_up_set_wake(struct ue_up_ctx *up, void (*wake)(void *), void *arg);
 

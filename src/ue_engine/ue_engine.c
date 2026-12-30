@@ -7364,6 +7364,9 @@ uint64_t ue_engine_next_deadline(const struct ue_engine *engine)
     /* 5e: the no-downlink warning. */
     if (engine_no_dl_warn_pending(ctx))
         next = min_u64(next, engine_no_dl_warn_at(ctx));
+
+    /* 6: the IPv4 reassemblies of the user plane, while any. */
+    next = min_u64(next, ue_up_next_deadline(&ctx->up));
     return next;
 }
 

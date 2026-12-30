@@ -77,6 +77,7 @@ TESTS += fake_core_suci_test fake_core_nas_auth_test
 TESTS += ue_usim_sqn_test usim_state_bridge_test
 TESTS += ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_flow_test
 TESTS += esp_test_peer_test ims_service_ipsec_test ims_ipsec_enable_test
+TESTS += ipv4_frag_test ue_up_frag_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -507,6 +508,15 @@ tests/apn_context_test: tests/apn_context_test.c src/apn_context/apn_context.c s
 tests/ue_ran_transport_test: tests/ue_ran_transport_test.c tests/loopback_gnb.h src/ue_engine/ue_ran_transport.c src/ue_engine/ue_ran_resolver.c src/ue_engine/ue_rls.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
+tests/ipv4_frag_test: tests/ipv4_frag_test.c tests/ue_up_rig.h src/ue_engine/ipv4_frag.c src/ims_service/ims_ip.c src/ue_engine/ue_rls.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+# The user plane alone on the real RLS transport (tests/ue_up_rig.h).
+UE_UP_SRC := src/ue_engine/ue_up.c src/ue_engine/ipv4_frag.c src/ue_engine/ue_ran_transport.c src/ue_engine/ue_ran_resolver.c src/ue_engine/ue_rls.c src/runtime/ue_timers.c
+
+tests/ue_up_frag_test: tests/ue_up_frag_test.c tests/ue_up_rig.h tests/loopback_gnb.h $(UE_UP_SRC) src/ims_service/ims_ip.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
 tests/ue_rls_test: tests/ue_rls_test.c src/ue_engine/ue_rls.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
@@ -700,7 +710,7 @@ tests/ims_sip_tools_test: tests/ims_sip_tools_test.c tests/sip_test_peer.h $(IMS
 
 # The service with ipsec = required and the IPsec test seams
 # (IMS_IPSEC_TESTING), which only this test build carries.
-tests/ims_service_ipsec_test: tests/ims_service_ipsec_test.c tests/esp_test_peer.h tests/sip_test_peer.h tests/ims_usim_fake.h tests/aka_test_vectors.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
+tests/ims_service_ipsec_test: tests/ims_service_ipsec_test.c tests/ue_up_rig.h tests/loopback_gnb.h $(UE_UP_SRC) tests/esp_test_peer.h tests/sip_test_peer.h tests/ims_usim_fake.h tests/aka_test_vectors.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
 	$(CC) $(CPPFLAGS) -DIMS_IPSEC_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # ipsec = required in a production build of the service (no IPsec test
