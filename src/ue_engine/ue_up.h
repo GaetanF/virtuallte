@@ -38,6 +38,7 @@
  */
 struct ue_ran_transport_ctx;
 struct ipv4_reasm;
+struct ipv6_reasm;
 
 /*
  * User plane data path state.
@@ -162,23 +163,25 @@ struct ue_up_ctx {
     void *internal_dl_callback_data;
 
     /*
-     * The IPv4 fragments received on the internal sessions, whose IP
-     * endpoint is the UE: their callback is given whole datagrams only. The
-     * host reassembles its own session's. Allocated by the first fragment,
+     * The fragments received on the internal sessions, whose IP endpoint
+     * is the UE: their callback is given whole datagrams only. The host
+     * reassembles its own session's. Each allocated by its first fragment,
      * NULL until then; what a session holds is dropped when it is bound or
      * unbound, so that no fragment outlives its session.
      */
     struct ipv4_reasm *reasm;
+    struct ipv6_reasm *reasm6;
     /* When the engine is to discard the incomplete ones, 0: not asked. The
      * RLS thread sets it, and wakes the engine, only when it is 0: at most
      * one wake-up per reassembly timeout, whatever is received. */
     uint64_t reasm_timer_ms;
     uint64_t frag_log_ms;       /* the last warning about fragments */
     unsigned frag_log_suppressed;
-    /* The identification of the next datagram cut on an internal session's
-     * uplink (RFC 6864 §4.3); starts at random, so that a restart does not
-     * repeat the last ones. */
+    /* The identifications of the next IPv4 and IPv6 datagrams cut on an
+     * internal session's uplink (RFC 6864 §4.3, RFC 8200 §4.5); they start at
+     * random, so that a restart does not repeat the last ones. */
     uint16_t ul_ip_id;
+    uint32_t ul_ip6_id;
 
     /* The sessions whose IPv6 address, MTU or DNS server moved since
      * ue_up_take_ipv6_changes(). */

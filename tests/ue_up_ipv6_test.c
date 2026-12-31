@@ -2,6 +2,8 @@
  * ue_up_ipv6_test: the IPv6 address of the sessions through the user plane,
  * on the real RLS transport against a fake gNB (ue_up_rig.h).
  */
+#include "../src/runtime/ue_timers.h"
+#include "../src/ue_engine/ipv6_frag.h"
 #include "nd_test_peer.h"
 #include "ue_up_rig.h"
 
@@ -16,9 +18,15 @@ static const uint8_t IID[8] = { 0, 0, 0, 0, 0, 0, 0, 0x2a };
 static struct up_rig g_rig;
 static atomic_uint g_int, g_host, g_wakes;
 
+static uint8_t g_last[9000];            /* the last packet of either callback */
+static size_t g_last_len;
+
 static int on_dl(int psi, const uint8_t *data, size_t len, void *ud)
 {
-    (void)psi; (void)data; (void)len;
+    (void)psi;
+    assert(len <= sizeof(g_last));
+    memcpy(g_last, data, len);
+    g_last_len = len;
     atomic_fetch_add((atomic_uint *)ud, 1);
     return 0;
 }
@@ -161,24 +169,82 @@ static void test_dns(void)
     puts("test_dns: ok");
 }
 
-/* An IPv6 datagram over the MTU is dropped, never cut as an IPv4 one. */
+/* The uplink of the internal session is cut at the MTU of the network or of
+ * the router, whichever is smaller, never under 1280; the host's is not. */
 static void test_over_mtu(void)
 {
-    static uint8_t p[1501] = { 0x60, [6] = 17, [7] = 64 };
-    unsigned n;
+    /* The network's MTU, the router's (0: none given), the one in use. */
+    static const struct { uint32_t net, ra, want; } c[] = {
+        { 1500, 0, 1500 }, { 1500, 1400, 1400 }, { 1400, 1500, 1400 },
+        { 1000, 0, 1280 }, { 1500, 1279, 1500 }, { 0, 1300, 1300 },
+    };
+    static uint8_t p[2400] = { 0x60, [6] = 17, [7] = 64 };
+    struct ue_engine_runtime_ip ip = { 0 };
+    uint32_t last = 0;
+    uint8_t ra[96];
 
-    setup(2);
-    ue_up_tick(&g_rig.up, mono_now_ms());
-    wait_uls(2);
-    p[4] = (sizeof(p) - 40) >> 8;
-    p[5] = (sizeof(p) - 40) & 0xff;
-    n = uls();
-    assert(ue_up_send_internal_uplink(&g_rig.up, PSI_IMS, p, sizeof(p)) < 0);
-    p[5]--;
-    assert(ue_up_send_internal_uplink(&g_rig.up, PSI_IMS, p, sizeof(p) - 1) == 0);
-    wait_uls(n + 1);
-    assert(uls() == n + 1);
-    up_rig_stop(&g_rig);
+    for (size_t i = 40; i < sizeof(p); i++)
+        p[i] = (uint8_t)(i * 7);
+    for (size_t k = 0; k < sizeof(c) / sizeof(c[0]); k++) {
+        struct ipv6_reasm *r = ipv6_reasm_new();
+        const uint8_t *out = NULL;
+        size_t len = 0;
+        unsigned n;
+
+        setup(2);
+        pthread_mutex_lock(&g_rig.up.lock);
+        g_rig.up.sessions[PSI_IMS].mtu = c[k].net;
+        pthread_mutex_unlock(&g_rig.up.lock);
+        (void)nd_router_advert(ra, P1, ND_FOREVER, ND_FOREVER);
+        memset(ra + 88, 0, 8);
+        ra[88] = 5;
+        ra[89] = 1;
+        nd_wr32(ra + 92, c[k].ra);
+        up_rig_dl(&g_rig, PSI_IMS, ra,
+                  nd_seal(ra, nd_router_lla, nd_all_nodes, c[k].ra ? 56 : 48));
+        wait_count(&g_wakes, 1);
+        ip.mtu = c[k].net;
+        ue_up_get_ipv6(&g_rig.up, PSI_IMS, &ip);
+        assert(ip.ipv6_mtu == c[k].want);
+
+        /* What fits goes as it is; one byte more in two fragments. */
+        n = uls();
+        p[4] = (uint8_t)((c[k].want - 40) >> 8);
+        p[5] = (uint8_t)(c[k].want - 40);
+        assert(ue_up_send_internal_uplink(&g_rig.up, PSI_IMS, p, c[k].want) == 0);
+        wait_uls(n + 1);
+        assert(g_rig.ul[n].len == c[k].want && !memcmp(g_rig.ul[n].data, p, c[k].want));
+        p[4] = (uint8_t)((c[k].want - 39) >> 8);
+        p[5] = (uint8_t)(c[k].want - 39);
+        for (int t = 0; t < 2; t++) {
+            unsigned at = n + 1 + 2 * (unsigned)t;
+            uint32_t id;
+
+            assert(ue_up_send_internal_uplink(&g_rig.up, PSI_IMS, p, c[k].want + 1) == 0);
+            wait_uls(at + 2);
+            for (unsigned i = at; i < at + 2; i++) {
+                assert(g_rig.ul[i].psi == PSI_IMS && g_rig.ul[i].len <= c[k].want);
+                assert(ipv6_is_fragment(g_rig.ul[i].data, g_rig.ul[i].len));
+                assert(ipv6_reasm_input(r, 2, g_rig.ul[i].data, g_rig.ul[i].len, 1,
+                                        &out, &len) ==
+                       (i == at ? IPV6_REASM_HELD : IPV6_REASM_COMPLETE));
+            }
+            assert(len == c[k].want + 1 && !memcmp(out, p, len));
+            id = ipv6_fragment_id(g_rig.ul[at].data, g_rig.ul[at].len);
+            assert(t == 0 || id == last + 1);
+            last = id;
+        }
+        /* An extension header is not cut: dropped, as before. */
+        p[6] = 60;
+        assert(ue_up_send_internal_uplink(&g_rig.up, PSI_IMS, p, c[k].want + 1) < 0);
+        p[6] = 17;
+        assert(ue_up_send_uplink(&g_rig.up, p, sizeof(p)) == 0);
+        wait_uls(n + 6);
+        assert(uls() == n + 6 && g_rig.ul[n + 5].psi == PSI_NET &&
+               g_rig.ul[n + 5].len == sizeof(p));
+        ipv6_reasm_free(r);
+        up_rig_stop(&g_rig);
+    }
     puts("test_over_mtu: ok");
 }
 
@@ -208,6 +274,195 @@ static void test_released(void)
     puts("test_released: ok");
 }
 
+/* A UDP packet of total bytes from the P-CSCF to dst. */
+static void datagram(uint8_t *p, const uint8_t dst[16], size_t total, uint8_t seed)
+{
+    static const uint8_t src[16] = { 0x20, 0x01, 0x0d, 0xb8, 0xff, 0xff, [15] = 1 };
+
+    memset(p, 0, 40);
+    p[0] = 0x60;
+    p[4] = (uint8_t)((total - 40) >> 8);
+    p[5] = (uint8_t)(total - 40);
+    p[6] = 17;
+    p[7] = 64;
+    memcpy(p + 8, src, 16);
+    memcpy(p + 24, dst, 16);
+    for (size_t i = 40; i < total; i++)
+        p[i] = (uint8_t)(i * 7 + seed);
+}
+
+static void send_frag(int psi, const uint8_t *pkt, uint32_t id, size_t off, size_t n)
+{
+    uint8_t f[4096];
+
+    up_rig_dl(&g_rig, psi, f, up_rig_frag6(pkt, id, off, n, f));
+}
+
+static uint64_t drops(void)
+{
+    uint64_t n;
+
+    pthread_mutex_lock(&g_rig.up.lock);
+    n = g_rig.up.dl_drops;
+    pthread_mutex_unlock(&g_rig.up.lock);
+    return n;
+}
+
+/* Everything sent before is processed, and nothing of it was given to the
+ * internal session: a whole packet is the next it gets. */
+static void expect_none(const uint8_t dst[16])
+{
+    unsigned n = atomic_load(&g_int);
+    uint8_t m[100];
+
+    datagram(m, dst, sizeof(m), 99);
+    up_rig_dl(&g_rig, PSI_IMS, m, sizeof(m));
+    wait_count(&g_int, n + 1);
+    assert(atomic_load(&g_int) == n + 1);
+    assert(g_last_len == sizeof(m) && !memcmp(g_last, m, sizeof(m)));
+}
+
+static void expect_whole(const uint8_t *pkt, size_t len, unsigned n)
+{
+    wait_count(&g_int, n);
+    assert(atomic_load(&g_int) == n && g_last_len == len && !memcmp(g_last, pkt, len));
+}
+
+/* The address prefix::IID, given to session psi. */
+static void advertise(int psi, const uint8_t prefix[8], uint8_t addr[16])
+{
+    unsigned n = atomic_load(&g_wakes);
+    uint8_t p[88];
+
+    up_rig_dl(&g_rig, psi, p, nd_router_advert(p, prefix, ND_FOREVER, ND_FOREVER));
+    wait_count(&g_wakes, n + 1);
+    memcpy(addr, prefix, 8);
+    memcpy(addr + 8, IID, 8);
+}
+
+static void test_reassembly(void)
+{
+    static const uint8_t P2[8] = { 0x20, 0x01, 0x0d, 0xb8, 0xca, 0xfe, 0, 2 };
+    uint8_t pkt[2376], pkt2[2376], addr[16], addr2[16], f[2376];
+    uint64_t d;
+    size_t n;
+
+    setup(3);
+    ue_up_tick(&g_rig.up, mono_now_ms());
+    wait_uls(2);
+    memcpy(addr, P1, 8);
+    memcpy(addr + 8, IID, 8);
+    datagram(pkt, addr, sizeof(pkt), 1);
+    /* No address yet: nothing is the session's. */
+    send_frag(PSI_IMS, pkt, 7, 0, 1736);
+    send_frag(PSI_IMS, pkt, 7, 1736, 600);
+    expect_none(addr);
+    assert(drops() == 2);
+
+    advertise(PSI_IMS, P1, addr);
+    advertise(PSI_NET, P1, addr);
+    assert(ue_up_next_deadline(&g_rig.up) == UINT64_MAX);
+    for (int k = 0; k < 2; k++) {
+        send_frag(PSI_IMS, pkt, 8, k ? 1736 : 0, k ? 600 : 1736);
+        expect_none(addr);
+        assert(ue_up_next_deadline(&g_rig.up) != UINT64_MAX);
+        n = atomic_load(&g_int);
+        send_frag(PSI_IMS, pkt, 8, k ? 0 : 1736, k ? 1736 : 600);
+        expect_whole(pkt, sizeof(pkt), (unsigned)n + 1);
+    }
+    /* The host reassembles its own. */
+    n = atomic_load(&g_host);
+    for (unsigned k = 0; k < 2; k++) {
+        size_t len = up_rig_frag6(pkt, 9, k ? 1736 : 0, k ? 600 : 1736, f);
+
+        up_rig_dl(&g_rig, PSI_NET, f, len);
+        wait_count(&g_host, (unsigned)n + k + 1);
+        assert(g_last_len == len && !memcmp(g_last, f, len));
+    }
+    /* Another address of the prefix; overlapping fragments. */
+    d = drops();
+    memcpy(addr2, addr, 16);
+    addr2[15] ^= 1;
+    datagram(pkt2, addr2, sizeof(pkt2), 1);
+    send_frag(PSI_IMS, pkt2, 10, 0, 1736);
+    send_frag(PSI_IMS, pkt2, 10, 1736, 600);
+    expect_none(addr);
+    assert(drops() == d + 2);
+    send_frag(PSI_IMS, pkt, 11, 0, 1736);
+    send_frag(PSI_IMS, pkt, 11, 1728, 608);
+    send_frag(PSI_IMS, pkt, 11, 1736, 600);
+    expect_none(addr);
+    assert(drops() == d + 4);
+
+    /* The deadline: the first one's, then nothing held. */
+    ue_up_tick(&g_rig.up, ue_timers_now_ms() + 61000);
+    assert(ue_up_next_deadline(&g_rig.up) == UINT64_MAX);
+    send_frag(PSI_IMS, pkt, 12, 0, 1736);
+    expect_none(addr);
+    ue_up_tick(&g_rig.up, ue_timers_now_ms() + 61000);
+    send_frag(PSI_IMS, pkt, 12, 1736, 600);
+    expect_none(addr);
+
+    /* The prefix changes: what was held for the old address goes. */
+    ue_up_tick(&g_rig.up, ue_timers_now_ms() + 61000);
+    send_frag(PSI_IMS, pkt, 13, 0, 1736);
+    expect_none(addr);
+    {
+        uint8_t ra[88];
+
+        up_rig_dl(&g_rig, PSI_IMS, ra, nd_router_advert(ra, P1, 0, 0));
+        advertise(PSI_IMS, P2, addr2);
+    }
+    expect_none(addr2);
+    pthread_mutex_lock(&g_rig.up.lock);
+    assert(!memcmp(g_rig.up.sessions[PSI_IMS].slaac.addr, addr2, 16));
+    assert(ipv6_reasm_memory(g_rig.up.reasm6) == 0 && g_rig.up.reasm_timer_ms == 0);
+    pthread_mutex_unlock(&g_rig.up.lock);
+    d = drops();
+    send_frag(PSI_IMS, pkt, 13, 1736, 600);
+    expect_none(addr2);
+    assert(drops() == d + 1);
+
+    /* Unbound with one held: nothing left, no deadline. */
+    datagram(pkt2, addr2, sizeof(pkt2), 1);
+    send_frag(PSI_IMS, pkt2, 14, 0, 1736);
+    expect_none(addr2);
+    ue_up_unbind_session_psi(&g_rig.up, PSI_IMS);
+    pthread_mutex_lock(&g_rig.up.lock);
+    assert(ipv6_reasm_memory(g_rig.up.reasm6) == 0 && g_rig.up.reasm_timer_ms == 0);
+    pthread_mutex_unlock(&g_rig.up.lock);
+    up_rig_stop(&g_rig);
+    puts("test_reassembly: ok");
+}
+
+/* Neighbor Discovery in fragments is ignored (RFC 6980 §5): not answered,
+ * no address made of it. */
+static void test_fragmented_nd(void)
+{
+    static const uint8_t P2[8] = { 0x20, 0x01, 0x0d, 0xb8, 0xca, 0xfe, 0, 2 };
+    struct ue_engine_runtime_ip ip = { .mtu = 1500 };
+    uint8_t p[88], addr[16];
+
+    setup(2);
+    ue_up_tick(&g_rig.up, mono_now_ms());
+    wait_uls(2);
+    advertise(PSI_IMS, P1, addr);
+    (void)nd_neighbor_solicit(p, addr);
+    send_frag(PSI_IMS, p, 1, 0, 24);            /* a whole one, RFC 6946 */
+    send_frag(PSI_IMS, p, 2, 0, 16);
+    send_frag(PSI_IMS, p, 2, 16, 8);
+    (void)nd_router_advert(p, P2, ND_FOREVER, ND_FOREVER);
+    memcpy(p + 24, addr, 16);
+    send_frag(PSI_IMS, p, 3, 0, 48);
+    wait_count(&g_int, 3);
+    expect_none(addr);
+    ue_up_get_ipv6(&g_rig.up, PSI_IMS, &ip);
+    assert(uls() == 2 && !memcmp(ip.ipv6_addr, addr, 16));
+    assert(ue_up_take_ipv6_changes(&g_rig.up) == 1u << PSI_IMS);
+    up_rig_stop(&g_rig);
+    puts("test_fragmented_nd: ok");
+}
+
 int main(void)
 {
     test_ipv4_session_solicits_nothing();
@@ -215,6 +470,8 @@ int main(void)
     test_dns();
     test_over_mtu();
     test_released();
+    test_reassembly();
+    test_fragmented_nd();
     puts("ue_up_ipv6_test: OK");
     return 0;
 }

@@ -14,6 +14,7 @@
 
 #include "ue_up.h"
 #include "ipv4_frag.h"
+#include "ipv6_frag.h"
 #include "ue_ran_transport.h"
 
 #include <errno.h>
@@ -44,6 +45,8 @@ void ue_up_init(struct ue_up_ctx *up)
     up->internal_dl_callback_data = NULL;
     if (getentropy(&up->ul_ip_id, sizeof(up->ul_ip_id)) != 0)
         up->ul_ip_id = (uint16_t)ue_timers_now_ms();
+    if (getentropy(&up->ul_ip6_id, sizeof(up->ul_ip6_id)) != 0)
+        up->ul_ip6_id = (uint32_t)ue_timers_now_ms();
 }
 
 void ue_up_set_transport(struct ue_up_ctx *up,
@@ -82,15 +85,29 @@ void ue_up_set_internal_downlink_callback(struct ue_up_ctx *up,
     pthread_mutex_unlock(&up->lock);
 }
 
-/* up->lock held: session psi ends, or starts. Nothing left to time out: the
- * engine is not to wake up for it. */
+/* up->lock held: the next timeout of a datagram held, UINT64_MAX: none. */
+static uint64_t reasm_deadline_locked(const struct ue_up_ctx *up)
+{
+    uint64_t v4 = ipv4_reasm_next_deadline(up->reasm);
+    uint64_t v6 = ipv6_reasm_next_deadline(up->reasm6);
+
+    return v4 < v6 ? v4 : v6;
+}
+
+/* up->lock held: session psi loses its IPv6 address, or all of it. Nothing
+ * left to time out: the engine is not to wake up for it. */
+static void reasm6_flush_locked(struct ue_up_ctx *up, int psi)
+{
+    ipv6_reasm_flush(up->reasm6, psi);
+    if (reasm_deadline_locked(up) == UINT64_MAX)
+        up->reasm_timer_ms = 0;
+}
+
+/* up->lock held: session psi ends, or starts. */
 static void reasm_flush_locked(struct ue_up_ctx *up, int psi)
 {
-    if (!up->reasm)
-        return;
     ipv4_reasm_flush(up->reasm, psi);
-    if (ipv4_reasm_next_deadline(up->reasm) == UINT64_MAX)
-        up->reasm_timer_ms = 0;
+    reasm6_flush_locked(up, psi);
 }
 
 int ue_up_bind_session(struct ue_up_ctx *up,
@@ -335,6 +352,16 @@ static int send_ul_fragment(const uint8_t *pkt, size_t len, void *arg)
     return ue_ran_transport_send_data_pdu(f->transport, f->psi, pkt, len);
 }
 
+/* up->lock held: the session's MTU for IPv6: the smaller of the router's and
+ * the network's, never under what every IPv6 link carries (RFC 8200 §5);
+ * 0: not known. */
+static uint32_t mtu6_locked(const struct ue_up_session *s, uint32_t mtu)
+{
+    if (s->slaac.mtu && (mtu == 0 || s->slaac.mtu < mtu))
+        mtu = s->slaac.mtu;
+    return mtu != 0 && mtu < IPV6_MTU_MIN ? IPV6_MTU_MIN : mtu;
+}
+
 int ue_up_send_internal_uplink(struct ue_up_ctx *up,
                                int psi,
                                const uint8_t *ip_packet, size_t len)
@@ -342,9 +369,8 @@ int ue_up_send_internal_uplink(struct ue_up_ctx *up,
     struct ue_ran_transport_ctx *transport;
     void (*wake)(void *);
     void *wake_arg;
-    uint32_t mtu;
-    uint16_t ip_id = 0;
-    bool cut;
+    uint32_t mtu, ip_id = 0;
+    bool cut, v6;
     int rc;
 
     if (!up || !ip_packet || len == 0 || psi < 0 || psi > 15)
@@ -376,23 +402,29 @@ int ue_up_send_internal_uplink(struct ue_up_ctx *up,
     /* This stack is the packet's source: it cuts what its link does not
      * carry whole (RFC 1122 §3.3.3), ESP packets included, after ESP (RFC
      * 4303 §3.3.4). */
+    v6 = (ip_packet[0] >> 4) == 6;
     mtu = up->sessions[psi].mtu;
+    if (v6)
+        mtu = mtu6_locked(&up->sessions[psi], mtu);
     cut = mtu != 0 && len > mtu;
     if (cut)
-        ip_id = up->ul_ip_id++;
+        ip_id = v6 ? up->ul_ip6_id++ : up->ul_ip_id++;
     pthread_mutex_unlock(&up->lock);
 
     LOG_TRC(UP, "internal UL send %zu bytes psi=%d", len, psi);
     if (cut) {
         struct ul_frag f = { transport, psi };
 
-        rc = ipv4_fragment(ip_packet, len, mtu, ip_id, send_ul_fragment, &f);
+        rc = v6 ? ipv6_fragment(ip_packet, len, mtu, ip_id, send_ul_fragment, &f)
+                : ipv4_fragment(ip_packet, len, mtu, (uint16_t)ip_id,
+                                send_ul_fragment, &f);
         if (rc == -EINVAL)
             LOG_WRN(UP, "internal UL drop %zu bytes psi=%d: over the MTU (%u) and "
                     "cannot be fragmented", len, psi, mtu);
         else if (rc == 0)
-            LOG_DBG(UP, "IPv4 datagram of %zu bytes sent in fragments psi=%d "
-                    "(MTU %u, ip id 0x%04x)", len, psi, mtu, ip_id);
+            LOG_DBG(UP, "%s datagram of %zu bytes sent in fragments psi=%d "
+                    "(MTU %u, ip id 0x%04x)", v6 ? "IPv6" : "IPv4", len, psi, mtu,
+                    (unsigned)ip_id);
     } else {
         rc = ue_ran_transport_send_data_pdu(transport, psi, ip_packet, len);
     }
@@ -409,7 +441,14 @@ static void frag_warn_locked(struct ue_up_ctx *up, uint64_t now, int psi,
         return;
     }
     up->frag_log_ms = now ? now : 1;
-    if (pkt)
+    if (pkt && (pkt[0] >> 4) == 6)
+        LOG_WRN(UP, "IPv6 fragment dropped psi=%d: %s (%zu bytes, id 0x%08x, "
+                "%soffset %u, next header %u); %u similar since the last warning",
+                psi, what, len, (unsigned)ipv6_fragment_id(pkt, len),
+                len >= 48 && (pkt[43] & 1) ? "more, " : "",
+                len >= 48 ? (unsigned)(pkt[42] << 8 | (pkt[43] & 0xf8)) : 0,
+                len >= 48 ? (unsigned)pkt[40] : 0, up->frag_log_suppressed);
+    else if (pkt)
         LOG_WRN(UP, "IPv4 fragment dropped psi=%d: %s (%zu bytes, ip id 0x%04x, "
                 "%soffset %u, proto %u); %u similar since the last warning",
                 psi, what, len, (unsigned)(pkt[4] << 8 | pkt[5]),
@@ -417,13 +456,24 @@ static void frag_warn_locked(struct ue_up_ctx *up, uint64_t now, int psi,
                 (unsigned)((pkt[6] & 0x1f) << 8 | pkt[7]) * 8, (unsigned)pkt[9],
                 up->frag_log_suppressed);
     else
-        LOG_WRN(UP, "IPv4 reassembly: incomplete datagram(s) discarded: %s; %u "
+        LOG_WRN(UP, "IP reassembly: incomplete datagram(s) discarded: %s; %u "
                 "similar since the last warning", what, up->frag_log_suppressed);
     up->frag_log_suppressed = 0;
 }
 
+/* up->lock held, a fragment taken: true when the engine has a new deadline. */
+static bool reasm_arm_locked(struct ue_up_ctx *up)
+{
+    uint64_t d = up->reasm_timer_ms ? UINT64_MAX : reasm_deadline_locked(up);
+
+    if (d == UINT64_MAX)
+        return false;
+    up->reasm_timer_ms = d;
+    return true;
+}
+
 /*
- * up->lock held: a fragment received on internal session psi. 1 with the
+ * up->lock held: an IPv4 fragment received on internal session psi. 1 with the
  * datagram in *out (valid until the next fragment) when it completes it, 0
  * when it is held, -1 when it is dropped. *armed: the engine has a new
  * deadline and is to be woken.
@@ -454,14 +504,7 @@ static int reassemble_locked(struct ue_up_ctx *up, int psi, const uint8_t *pkt,
         frag_warn_locked(up, now, psi, "timeout", NULL, 0);
     if (after.evicted != before.evicted)
         frag_warn_locked(up, now, psi, "too many at once, the oldest goes", NULL, 0);
-    if (up->reasm_timer_ms == 0) {
-        uint64_t d = ipv4_reasm_next_deadline(up->reasm);
-
-        if (d != UINT64_MAX) {
-            up->reasm_timer_ms = d;
-            *armed = true;
-        }
-    }
+    *armed |= reasm_arm_locked(up);
     /* Fragments of two datagrams under one identification, with no overlap:
      * only the transport's checksum tells (ESP has its ICV). */
     if (rc == IPV4_REASM_COMPLETE && !ipv4_udp_checksum_ok(*out, *out_len)) {
@@ -483,6 +526,48 @@ static int reassemble_locked(struct ue_up_ctx *up, int psi, const uint8_t *pkt,
     return -1;
 }
 
+/* The same of an IPv6 fragment. The transport's checksum, mandatory in IPv6,
+ * is the receiver's to check. */
+static int reassemble6_locked(struct ue_up_ctx *up, int psi, const uint8_t *pkt,
+                              size_t len, const uint8_t **out, size_t *out_len,
+                              bool *armed)
+{
+    const struct ue_slaac *a = &up->sessions[psi].slaac;
+    struct ipv6_reasm_stats before, after;
+    uint64_t now = ue_timers_now_ms();
+    enum ipv6_reasm_result rc;
+
+    /* An address the session no longer has completes nothing either. */
+    if (!a->has_addr || memcmp(pkt + 24, a->addr, 16) != 0) {
+        frag_warn_locked(up, now, psi, "not for the session's address", pkt, len);
+        return -1;
+    }
+    if (!up->reasm6 && !(up->reasm6 = ipv6_reasm_new())) {
+        frag_warn_locked(up, now, psi, "out of memory", pkt, len);
+        return -1;
+    }
+    ipv6_reasm_get_stats(up->reasm6, &before);
+    rc = ipv6_reasm_input(up->reasm6, psi, pkt, len, now, out, out_len);
+    ipv6_reasm_get_stats(up->reasm6, &after);
+    if (after.expired != before.expired)
+        frag_warn_locked(up, now, psi, "timeout", NULL, 0);
+    if (after.evicted != before.evicted)
+        frag_warn_locked(up, now, psi, "too many at once, the oldest goes", NULL, 0);
+    *armed |= reasm_arm_locked(up);
+    if (rc == IPV6_REASM_COMPLETE) {
+        LOG_DBG(UP, "IPv6 datagram reassembled psi=%d: %zu bytes, id 0x%08x, "
+                "next header %u", psi, *out_len, (unsigned)ipv6_fragment_id(pkt, len),
+                (unsigned)(*out)[6]);
+        return 1;
+    }
+    if (rc == IPV6_REASM_HELD) {
+        LOG_TRC(UP, "IPv6 fragment held psi=%d %zu bytes", psi, len);
+        return 0;
+    }
+    frag_warn_locked(up, now, psi, ipv6_reasm_result_name(rc), pkt, len);
+    return -1;
+}
+
 /*
  * up->lock held: a packet for internal session psi, to its callback, which
  * is given whole datagrams only. Packets delivered: 0 or 1.
@@ -490,13 +575,14 @@ static int reassemble_locked(struct ue_up_ctx *up, int psi, const uint8_t *pkt,
 static int deliver_internal_locked(struct ue_up_ctx *up, int psi, const uint8_t *pkt,
                                    size_t len, bool *armed)
 {
-    bool fragment = ipv4_is_fragment(pkt, len);
+    bool v4 = ipv4_is_fragment(pkt, len), v6 = ipv6_is_fragment(pkt, len);
     int delivered;
 
-    if (fragment) {
+    if (v4 || v6) {
         const uint8_t *whole;
         size_t whole_len;
-        int rc = reassemble_locked(up, psi, pkt, len, &whole, &whole_len, armed);
+        int rc = v6 ? reassemble6_locked(up, psi, pkt, len, &whole, &whole_len, armed)
+                    : reassemble_locked(up, psi, pkt, len, &whole, &whole_len, armed);
 
         if (rc <= 0) {
             up->dl_drops += rc < 0;
@@ -508,8 +594,10 @@ static int deliver_internal_locked(struct ue_up_ctx *up, int psi, const uint8_t 
     delivered = up->internal_dl_callback(psi, pkt, len,
                                          up->internal_dl_callback_data) == 0;
     up->dl_drops += !delivered;
-    if (fragment)
+    if (v4)
         ipv4_reasm_release(up->reasm);
+    if (v6)
+        ipv6_reasm_release(up->reasm6);
     return delivered;
 }
 
@@ -525,13 +613,18 @@ static bool slaac_input_locked(struct ue_up_ctx *up, int psi, const uint8_t *pkt
 {
     struct ue_up_session *s = &up->sessions[psi];
     uint64_t before = ue_slaac_deadline(&s->slaac, true);
-    bool changed = false, nd;
+    bool changed = false, had = s->slaac.has_addr, nd;
+    uint8_t addr[16];
+
+    memcpy(addr, s->slaac.addr, 16);
 
     /* Another node answers for the host's addresses: the host. */
     nd = ue_slaac_input(&s->slaac, pkt, len, ue_timers_now_ms(),
                         s->host_visible ? NULL : reply, reply_len, &changed);
     if (changed)
         up->ipv6_changed_psis |= (uint16_t)(1u << psi);
+    if (had && (!s->slaac.has_addr || memcmp(addr, s->slaac.addr, 16) != 0))
+        reasm6_flush_locked(up, psi);
     *wake |= changed || ue_slaac_deadline(&s->slaac, true) < before;
     return nd;
 }
@@ -673,6 +766,8 @@ static void slaac_tick(struct ue_up_ctx *up, uint64_t now_ms)
                                 rs, &changed);
             if (changed)
                 up->ipv6_changed_psis |= (uint16_t)(1u << psi);
+            if (changed && !s->slaac.has_addr)
+                reasm6_flush_locked(up, psi);
             if (s->released && now_ms >= s->slaac.rs_at_ms &&
                 slaac_can_act_locked(up, psi, connected) &&
                 latch_raise_locked(up, psi)) {
@@ -700,9 +795,10 @@ int ue_up_tick(struct ue_up_ctx *up, uint64_t now_ms)
     if (up->reasm_timer_ms != 0 && now_ms >= up->reasm_timer_ms) {
         uint64_t next;
 
-        if (ipv4_reasm_expire(up->reasm, now_ms) > 0)
+        if (ipv4_reasm_expire(up->reasm, now_ms) +
+            ipv6_reasm_expire(up->reasm6, now_ms) > 0)
             frag_warn_locked(up, now_ms, 0, "timeout", NULL, 0);
-        next = ipv4_reasm_next_deadline(up->reasm);
+        next = reasm_deadline_locked(up);
         up->reasm_timer_ms = next != UINT64_MAX ? next : 0;
     }
     pthread_mutex_unlock(&up->lock);
@@ -834,7 +930,7 @@ void ue_up_get_ipv6(struct ue_up_ctx *up, int psi, struct ue_engine_runtime_ip *
     ip->ipv6_awaited = a->first_until_ms != 0;
     memcpy(ip->ipv6_addr, a->has_addr ? a->addr : none, 16);
     memcpy(ip->ipv6_gw, a->has_addr ? a->router : none, 16);
-    ip->ipv6_mtu = a->mtu && a->mtu < ip->mtu ? a->mtu : ip->mtu;
+    ip->ipv6_mtu = mtu6_locked(&up->sessions[psi], ip->mtu);
     if (!ip->dns6_nas)
         memcpy(ip->dns6, a->dns, 16);
     pthread_mutex_unlock(&up->lock);
@@ -1014,6 +1110,7 @@ void ue_up_deinit(struct ue_up_ctx *up)
         return;
     ue_up_unbind_session(up);
     ipv4_reasm_free(up->reasm);
+    ipv6_reasm_free(up->reasm6);
     pthread_mutex_destroy(&up->lock);
     memset(up, 0, sizeof(*up));
 }

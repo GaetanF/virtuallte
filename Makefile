@@ -530,7 +530,7 @@ tests/ipv4_frag_test: tests/ipv4_frag_test.c tests/ue_up_rig.h src/ue_engine/ipv
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # The user plane alone on the real RLS transport (tests/ue_up_rig.h).
-UE_UP_SRC := src/ue_engine/ue_up.c src/ue_engine/ue_slaac.c src/ue_engine/ipv4_frag.c src/ue_engine/ue_ran_transport.c src/ue_engine/ue_ran_resolver.c src/ue_engine/ue_rls.c src/runtime/ue_timers.c
+UE_UP_SRC := src/ue_engine/ue_up.c src/ue_engine/ue_slaac.c src/ue_engine/ipv4_frag.c src/ue_engine/ipv6_frag.c src/ue_engine/ue_ran_transport.c src/ue_engine/ue_ran_resolver.c src/ue_engine/ue_rls.c src/runtime/ue_timers.c
 
 tests/ue_up_frag_test: tests/ue_up_frag_test.c tests/ue_up_rig.h tests/loopback_gnb.h $(UE_UP_SRC) src/ims_service/ims_ip.c src/common/log.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
