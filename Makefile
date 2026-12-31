@@ -831,7 +831,7 @@ usb-qual: tools/usb-qual/iso_gate_dev tools/usb-qual/uac_loop_dev $(if $(filter 
 # peer (tests/esp_test_peer.h) on the crypto facade: libcrypto only.
 FAKE_CORE_SRC := tools/bench/fake_core.c tools/bench/fake_core_hss.c tools/bench/fake_core_sip.c tools/bench/fake_core_suci.c src/ue_engine/ue_rls.c src/ue_engine/ue_rrc.c src/ue_engine/ue_nas_security.c src/ims_service/ims_ip.c src/ims_service/ims_ipsec_kdf.c src/ims_service/ims_secagree.c src/ims_service/ims_digest.c src/common/vlte_crypto.c src/common/log.c
 
-tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_service/ims_ip.h src/ims_service/ims_esp.h src/ims_service/ims_ipsec_kdf.h src/ims_service/ims_secagree.h src/ims_service/ims_digest.h src/common/vlte_crypto.h tests/esp_test_peer.h tools/bench/fake_core_hss.h tools/bench/fake_core_sip.h tools/bench/fake_core_suci.h)
+tools/bench/fake_core: $(FAKE_CORE_SRC) $(wildcard src/ue_engine/*.h src/ims_service/ims_ip.h src/ims_service/ims_esp.h src/ims_service/ims_ipsec_kdf.h src/ims_service/ims_secagree.h src/ims_service/ims_digest.h src/common/vlte_crypto.h tests/esp_test_peer.h tests/nd_test_peer.h tools/bench/fake_core_hss.h tools/bench/fake_core_sip.h tools/bench/fake_core_suci.h)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(FAKE_CORE_SRC) -pthread $(shell $(PKG_CONFIG_CMD) --libs libcrypto 2>/dev/null)
 
 .PHONY: bench-tools

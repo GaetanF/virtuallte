@@ -9,7 +9,9 @@
  *     one SEQ counter per subscriber (SUPI), a random RAND per challenge,
  *     resynchronisation on an AUTS (fake_core_hss.h);
  *   - PDU Session Establishment Accept on any PSI (internet 10.45.0.x;
- *     IMS 10.46.0.x with a P-CSCF in the ePCO);
+ *     IMS 10.46.0.x with a P-CSCF in the ePCO), of the type --pdu-type
+ *     allows, and the prefix of an IPv6 session (2001:db8:45:x::/64, IMS
+ *     2001:db8:46:x::/64) to each Router Solicitation;
  *   - SIP on the IMS PDU: 200 OK to REGISTER (and de-REGISTER); or, with
  *     --ims-ipsec, IMS AKA and IPsec (fake_core_sip.h): a 401 with a
  *     Security-Server, the SAs, the 200 on them, refreshes without a
@@ -62,6 +64,7 @@
  * usage: fake_core [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]
  *                  [--ims-expires S] [--stats-file PATH] [--initial-seq N]
  *                  [--subscriber IMSI:K:OPC]... [--ims-ipsec | --ims-plain-200]
+ *                  [--pdu-type ipv4|ipv6|ipv4v6]
  *                                                (default 127.0.0.1:4997)
  * Prints one line per UE milestone (unless -q); runs until SIGINT/SIGTERM.
  * --ims-expires S is the IMS registration lifetime granted, 1..600000
@@ -84,6 +87,9 @@
  * file then also counts the 401s (challenges) and the ESP packets opened
  * (esp_in) and sent (esp_out). --ims-plain-200 is the registrar without
  * it, the default: a 200 to every REGISTER, plaintext.
+ * --pdu-type is the PDU session type the subscription allows (default ipv4).
+ * With one family, a request for both gets that one, a request for the other
+ * a reject #50 or #51; with ipv4v6 the UE gets what it asks for.
  */
 #include "../../src/common/log.h"
 #include "../../src/ims_service/ims_ip.h"
@@ -92,6 +98,7 @@
 #include "../../src/ue_engine/ue_ran_transport.h"
 #include "../../src/ue_engine/ue_rls.h"
 #include "../../src/ue_engine/ue_rrc.h"
+#include "../../tests/nd_test_peer.h"
 #include "fake_core_hss.h"
 #include "fake_core_sip.h"
 #include "fake_core_suci.h"
@@ -118,6 +125,7 @@
 
 static const uint64_t gnb_sti = 0x1122334455667788ULL;
 static const uint8_t pcscf_ip[4] = { 10, 46, 255, 1 };
+static const uint8_t pcscf_ip6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0xff, 0xff, [15] = 1 };
 
 /* Bench credentials (as tests/ue_autonomous_integration_test.c). */
 static const uint8_t sim_k[16] = {
@@ -154,6 +162,8 @@ struct ue {
     uint32_t pdu_id;
     bool setup, setup_complete, auth, security;
     uint8_t ims_ip[4];
+    uint8_t prefix[2][8];       /* of its internet and IMS sessions; all zero:
+                                 * not an IPv6 one */
     bool ims_registered;
     struct fc_sip_stats sip;    /* kept across an RRC setup */
     /* --ims-ipsec: the IMS registrar and its SAs, kept across an RRC setup
@@ -197,6 +207,7 @@ static bool g_cmd_made;             /* the FIFO was created here */
 static bool g_silence;
 static bool g_forget_reject9;
 static bool g_new_ip;
+static uint8_t g_pdu_type = 1;      /* --pdu-type: 1 IPv4, 2 IPv6, 3 both */
 static struct {
     bool armed;
     uint8_t cause;
@@ -517,13 +528,13 @@ static bool send_dl_sm(struct ue *u, uint8_t psi, const uint8_t *sm,
 
 /* PDU Session Establishment Accept in a DL NAS Transport. PSI 1 gets
  * 10.45.x.y; any other PSI is taken as the IMS PDU: 10.46.x.y and the
- * P-CSCF in the ePCO (container 0x000C). */
-static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
+ * P-CSCF in the ePCO (containers 0x000C and 0x0001). type: 1 to 3. */
+static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti, uint8_t type)
 {
     bool ims = psi != 1;
     unsigned host;
     uint8_t ip[4];
-    uint8_t m[96];
+    uint8_t m[128];
     size_t n = 0;
 
     if (g_new_ip) {                 /* `new-ip`: a fresh address this time */
@@ -537,7 +548,7 @@ static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
 
     m[n++] = 0x2e; m[n++] = psi; m[n++] = pti;
     m[n++] = NAS_MSG_PDU_SESSION_EST_ACCEPT;
-    m[n++] = 1;                     /* IPv4, SSC mode 1 */
+    m[n++] = (uint8_t)(0x10 | type);    /* SSC mode 1 */
     {
         /* authorized QoS rules (TS 24.501 §9.11.4.13): the default rule, QRI
          * 1, create, DQR, one bidirectional match-all filter, precedence
@@ -550,8 +561,21 @@ static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
         memcpy(m + n, qos, sizeof(qos));
         n += sizeof(qos);
     }
-    m[n++] = 0x29; m[n++] = 5; m[n++] = 1;
-    memcpy(m + n, ip, 4); n += 4;
+    m[n++] = 0x29;
+    m[n++] = type == 1 ? 5 : type == 2 ? 9 : 13;
+    m[n++] = type;
+    memset(u->prefix[ims], 0, 8);
+    if (type != 1) {
+        const uint8_t prefix[8] = { 0x20, 0x01, 0x0d, 0xb8, 0, ims ? 0x46 : 0x45,
+                                    (uint8_t)(host >> 8), (uint8_t)host };
+
+        memcpy(u->prefix[ims], prefix, 8);
+        memset(m + n, 0, 7); n += 7;    /* the interface identifier ::2 */
+        m[n++] = 2;
+    }
+    if (type != 2) {
+        memcpy(m + n, ip, 4); n += 4;
+    }
     {
         /* authorized QoS flow descriptions (IEI 79H, §9.11.4.12): QFI 1,
          * create, E bit, one parameter, the 5QI (01H, one octet) 9. The
@@ -563,9 +587,17 @@ static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
         n += sizeof(qfd);
     }
     if (ims) {
-        const uint8_t epco[] = { 0x7b, 0, 8, 0x80, 0x00, 0x0c, 4 };
-        memcpy(m + n, epco, sizeof(epco)); n += sizeof(epco);
-        memcpy(m + n, pcscf_ip, 4); n += 4;
+        m[n++] = 0x7b; m[n++] = 0;
+        m[n++] = (uint8_t)(1 + (type != 2 ? 7 : 0) + (type != 1 ? 19 : 0));
+        m[n++] = 0x80;
+        if (type != 2) {
+            m[n++] = 0x00; m[n++] = 0x0c; m[n++] = 4;
+            memcpy(m + n, pcscf_ip, 4); n += 4;
+        }
+        if (type != 1) {
+            m[n++] = 0x00; m[n++] = 0x01; m[n++] = 16;
+            memcpy(m + n, pcscf_ip6, 16); n += 16;
+        }
         memcpy(u->ims_ip, ip, 4);
     }
     (void)send_dl_sm(u, psi, m, n);
@@ -615,6 +647,33 @@ static void reject_pdu_session(struct ue *u, uint8_t psi, uint8_t pti)
     }
     (void)send_dl_sm(u, psi, sm, n);
     note(u, "PDU session rejected");
+}
+
+/* What --pdu-type makes of the type requested by the 5GSM message sm (its
+ * IE 9-, IPv4 without one): the type to accept, or 0 and the cause of the
+ * reject (TS 24.501 §6.4.1.3, §6.4.1.4.1). */
+static uint8_t grant_type(const uint8_t *sm, size_t len, uint8_t *cause)
+{
+    uint8_t asked = len > 6 && sm[6] >> 4 == 9 ? sm[6] & 7 : 1;
+
+    *cause = g_pdu_type == 1 ? 50 : 51;
+    if (g_pdu_type == 3)
+        return asked;
+    return asked == 3 || asked == g_pdu_type ? g_pdu_type : 0;
+}
+
+/* The router of an IPv6 session: its prefix, for ever, to a solicitation. */
+static bool router_rx(struct ue *u, uint32_t psi, const uint8_t *ip, size_t len)
+{
+    const uint8_t *prefix = u->prefix[psi != 1];
+    uint8_t ra[88];
+
+    if (!nd_is_router_solicit(ip, len))
+        return false;
+    if (prefix[0])
+        (void)send_pdu(u, UE_RLS_PDU_TYPE_DATA, psi, ra,
+                       nd_router_advert(ra, prefix, ND_FOREVER, ND_FOREVER));
+    return true;
 }
 
 /* The DNN of an UL NAS Transport (TS 24.501 §8.2.10): the optional IEs
@@ -737,7 +796,8 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
                        msg.u.pdu_tx.payload == UE_RRC_CHANNEL_UL_CCCH))
         return;
     if (msg.u.pdu_tx.pdu_type == UE_RLS_PDU_TYPE_DATA) {
-        sip_rx(u, msg.u.pdu_tx.payload, msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len);
+        if (!router_rx(u, msg.u.pdu_tx.payload, msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len))
+            sip_rx(u, msg.u.pdu_tx.payload, msg.u.pdu_tx.pdu, msg.u.pdu_tx.pdu_len);
         return;
     }
     if (msg.u.pdu_tx.pdu_type != UE_RLS_PDU_TYPE_RRC)
@@ -923,15 +983,26 @@ static void serve(const uint8_t *wire, size_t n, const struct sockaddr_in *from)
                plain[6] == 0x2e) {
         if (plain[9] == NAS_MSG_PDU_SESSION_EST_REQUEST) {
             char dnn[64];
+            size_t sm_len = (size_t)plain[4] << 8 | plain[5];
+            uint8_t cause, type;
 
+            if (sm_len > (size_t)plen - 6)
+                return;
+            type = grant_type(plain + 6, sm_len, &cause);
             ul_transport_dnn(plain, (size_t)plen, dnn, sizeof(dnn));
             if (g_reject_est.armed &&
                 (!g_reject_est.dnn[0] ||
                  !strcasecmp(g_reject_est.dnn, dnn))) {
                 g_reject_est.armed = false;
                 reject_pdu_session(u, plain[7], plain[8]);
+            } else if (!type) {
+                const uint8_t rej[] = { 0x2e, plain[7], plain[8],
+                                        NAS_MSG_PDU_SESSION_EST_REJECT, cause };
+
+                (void)send_dl_sm(u, plain[7], rej, sizeof(rej));
+                note(u, "PDU session type rejected");
             } else {
-                accept_pdu_session(u, plain[7], plain[8]);
+                accept_pdu_session(u, plain[7], plain[8], type);
             }
         } else if (plain[9] == NAS_MSG_PDU_SESSION_RELEASE_REQUEST)
             release_pdu_session(u, plain[7], plain[8]);
@@ -1379,6 +1450,7 @@ int main(int argc, char **argv)
         { "subscriber", required_argument, NULL, 'u' },
         { "ims-ipsec", no_argument, NULL, 'I' },
         { "ims-plain-200", no_argument, NULL, 'P' },
+        { "pdu-type", required_argument, NULL, 't' },
         { NULL, 0, NULL, 0 },
     };
     const char *addr = "127.0.0.1", *fifo = NULL;
@@ -1426,12 +1498,19 @@ int main(int argc, char **argv)
             g_ims_ipsec = true;
         } else if (opt == 'P') {
             plain_200 = true;
+        } else if (opt == 't' && !strcmp(optarg, "ipv4")) {
+            g_pdu_type = 1;
+        } else if (opt == 't' && !strcmp(optarg, "ipv6")) {
+            g_pdu_type = 2;
+        } else if (opt == 't' && !strcmp(optarg, "ipv4v6")) {
+            g_pdu_type = 3;
         } else {
             fprintf(stderr,
                     "usage: %s [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]"
                     " [--ims-expires S] [--stats-file PATH]"
                     " [--initial-seq N] [--subscriber IMSI:K:OPC]..."
-                    " [--ims-ipsec | --ims-plain-200]\n",
+                    " [--ims-ipsec | --ims-plain-200]"
+                    " [--pdu-type ipv4|ipv6|ipv4v6]\n",
                     argv[0]);
             return 2;
         }

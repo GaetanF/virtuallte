@@ -710,6 +710,28 @@ class NetworkTest(unittest.TestCase):
         self.assertNotEqual(changed, first)
         self.assertEqual(self.accepted(1, b"internet"), changed)  # one-shot
 
+    def test_pdu_type_of_the_subscription(self):
+        # (--pdu-type, requested): the type accepted, or the reject cause
+        cases = {("ipv4", 1): 1, ("ipv4", 2): -50, ("ipv4", 3): 1,
+                 ("ipv6", 1): -51, ("ipv6", 2): 2, ("ipv6", 3): 2,
+                 ("ipv4v6", 1): 1, ("ipv4v6", 2): 2, ("ipv4v6", 3): 3}
+        for allowed in ("ipv4", "ipv6", "ipv4v6"):
+            core = Core(["--pdu-type", allowed])
+            self.addCleanup(core.close)
+            ue = core.ue()
+            ue.register()
+            for asked in (1, 2, 3):
+                for psi in (1, 2):
+                    ue.establish(psi, asked, pdu_type=asked)
+                    sm, _ = ue.sm_message()
+                    want = cases[allowed, asked]
+                    if want < 0:
+                        self.assertEqual(sm[3:], bytes([0xc3, -want]))
+                    else:
+                        self.assertEqual((sm[3], sm[4] & 7), (0xc2, want))
+                        self.assertEqual(sm[23:26], bytes(
+                            [0x29, {1: 5, 2: 9, 3: 13}[want], want]))
+
     def test_silence_stops_nas_answers(self):
         self.registered()
         self.assertEqual(self.core.cmd("silence on"), "ok silence on")

@@ -419,9 +419,12 @@ class Ue:
         auts = _xor(sqn_ms, milenage_f5star(self.k, self.opc, rand)) + mac_s
         self.send_ul(bytes([0x7e, 0, 0x59, 21, 0x30, len(auts)]) + auts)
 
-    def establish(self, psi, pti, dnn=b"internet"):
-        """UL NAS Transport carrying a PDU Session Establishment Request."""
+    def establish(self, psi, pti, dnn=b"internet", pdu_type=None):
+        """UL NAS Transport carrying a PDU Session Establishment Request, with
+        a PDU session type IE when pdu_type is given (1 to 3)."""
         sm = bytes([0x2e, psi, pti, 0xc1])
+        if pdu_type:
+            sm += bytes([0xff, 0xff, 0x90 | pdu_type])
         self.send_nas(bytes([0x7e, 0, 0x67, 1]) + struct.pack(">H", len(sm)) +
                       sm + bytes([0x12, psi, 0x25, len(dnn) + 1, len(dnn)]) +
                       dnn)
