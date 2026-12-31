@@ -5,7 +5,7 @@
 #include <string.h>
 
 /*
- * AKA digest vectors (virtuallte-designs/akav2-audit.md §4.4): TS 35.208
+ * AKA digest vectors: TS 35.208
  * test set 1 (RES, CK, IK), the nonce base64(RAND || AUTN), and responses
  * computed by the RFC 3310 / RFC 4169 formulas with RFC 7616's SHA-256
  * digest. RFC 4169 publishes no vector: these fix the implementation, they

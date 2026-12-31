@@ -5542,7 +5542,7 @@ static void test_lab_legacy_accepts_digest_md5_with_warn(void)
     assert(!strcmp(got, expect));
 }
 
-/* akav2-audit.md §4.4 item 10: a challenge whose qop offers "auth-int"
+/* A challenge whose qop offers "auth-int"
  * alone is not answered; the next one in the network's order may be. */
 static void test_qop_auth_int_only_refused(void)
 {

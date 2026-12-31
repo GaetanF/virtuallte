@@ -1,5 +1,5 @@
 /* ue_usim_state: the durable USIM freshness state, the host registry and the
- * locks (radio-ipsec-design.md 9.8). Built with -DUSIM_STATE_TESTING: every
+ * locks. Built with -DUSIM_STATE_TESTING: every
  * test has its own tree under $TMPDIR (registry, locks, state directories).
  *
  * Tests that need other uids run only as root (forked children switch to

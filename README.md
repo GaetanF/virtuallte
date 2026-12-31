@@ -1,187 +1,227 @@
 # VirtualLTE
 
-VirtualLTE is a **userspace virtual 5G/LTE UE** (User Equipment). It speaks the
-UERANSIM **RLS** protocol toward a gNB over UDP and presents itself to the host
-operating system as a **USB CDC-MBIM modem**, either through the Linux **USB
-raw-gadget** interface or through its **built-in USB/IP server**. From the host's point of view it behaves like a real cellular modem
-(ModemManager, MikroTik RouterOS, etc.); from the network's point of view it is a
-standard 5G UE.
+VirtualLTE is a **virtual 5G modem**. On one side it is a 5G UE (User
+Equipment) that connects to a [UERANSIM](https://github.com/aligungr/UERANSIM)
+gNB over the network, without any radio hardware. On the other side it appears
+to an operating system as an ordinary **USB modem** (CDC-MBIM, with an AT
+port), which ModemManager, MikroTik RouterOS or an Android virtual device can
+use like a real one.
 
-It is built to attach to an Open5GS / UERANSIM lab and exercise the full call
-flow without any physical radio.
+It runs in user space, one process per modem, and is meant for laboratories,
+integration tests and development around private 5G cores: registration,
+mobile data, SMS and voice calls over IMS, end to end.
+
+```
+ OS or virtual device ── USB (MBIM, AT, audio) ── VirtualLTE ── RLS/UDP ── UERANSIM gNB ── 5G core ── IMS core
+```
+
+Despite its name, only 5G standalone is implemented: there is no LTE or EPC
+mode.
+
+- **New here?** Install the [packages](#installation), follow [Quick
+  start](#quick-start), then the [integration guide](docs/integration.md) for
+  UERANSIM, Open5GS, Kamailio and Cuttlefish.
+- **Upgrading from 0.3.0?** Manual steps are needed, or the instances no longer
+  register: [docs/upgrade.md](docs/upgrade.md).
+- **What works, what is not tested yet, and the known limits** are listed in
+  [docs/compatibility.md](docs/compatibility.md).
 
 ## Features
 
-- **5G NAS**: registration (SUCI, Authentication/Milenage, Security Mode), PDU
-  session establishment, periodic/mobility updates, graceful de-registration.
-- **User plane**: Ethernet/IP PDU data path over RLS, decoupled onto dedicated
-  RX/TX threads so throughput and ping latency do not track the USB control loop.
-- **USB CDC-MBIM frontend**: device caps, registration/packet-service state,
-  connect, IP configuration, SMS and voice services.
-- **AT port** (CDC-ACM): a V.250 / TS 27.007 / TS 27.005 command interpreter
-  over the same modem state as MBIM (identity, SIM, radio, registration, PDP
-  contexts, SMS in PDU and text mode, calls, unsolicited codes). Commands it
-  does not implement answer `ERROR`.
-- **USB Audio** (optional `mbim-acm-audio` profile): a UAC1 sound card,
-  8 kHz mono, carrying the call audio when no PCM socket client is connected.
-- **SMS over IMS** (userspace, no extra network interface): a dedicated IMS PDU
-  session, SIP `REGISTER` with AKA/MD5 digest, and SMS as SIP `MESSAGE`
-  (`application/vnd.3gpp.sms`) carrying 3GPP RP-DATA. Both **mobile-originated**
-  and **mobile-terminated** directions, including the RP-ACK.
+- **5G registration and sessions**: 5G-AKA, NAS security, registration
+  updates, service requests and paging, PDU sessions with QoS rules, network
+  back-off timers, recovery after a lost radio link.
+- **Mobile data** over MBIM.
+- **SMS over IMS**, sent and received, through MBIM, AT or the command line.
+- **Voice calls over IMS** (G.711), off by default, with the audio on a PCM
+  socket or a USB sound card.
+- **IMS security**: AKAv2-SHA-256 and AKAv1-MD5, and optional IPsec with the
+  P-CSCF for the registration, SMS and call signalling.
+- **Durable virtual USIM**: the sequence numbers of 5G and IMS authentication
+  survive a restart, so a replayed challenge is not answered twice.
+- **Two USB backends**: Linux Raw Gadget, or a built-in USB/IP server that needs
+  no kernel module on its host.
+- **`vlte`**, a command-line client with JSON output and events, and several
+  instances side by side on one host.
 
 ## Requirements
 
-- One USB backend:
-  - **Raw Gadget** (default, Linux only): the `raw_gadget` kernel module and a
-    UDC, e.g. the one of `dummy_hcd` for a fully virtual setup;
-  - **USB/IP** (Linux or macOS): no USB kernel module on the VirtualLTE host;
-    the host that uses the modem runs the standard Linux USB/IP client
-    (`usbip`, `vhci_hcd`). Needed for the audio profile (isochronous).
-- A reachable gNB (UERANSIM-compatible RLS endpoint) and a 5G core (e.g. Open5GS).
-- SMS over IMS additionally needs an IMS core: an `ims` DNN provisioned in the
-  SMF with a **P-CSCF** address, and a reachable P-CSCF / IP-SM-GW.
+- **Linux** with systemd for the packages (Debian 12, Ubuntu 24.04; amd64 and
+  arm64). macOS can build and run it for development, with USB/IP only.
+- **A USB backend**, either:
+  - Raw Gadget (the default, Linux only): the `raw_gadget` kernel module and a
+    USB device controller, for example the virtual one of `dummy_hcd`;
+  - USB/IP: the host that uses the modem runs the standard Linux client
+    (`usbip`, `vhci_hcd`). It is required for the USB sound card.
+- **A 5G network**: a gNB from the official UERANSIM v3.4.0 release, unmodified,
+  and a 5G core such as Open5GS.
+- **For SMS and calls**, an IMS core reached through an `ims` DNN that announces
+  a P-CSCF ([docs/ims.md](docs/ims.md#network-requirements)).
 
-## Building
+## Installation
 
-The IMS stack is built on **PJSIP/PJMEDIA 2.18** (pjproject). No distribution
-ships `libpjproject-dev`, so the pinned upstream release is built once,
-checksum-verified, into `third_party/pjproject` (ignored by git) and linked
-statically:
-
-```sh
-tools/build-pjproject.sh   # once: download, verify SHA-256, build, install
-make                       # produces ./virtuallte
-make check                 # unit and integration tests
-```
-
-The Makefile picks up `third_party/pjproject` automatically (any other
-`libpjproject` visible to `pkg-config` also works). On macOS
-(`brew install pjproject`) the same binary builds with the USB/IP backend
-only, and `make check` runs.
-
-## Debian package
+Take the packages of your distribution: those of Ubuntu 24.04 need a newer libc
+and do not install on Debian 12.
 
 ```sh
-dpkg-buildpackage -us -uc -b   # builds the pinned pjproject first if needed
-sudo apt install ../virtuallte_*.deb
+sudo apt install ./virtuallte_*.deb ./virtuallte-tools_*.deb
 ```
 
-The package installs:
+- `virtuallte`: the daemon, its systemd units, `virtuallte-usim` (the
+  administration of the USIM state, used through `vlte usim`) and a sample
+  configuration, `/etc/virtuallte/ue1.conf.example`.
+- `virtuallte-tools`: `vlte`, and the voice tools `vlte-voice` and
+  `vlte-audio`.
 
-- `/usr/sbin/virtuallte` — the executable.
-- `/lib/systemd/system/virtuallte@.service` — a systemd template, one unit per UE.
-- `/lib/systemd/system/virtuallte-gadget@.service` — loads `raw_gadget` (and
-  `dummy_hcd` for `driver=dummy_udc`) before a **Raw Gadget** instance only.
-- `/lib/systemd/system/virtuallte-attach@.service` — attaches a **USB/IP**
-  instance to the local `vhci_hcd` when its config sets `auto_attach=true`.
-- `/usr/libexec/virtuallte/usb-setup` — the helper behind both.
-- `/etc/modprobe.d/virtuallte.conf.example` — an **inert** CDC-driver blacklist (see below).
-- `/etc/virtuallte/ue1.conf.example` — a sample configuration.
+## Quick start
 
-> ℹ️ **CDC-driver blacklist — shipped disabled.**
-> `/etc/modprobe.d/virtuallte.conf.example` blacklists the host CDC drivers
-> (`cdc_acm`, `cdc_mbim`, `cdc_wdm`, `cdc_ncm`, `cdc_ether`, `usbnet`). It is
-> **not active** (modprobe.d only reads `*.conf`). Enable it only for the
-> **USBIP → QEMU** export workflow, where the *local* host must not grab the
-> virtual gadget:
-> ```sh
-> sudo cp /etc/modprobe.d/virtuallte.conf.example /etc/modprobe.d/virtuallte.conf
-> sudo update-initramfs -u   # then reboot
-> ```
-> **Do not enable it on a host that needs its own local USB modems.**
-
-## Running
-
-### As a systemd service (recommended)
-
-The service is a **template**: the instance name maps to a config file in
-`/etc/virtuallte/`. For an instance `ue1`:
+Each modem is an **instance** with its own configuration file. For an instance
+named `ue1`:
 
 ```sh
 sudo cp /etc/virtuallte/ue1.conf.example /etc/virtuallte/ue1.conf
-sudo editor /etc/virtuallte/ue1.conf            # set SIM, MCC/MNC, gNB address…
+sudo editor /etc/virtuallte/ue1.conf
+```
+
+Set at least the subscriber (`[sim] imsi`, `mnc_length`, `key`, `opc`), the
+network (`[network] mcc`, `mnc`, `dnn`) and the gNB (`[ran] gnb_address`). Then
+declare the USIM and start the instance:
+
+```sh
+sudo vlte usim declare-new IMSI confirm         # new secrets only, see below
 sudo systemctl enable --now virtuallte@ue1
+sudo usermod -aG virtuallte "$USER"             # vlte without root; log in again
+vlte -i ue1 status
+```
+
+`declare-new` states that the K and OPc of this subscriber have never been used
+to authenticate anywhere. If they have, the instance does not register until
+their sequence number is imported or they are renewed:
+[docs/usim.md](docs/usim.md#setting-up-a-usim).
+
+For more modems, add `ue2.conf` and start `virtuallte@ue2`. Names are lower case
+(`[a-z0-9][a-z0-9_-]{0,31}`), and each USB/IP instance needs its own
+`[usbip] port`.
+
+Some commands to go on with:
+
+```sh
+vlte list                                        # the instances of this host
+vlte -i ue1 sms send +12025550101 hello
+vlte -i ue1 voice dial +12025550101 --wait       # needs [voice] enabled=true
+vlte -i ue1 monitor                              # follow the events
 journalctl -u virtuallte@ue1 -f
 ```
 
-Run several UEs by creating more config files (`ue2.conf`, …) and enabling
-`virtuallte@ue2`, etc. Give each USB/IP instance its own `[usbip] port`.
+### USB/IP
 
-Per instance, systemd prepares the host for its backend: Raw Gadget instances
-get `raw_gadget` (and `dummy_hcd`) loaded first; a USB/IP instance with
-`[usbip] auto_attach=true` is attached to this host's `vhci_hcd` once
-started (the `usbip` package is then needed) and detached before it stops.
-Each instance only ever detaches its own device.
-
-### Manually
+With `[usb] backend=usbip`, the modem is served over TCP. Set
+`[usbip] auto_attach=true` to attach it to the same host, or attach it from
+another Linux host:
 
 ```sh
-# Raw Gadget backend
-sudo modprobe raw_gadget dummy_hcd
-sudo ./virtuallte --config /etc/virtuallte/ue1.conf
-
-# USB/IP backend ([usb] backend=usbip): the server itself needs no root
-# and no kernel module (default configuration)
-./virtuallte --config ue1.conf
-# on the Linux host using the modem (package usbip):
 sudo modprobe vhci-hcd
-sudo usbip --tcp-port 3240 attach -r <server> -b 1-1   # [usbip] port, busid
-sudo usbip port                                         # find the port to...
-sudo usbip detach -p <port>                             # ...detach it
+sudo usbip --tcp-port 3240 attach -r <server> -b 1-1
 ```
 
-### USB backends and profiles
+USB/IP has no authentication: the server listens on `127.0.0.1` by default, and
+should serve other hosts on a trusted network only. See
+[docs/usb.md](docs/usb.md).
 
-`[usb] backend` selects the transport, `[usb] profile` the composition; any
-profile works with any backend that can carry it:
+### Without systemd
 
-| profile | interfaces | backend |
-|---|---|---|
-| `mbim-acm` (default, alias `mbim`) | 0-1 MBIM, 2-3 CDC-ACM AT port; byte-identical to the historical device | both |
-| `mbim-acm-audio` | the same, plus 4-6 USB Audio Class 1 | USB/IP (isochronous) |
+```sh
+sudo modprobe raw_gadget
+sudo modprobe dummy_hcd
+sudo ./virtuallte --config /etc/virtuallte/ue1.conf      # Raw Gadget needs root
+./virtuallte --config ue1.conf                           # USB/IP does not
+```
 
-Both use 2c7c:0800 by default (`[usb] vid`/`pid` change it). The USB/IP
-server listens on `127.0.0.1:3240` by default; set `[usbip] listen` to serve
-other hosts (USB/IP has no authentication: use a trusted network). The call
-audio goes to a connected PCM socket client first (`[voice] audio_socket`,
-the Cuttlefish contract), otherwise to the USB sound card while the host
-streams.
+The USIM is then set up by hand: [docs/usim.md](docs/usim.md#without-systemd).
+
+### Passing the modem to a virtual machine
+
+`/etc/modprobe.d/virtuallte.conf.example` is a blacklist of the CDC drivers, for
+hosts that must not use the modem themselves because they pass it to a virtual
+machine. It is inactive as shipped. Do not enable it on a host that has its own
+USB modems.
+
+```sh
+sudo cp /etc/modprobe.d/virtuallte.conf.example /etc/modprobe.d/virtuallte.conf
+sudo update-initramfs -u   # then reboot
+```
 
 ## Configuration
 
-INI-style file. See `/etc/virtuallte/ue1.conf.example` for a complete sample.
-Key sections:
+An INI file per instance. Every key and its default are in
+[docs/configuration.md](docs/configuration.md).
 
-| Section            | Purpose                                                        |
-|--------------------|---------------------------------------------------------------|
-| `[device]`         | IMEI and device identity strings.                             |
-| `[sim]`            | IMSI, ICCID, Ki (`key`), `opc`, `amf`.                        |
-| `[network]`        | `mcc`, `mnc`, `dnn`, operator name, `pdu_type`, `slice_sst`.  |
-| `[ran]`            | `gnb_address`, `gnb_port` (RLS, default 4997).                |
-| `[backend]`        | `mode=real`.                                                  |
-| `[ims]`            | `enabled` — enable IMS (SMS, voice); `realm`/`impi`/`impu` overrides. |
-| `[sms]`            | `enabled`, `transport` (`ims`), `sca` (default SMSC address), `smsc_psi`. |
-| `[voice]`          | `enabled` — IMS voice (MMTel); `audio_socket` — PCM socket path, `audio_socket_mode` (default `0660`). See [docs/ims-voice.md](docs/ims-voice.md). |
-| `[logging]`        | global `level`; `[logging.domains]` for per-domain levels.    |
+| Section | Purpose |
+|---|---|
+| `[device]` | IMEI and identity strings of the modem |
+| `[sim]` | Subscriber: IMSI, MNC length, K, OPc, optional number |
+| `[network]` | Serving PLMN, data DNN, operator name, slice |
+| `[data]` | Automatic reconnection of the data session |
+| `[ran]` | Address of the gNB, UERANSIM protocol version |
+| `[ims]`, `[sms]`, `[voice]` | IMS registration and IPsec, SMS, calls |
+| `[usb]`, `[raw_gadget]`, `[usbip]` | USB backend, profile and identifiers |
+| `[pcap]`, `[logging]`, `[diag]`, `[debug]` | Captures, logs, diagnostics |
 
-Log domains include `mbim`, `ran`, `mm`, `sm`, `up`, `rrc`, `nas`, `ims`.
+Debug logs, captures and the crypto diagnostic may contain subscriber data or
+keys. They are off by default.
 
-## SMS over IMS — network side
+## Building from source
 
-SMS over IMS only works if the network can deliver it. In Open5GS `smf.yaml`,
-the `ims` DNN must advertise a P-CSCF, and that P-CSCF must be IP-reachable from
-the UPF data network and able to route SIP `MESSAGE` to an IP-SM-GW / SMSC:
-
-```yaml
-  session:
-    - subnet: 10.46.0.0/16
-      gateway: 10.46.0.1
-      dnn: ims
-  p-cscf:
-    - 10.46.0.10
+```sh
+sudo apt install build-essential pkg-config libssl-dev curl ca-certificates python3
+make pjproject   # once: download, verify and build the pinned PJSIP
+make             # ./virtuallte and ./virtuallte-usim
+make check       # unit and integration tests
 ```
+
+The IMS stack uses PJSIP 2.18, which Debian and Ubuntu do not package. `make
+pjproject` builds the pinned upstream release into `third_party/pjproject`; it
+is the only target that uses the network. OpenSSL 3.0 or later is needed.
+
+`sudo make install` installs the daemon, the units and the tools. With
+`DESTDIR`, run `systemd-sysusers` and `systemd-tmpfiles --create` on the target
+afterwards. To build the Debian packages:
+
+```sh
+sudo apt install debhelper
+dpkg-buildpackage -us -uc -b
+```
+
+On macOS: `brew install pkg-config pjproject`, then `make`. More in
+[docs/development.md](docs/development.md).
+
+## Documentation
+
+| Getting started | |
+|---|---|
+| [integration.md](docs/integration.md) | Connecting UERANSIM, Open5GS, Kamailio and Cuttlefish; troubleshooting |
+| [compatibility.md](docs/compatibility.md) | Tested versions and functions, known limitations |
+| [upgrade.md](docs/upgrade.md) | Upgrading from 0.3.0 |
+
+| Reference | |
+|---|---|
+| [configuration.md](docs/configuration.md) | Every configuration key |
+| [cli.md](docs/cli.md) | The `vlte` command |
+| [usim.md](docs/usim.md) | The virtual USIM: setup, recovery, stored data |
+| [usb.md](docs/usb.md) | USB backends and profiles, AT port, sound card |
+| [mbim.md](docs/mbim.md) | What an MBIM host sees |
+| [at-commands.md](docs/at-commands.md) | AT commands for attach, data and registration |
+| [ims.md](docs/ims.md) | IMS registration, IPsec, SMS |
+| [ims-voice.md](docs/ims-voice.md) | Voice calls and their audio |
+
+| For developers | |
+|---|---|
+| [architecture.md](docs/architecture.md) | Components, threads, data paths |
+| [control-protocol.md](docs/control-protocol.md) | Driving an instance from a program |
+| [ims-protocol.md](docs/ims-protocol.md) | IMS timers, retries, IPsec, for reading a SIP trace |
+| [development.md](docs/development.md) | Building, tests, benchmark |
 
 ## License
 
 VirtualLTE is licensed under the **GNU Affero General Public License v3.0 or
-later** (AGPL-3.0-or-later). See the [`LICENSE`](LICENSE) file for the full text.
+later** (AGPL-3.0-or-later). See [`LICENSE`](LICENSE).
