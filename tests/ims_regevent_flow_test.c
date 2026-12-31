@@ -86,6 +86,13 @@ static int regsub_active(void *ud)
     return info(ud).regsub_active;
 }
 
+/* The worker publishes what it did at the end of its pass, after the REGISTER
+ * the peer sees. */
+static int deactivated_seen(void *ud)
+{
+    return info(ud).regevent_last == IMS_REGEVENT_ACT_DEACTIVATED;
+}
+
 /*
  * A service on the scaled clock, REGISTERs accepted (lifetime `expires_s`,
  * 0: the requested one), SUBSCRIBEs as `sub` says (NULL: the peer's own
@@ -1064,6 +1071,7 @@ static void test_notify_terminated_reregisters(void)
            (unsigned long long)(r1.first_ms - t));
     assert(r1.first_ms - t < 300);
     assert(strcmp(r0.call_id, r1.call_id) != 0 && r1.cseq == 1);
+    assert(wait_until(deactivated_seen, svc, 1000) == 0);
     assert(wait_until(is_registered, svc, 1000) == 0);
     i = info(svc);
     assert(i.loss.reason == IMS_REG_LOSS_NETWORK && i.failures == 0);
@@ -1205,7 +1213,7 @@ static void test_notify_match_via_pau_identity(void)
     assert(peer_send_notify(&peer, "active", doc) == 0);
     assert(notify_answer(&peer) == 200);
     assert(wait_count(&peer, "REGISTER", 2, 1000) == 0);
-    assert(info(svc).regevent_last == IMS_REGEVENT_ACT_DEACTIVATED);
+    assert(wait_until(deactivated_seen, svc, 1000) == 0);
     printf("  deactivated through the P-Associated-URI identities: REGISTER "
            "%llu ms later\n", (unsigned long long)(test_now_ms() - t));
     finish(svc);

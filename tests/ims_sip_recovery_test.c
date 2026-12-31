@@ -2234,6 +2234,17 @@ static void test_register_timer_f_tries_next_pcscf(void)
     printf("test_register_timer_f_tries_next_pcscf: ok\n");
 }
 
+/* Registered via B, both read from one publication of the worker. A
+ * P-CSCF change from a registration via A never withdraws "registered":
+ * waiting for it alone ends at once, before the worker has published the
+ * P-CSCF it moved to. */
+static int registered_via_pb(void *ud)
+{
+    struct ims_service_reg_info i = info(ud);
+
+    return i.registered && i.pcscf_in_use && (i.pcscf_used.family == 4 && !memcmp(i.pcscf_used.b, k_pb, 4));
+}
+
 /*
  * On the wire: registered via A, a MESSAGE answered 503 with Retry-After
  * 33 s (above Timer F): the contact is not bound, A "unavailable for the
@@ -2262,7 +2273,7 @@ static void test_non_register_503_retry_after_uses_other_pcscf(void)
     assert(sms_result(svc, submit_sms(svc), 1000) ==
            IMS_SMS_RESULT_SEND_FAILED);
     assert(register_count_at_least(&peer, 2, 1000) == 0);
-    assert(wait_until(is_registered, svc, 1000) == 0);
+    assert(wait_until(registered_via_pb, svc, 1000) == 0);
     i = info(svc);
     /* Lost (the generation moved twice: down, then up again). */
     assert(i.generation >= gen0 + 2 && i.loss.reason == IMS_REG_LOSS_UNAVAILABLE &&
@@ -2491,17 +2502,6 @@ static void test_coalesced_pdu_release_drops_binding(void)
         assert(k == 0 || strcmp(t.call_id, t0.call_id) != 0);
     finish(svc);
     printf("test_coalesced_pdu_release_drops_binding: ok\n");
-}
-
-/* Registered via B, both read from one publication of the worker. A
- * P-CSCF change from a registration via A never withdraws "registered":
- * waiting for it alone ends at once, before the worker has published the
- * P-CSCF it moved to. */
-static int registered_via_pb(void *ud)
-{
-    struct ims_service_reg_info i = info(ud);
-
-    return i.registered && i.pcscf_in_use && (i.pcscf_used.family == 4 && !memcmp(i.pcscf_used.b, k_pb, 4));
 }
 
 /*
