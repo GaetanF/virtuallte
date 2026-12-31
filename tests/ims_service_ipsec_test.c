@@ -891,14 +891,19 @@ static void test_mac_checked_before_security_server(void)
 {
     static struct sip_peer peer;
     struct ims_service *svc = sec_make(&peer, NULL, "Security-Server: x;;;\r\n", true);
-    struct peer_msg r1, r2;
+    struct peer_msg r1, r2, r3;
 
     peer_activate(&peer);
     assert(peer_wait(&peer, "REGISTER", 2000, &r1) == 0);
     assert(peer_wait(&peer, "REGISTER", 1000, &r2) == 0);
     assert(same_call_id(&r1, &r2) && empty_response(&r2));
-    WAIT_REG(svc, ri.failures == 0 && !ri.loss.sec_agree);
-    WAIT_INFO(svc, i.status.state == IMS_IPSEC_OFFERED);
+    /* Every challenge is refused: the third one ends the registration, as an
+     * authentication failure. */
+    assert(peer_wait(&peer, "REGISTER", 1000, &r3) == 0);
+    assert(same_call_id(&r1, &r3) && empty_response(&r3));
+    WAIT_REG(svc, ri.failures == 1 && ri.loss.on_register &&
+                  ri.loss.status == 401 && !ri.loss.sec_agree);
+    WAIT_INFO(svc, i.status.state == IMS_IPSEC_OFFERED && i.status.n_sets == 0);
     finish(svc, NULL);
     printf("test_mac_checked_before_security_server: ok\n");
 }
