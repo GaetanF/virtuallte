@@ -1,3 +1,15 @@
+virtuallte (0.3.2) unstable; urgency=medium
+
+  * With the official UERANSIM gNB, set the DNNs to IPv4 in the core before
+    upgrading: see /usr/share/doc/virtuallte/docs/upgrade.md.
+  * Data and IMS sessions can be IPv4, IPv6 or both. The host asks for the
+    type (MBIM, AT+CGDCONT) and the network decides.
+  * MBIM, AT, vlte: report the session type and the IPv6 address.
+  * IMS: SIP, calls, SMS and IPsec over IPv6, with IPv6 fragments.
+  * [network] pdu_type is ignored.
+
+ -- Gaëtan Ferez <gaetan@ferez.fr>  Thu, 31 Dec 2026 16:41:37 +0100
+
 virtuallte (0.3.1) unstable; urgency=medium
 
   * Upgrading from 0.3.0 needs manual steps, or the instances no longer
