@@ -5,6 +5,7 @@
 # network allows. IMS registers with the first P-CSCF given: the IPv6 one where
 # there are two, unless the IPv6 address never comes ("nora": both types, no
 # Router Advertisement), when it falls to the IPv4 one after a bounded wait.
+# The "-ipsec" ones have ipsec=required, against the registrar with IMS AKA.
 # One daemon and one fake_core per type, on USIM states in a scratch tree as
 # in vlte_sti_instances_test.sh.
 # Linux only (the daemon does not build elsewhere).
@@ -38,8 +39,13 @@ mkdir -m 0700 "$TMP/usim" "$TMP/state"
 "$ADMIN" setup-host > "$TMP/admin.log" 2>&1 || fail "setup-host"
 
 n=1
-for type in ipv4 ipv6 ipv4v6 nora; do
-    case $type in nora) allow="ipv4v6 --no-ra" ;; *) allow=$type ;; esac
+for type in ipv4 ipv6 ipv4v6 nora ipv6-ipsec ipv4v6-ipsec; do
+    ipsec=disabled
+    case $type in
+    nora) allow="ipv4v6 --no-ra" ;;
+    *-ipsec) allow="${type%-ipsec} --ims-ipsec" ipsec=required ;;
+    *) allow=$type ;;
+    esac
     PORTS=$(python3 -I -c '
 import socket
 t = socket.socket(); t.bind(("127.0.0.1", 0))
@@ -64,7 +70,7 @@ gnb_address=127.0.0.1
 gnb_port=${PORTS#* }
 [ims]
 enabled=true
-ipsec=disabled
+ipsec=$ipsec
 [voice]
 enabled=false
 [usb]
@@ -90,7 +96,8 @@ done
 python3 -I - "$VLTE_BIN" <<'PY_END' || fail "the sessions are not the ones expected"
 import json, subprocess, sys, time
 V4, V6 = {"ipv4"}, {"ipv6", "ipv6_prefix_len", "gateway6"}
-want = {"ipv4": V4, "ipv6": V6, "ipv4v6": V4 | V6, "nora": V4}
+want = {"ipv4": V4, "ipv6": V6, "ipv4v6": V4 | V6, "nora": V4,
+        "ipv6-ipsec": V6, "ipv4v6-ipsec": V4 | V6}
 on, last, end = set(), {}, time.monotonic() + 60
 
 def vlte(name, *args):
@@ -108,7 +115,8 @@ while want and time.monotonic() < end:
             continue
         last[name] = d = json.loads(r.stdout)["data"]
         if d["state"] == "active" and want[name] <= d.keys():
-            assert d["type"] == ("ipv4v6" if name == "nora" else name) and (V4 | V6) & d.keys() == want[name], d
+            kind = "ipv4v6" if name == "nora" else name.removesuffix("-ipsec")
+            assert d["type"] == kind and (V4 | V6) & d.keys() == want[name], d
             ims = vlte(name, "--json", "ims", "status")
             ims = json.loads(ims.stdout) if ims.returncode == 0 else {}
             if not ims.get("registered"):
@@ -116,6 +124,8 @@ while want and time.monotonic() < end:
                 time.sleep(0.1)
                 continue
             assert ims["pcscf"] == ("10.46.255.1" if name in ("ipv4", "nora") else "2001:db8:ffff::1"), ims
+            if name.endswith("-ipsec"):
+                assert ims["ipsec"]["state"] == "established" and ims["ipsec"]["n_sets"] == 1, ims
             if "ipv6" in d:
                 assert d["ipv6"].startswith("2001:db8:45:") and d["gateway6"].startswith("fe80:"), d
             print(name, "->", {k: d[k] for k in sorted((V4 | V6) & d.keys())},
