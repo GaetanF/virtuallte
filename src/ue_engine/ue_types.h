@@ -180,6 +180,8 @@ struct ue_engine_runtime_ip {
     uint8_t ipv6_iid[8];        /* the interface identifier it gave */
     bool has_ipv6;              /* a prefix was advertised: ipv6_addr, a /64,
                                  * ipv6_gw and ipv6_mtu are set */
+    bool ipv6_awaited;          /* none yet, and the first one may still come
+                                 * (UE_SLAAC_RS_FIRST_MS from the Accept) */
     uint8_t ipv6_addr[16];
     uint8_t ipv6_gw[16];        /* the router's link-local address */
     uint32_t ipv6_mtu;

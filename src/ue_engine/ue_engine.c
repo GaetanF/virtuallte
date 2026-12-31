@@ -3091,6 +3091,7 @@ static void engine_ip_from_accept(struct ue_engine_runtime_ip *ip,
     }
     memcpy(ip->ipv6_iid, ev->ipv6_iid, 8);
     ip->has_ipv6 = false;
+    ip->ipv6_awaited = type == 2 || type == 3;
     memset(ip->ipv6_addr, 0, 16);
     memcpy(ip->dns6, ev->dns_ipv6, 16);
     ip->dns6_nas = ev->has_dns6;
@@ -3105,6 +3106,7 @@ static void engine_ipv6_update(struct ue_context *ctx)
     for (int k = 0; k < 2; k++) {
         struct ue_sm_ctx *sm = k ? &ctx->sm_ims : &ctx->sm;
         struct ue_engine_runtime_ip *ip = k ? &ctx->ims_ip : &sm->ip;
+        struct ue_engine_runtime_ip was = *ip;
         struct ue_ip_addr a;
 
         if (sm->state != UE_SM_ACTIVE || sm->psi < 1 || sm->psi > 15 ||
@@ -3114,7 +3116,9 @@ static void engine_ipv6_update(struct ue_context *ctx)
         a = ue_ip_v6(ip->ipv6_addr);
         LOG_INF(SM, "%s session IPv6 address: %s", k ? "IMS" : "host",
                 ip->has_ipv6 ? ue_ip_str(&a, t, sizeof(t)) : "none");
-        if (!k)
+        /* The end of the wait alone is no news for the host. */
+        was.ipv6_awaited = ip->ipv6_awaited;
+        if (!k && memcmp(&was, ip, sizeof(was)) != 0)
             ctx->host_ip_gen++;
         ctx->changed_flags |= UE_ENGINE_CHANGED_IP;
         engine_refresh_snapshot(ctx);

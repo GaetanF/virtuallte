@@ -831,6 +831,7 @@ void ue_up_get_ipv6(struct ue_up_ctx *up, int psi, struct ue_engine_runtime_ip *
 
     pthread_mutex_lock(&up->lock);
     ip->has_ipv6 = a->has_addr;
+    ip->ipv6_awaited = a->first_until_ms != 0;
     memcpy(ip->ipv6_addr, a->has_addr ? a->addr : none, 16);
     memcpy(ip->ipv6_gw, a->has_addr ? a->router : none, 16);
     ip->ipv6_mtu = a->mtu && a->mtu < ip->mtu ? a->mtu : ip->mtu;

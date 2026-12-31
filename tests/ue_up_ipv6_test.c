@@ -161,6 +161,27 @@ static void test_dns(void)
     puts("test_dns: ok");
 }
 
+/* An IPv6 datagram over the MTU is dropped, never cut as an IPv4 one. */
+static void test_over_mtu(void)
+{
+    static uint8_t p[1501] = { 0x60, [6] = 17, [7] = 64 };
+    unsigned n;
+
+    setup(2);
+    ue_up_tick(&g_rig.up, mono_now_ms());
+    wait_uls(2);
+    p[4] = (sizeof(p) - 40) >> 8;
+    p[5] = (sizeof(p) - 40) & 0xff;
+    n = uls();
+    assert(ue_up_send_internal_uplink(&g_rig.up, PSI_IMS, p, sizeof(p)) < 0);
+    p[5]--;
+    assert(ue_up_send_internal_uplink(&g_rig.up, PSI_IMS, p, sizeof(p) - 1) == 0);
+    wait_uls(n + 1);
+    assert(uls() == n + 1);
+    up_rig_stop(&g_rig);
+    puts("test_over_mtu: ok");
+}
+
 /* A solicitation due while the user plane is released asks for it, once. */
 static void test_released(void)
 {
@@ -174,7 +195,9 @@ static void test_released(void)
     assert(atomic_load(&g_wakes) == 1 && uls() == 0);
     assert(ue_up_ul_pending_psis(&g_rig.up) == (1u << PSI_NET | 1u << PSI_IMS));
     assert(g_rig.up.ul_dropped_suspended == 0);
-    assert(ue_up_next_deadline(&g_rig.up) == UINT64_MAX);
+    /* What is left is the end of the wait for the first address. */
+    assert(ue_up_next_deadline(&g_rig.up) > now + 3000 &&
+           ue_up_next_deadline(&g_rig.up) <= now + 4000);
     ue_up_tick(&g_rig.up, now + 1);
     assert(atomic_load(&g_wakes) == 1);
     ue_up_resume(&g_rig.up);
@@ -190,6 +213,7 @@ int main(void)
     test_ipv4_session_solicits_nothing();
     test_prefix_and_neighbors();
     test_dns();
+    test_over_mtu();
     test_released();
     puts("ue_up_ipv6_test: OK");
     return 0;

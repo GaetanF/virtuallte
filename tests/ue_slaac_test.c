@@ -79,10 +79,12 @@ static void test_solicitations(void)
     uint64_t at = 1000, wait = 4000;
     bool ch = false;
 
-    /* Not while the session cannot send; due at once when it can. */
-    assert(ue_slaac_deadline(&s, false) == UINT64_MAX);
+    /* Not while the session cannot send (the wait for the first address runs
+     * all the same); due at once when it can. */
+    assert(ue_slaac_deadline(&s, false) == 5000);
     assert(ue_slaac_tick(&s, 5000, false, out, &ch) == 0);
     s = started(1000);
+    ch = false;
     for (int i = 0; i < 14; i++) {
         assert(ue_slaac_deadline(&s, true) == at);
         assert(ue_slaac_tick(&s, at - 1, true, out, &ch) == 0 || i == 0);
@@ -92,10 +94,38 @@ static void test_solicitations(void)
         assert(out[40] == 133 && out[7] == 255 && !memcmp(out + 24, routers, 16));
         assert(out[8] == 0xfe && out[9] == 0x80 && !memcmp(out + 16, IID, 8));
         assert(nd_csum(out, 8) == 0);
+        assert(ch == (i == 1));     /* the first wait is over */
+        ch = false;
         at += wait;
         wait = wait * 2 > 3600000 ? 3600000 : wait * 2;
     }
-    assert(!ch && !s.has_addr);
+    assert(!s.has_addr);
+}
+
+/* The first address is worth a wait of 4 s: it ends once, by the address or
+ * by the time, whether or not the session can send. */
+static void test_first_wait(void)
+{
+    struct ue_slaac s = started(1000);
+    struct ra r = ra_new();
+    uint8_t out[UE_SLAAC_PKT_MAX];
+    bool ch = false;
+
+    assert(s.first_until_ms == 5000);
+    (void)ue_slaac_tick(&s, 4999, false, out, &ch);
+    assert(!ch && s.first_until_ms);
+    (void)ue_slaac_tick(&s, 5000, false, out, &ch);
+    assert(ch && !s.first_until_ms && ue_slaac_deadline(&s, false) == UINT64_MAX);
+    ch = false;
+    (void)ue_slaac_tick(&s, 9000, false, out, &ch);
+    assert(!ch);
+
+    s = started(1000);
+    ra_prefix(&r, P1, 10, 10);
+    assert(feed(&s, &r, 2000) && !s.first_until_ms);
+    /* Expired: no new wait. */
+    (void)ue_slaac_tick(&s, 12000, false, out, &ch);
+    assert(ch && !s.has_addr && !s.first_until_ms);
 }
 
 static void test_prefix_taken(void)
@@ -253,6 +283,7 @@ static void test_not_ours(void)
 int main(void)
 {
     test_solicitations();
+    test_first_wait();
     test_prefix_taken();
     test_prefix_moves();
     test_lifetimes();

@@ -30,6 +30,8 @@ struct ue_slaac {
     uint64_t rs_at_ms;          /* the next solicitation, UINT64_MAX: none */
     uint32_t rs_wait_ms;        /* the wait after it */
     unsigned rs_sent;           /* since the last usable advertisement */
+    uint64_t first_until_ms;    /* how long the first address is worth a
+                                 * wait, 0: it came, or that time is over */
 
     bool has_addr;
     uint8_t addr[16];           /* the prefix and the interface identifier */
@@ -47,7 +49,8 @@ void ue_slaac_stop(struct ue_slaac *s);
 /*
  * What is due at now_ms. Returns the length of the Router Solicitation put in
  * out (UE_SLAAC_PKT_MAX bytes), 0 for none. can_send false: none is built, it
- * stays due. *changed is set when the address expired, else left as it is.
+ * stays due. *changed is set when the address expired or first_until_ms ended,
+ * else left as it is.
  */
 size_t ue_slaac_tick(struct ue_slaac *s, uint64_t now_ms, bool can_send,
                      uint8_t *out, bool *changed);

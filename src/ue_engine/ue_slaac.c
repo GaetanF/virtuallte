@@ -72,6 +72,7 @@ void ue_slaac_start(struct ue_slaac *s, const uint8_t iid[8], uint64_t now_ms)
     s->lla[0] = 0xfe;
     s->lla[1] = 0x80;
     memcpy(s->lla + 8, iid, 8);
+    s->first_until_ms = now_ms + UE_SLAAC_RS_FIRST_MS;
     solicit_from(s, now_ms);
 }
 
@@ -92,6 +93,10 @@ size_t ue_slaac_tick(struct ue_slaac *s, uint64_t now_ms, bool can_send,
         if (s->rs_sent == 0)
             solicit_from(s, now_ms);
     }
+    if (s->first_until_ms && now_ms >= s->first_until_ms) {
+        s->first_until_ms = 0;
+        *changed = true;
+    }
     if (!can_send || now_ms < s->rs_at_ms)
         return 0;
     s->rs_sent++;
@@ -111,6 +116,8 @@ uint64_t ue_slaac_deadline(const struct ue_slaac *s, bool can_send)
         return at;
     if (s->has_addr)
         at = s->valid_until_ms;
+    if (s->first_until_ms && s->first_until_ms < at)
+        at = s->first_until_ms;
     if (can_send && s->rs_at_ms < at)
         at = s->rs_at_ms;
     return at;
@@ -179,6 +186,7 @@ static void on_advert(struct ue_slaac *s, const uint8_t src[16],
         memcpy(s->addr, addr, 16);
         memcpy(s->router, src, 16);
         s->has_addr = true;
+        s->first_until_ms = 0;
         s->valid_until_ms = until(valid, now_ms);
         /* Asked again when it stops being preferred, the address still
          * valid meanwhile; one no longer preferred, when it ends. */

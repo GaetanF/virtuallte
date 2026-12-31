@@ -22355,9 +22355,11 @@ static void test_ipv6_ims_session(void)
         assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE && r.e.ctx.ims_ip.pdu_type == type);
         assert(r.e.ctx.ims_pcscf_n == type - 1);
         assert(r.e.ctx.ims_pcscf_list[type - 2].family == 6);
+        assert(r.e.ctx.ims_ip.ipv6_awaited);
         rig_send_dl_data(&r, psi, ra, nd_router_advert(ra, p1, ND_FOREVER, ND_FOREVER));
         assert(rig_pump(&r, 3000, ims_has_ipv6));
         assert(!memcmp(r.e.ctx.ims_ip.ipv6_addr, p1, 8) && !r.e.ctx.sm.ip.has_ipv6);
+        assert(!r.e.ctx.ims_ip.ipv6_awaited);
         (void)ue_engine_set_radio(&r.e, false);
         assert(!r.e.ctx.ims_ip.has_ipv6);
         rig_deinit(&r);
