@@ -78,7 +78,7 @@ TESTS += ue_usim_sqn_test usim_state_bridge_test
 TESTS += ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_flow_test
 TESTS += esp_test_peer_test ims_service_ipsec_test ims_ipsec_enable_test
 TESTS += ipv4_frag_test ue_up_frag_test
-TESTS += ue_ip_addr_test
+TESTS += ue_ip_addr_test ue_slaac_test
 
 # --- PJSIP detection -------------------------------------------------------
 # The IMS SIP engine (src/ims_service/ims_sip_engine.c) is built on PJSIP, so
@@ -469,6 +469,9 @@ tests/ctl_cmd_test: tests/ctl_cmd_test.c tests/open_spy.c src/ctl/ctl_cmd.c src/
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(VLTE_VERSION_DEF) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_ip_addr_test: tests/ue_ip_addr_test.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ue_slaac_test: tests/ue_slaac_test.c tests/nd_test_peer.h src/ue_engine/ue_slaac.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ims_ip_test: tests/ims_ip_test.c src/ims_service/ims_ip.c
