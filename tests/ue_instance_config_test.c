@@ -154,7 +154,6 @@ static void test_load_file(void)
     assert(!strcmp(cfg.network.mnc, "01"));
     assert(!strcmp(cfg.network.dnn, "ims"));
     assert(!strcmp(cfg.network.operator_long, "VeryLongOperatorName"));
-    assert(!strcmp(cfg.network.pdu_type, "ipv4v6"));
     assert(cfg.network.slice_sst == 1);
     assert(!strcmp(cfg.ran.gnb_address, "10.0.0.1"));
     assert(cfg.ran.gnb_port == 38412);
@@ -1152,17 +1151,15 @@ static void test_op_needs_key(void)
     assert(!strstr(g_err, "nothex") && !strstr(g_err, SET1_OP));
 }
 
-/* The PDU type of a profile is kept as written, whitespace around it
- * aside: the mapping to the session type is case-insensitive and refuses
- * what it does not know, so the line's own spelling must reach it intact. */
+/* A file of an older version names a PDU session type: it loads, whatever the
+ * value. */
 static void test_pdu_type_line(void)
 {
     struct ue_instance_config cfg;
 
-    assert(load_snippet(&cfg, "[network]\npdu_type =  IPv4V6 \t\n") == 0);
-    assert(!strcmp(cfg.network.pdu_type, "IPv4V6"));
-    assert(load_snippet(&cfg, "[network]\npdu_type=IPV6\n") == 0);
-    assert(!strcmp(cfg.network.pdu_type, "IPV6"));
+    assert(load_snippet(&cfg, "[network]\npdu_type=ipv6\ndnn=a\n") == 0);
+    assert(!strcmp(cfg.network.dnn, "a"));
+    assert(load_snippet(&cfg, "[network]\npdu_type=other\n") == 0);
 }
 
 int main(void)

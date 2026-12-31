@@ -27,6 +27,7 @@ static struct {
     int attach_calls, attach_rc;
     bool attach_last;
     char connect_apn[64];
+    uint8_t connect_type;
     uint8_t sent[256];
     size_t sent_len;
     int send_rc;
@@ -43,9 +44,10 @@ static struct {
 static void f_view(void *u, struct at_modem_view *v) { (void)u; *v = m.v; }
 static int f_radio(void *u, bool on) { (void)u; m.radio_calls++; m.v.radio_on = on; return 0; }
 static int f_register(void *u) { (void)u; m.register_calls++; return 0; }
-static int f_connect(void *u, const char *apn)
+static int f_connect(void *u, const char *apn, uint8_t pdu_type)
 {
     (void)u;
+    m.connect_type = pdu_type;
     m.connect_calls++;
     snprintf(m.connect_apn, sizeof(m.connect_apn), "%s", apn);
     return m.connect_rc;
@@ -656,6 +658,12 @@ static void test_cgpaddr_current_ip(void)
     expect("AT+CGPADDR=1", "\r\n+CGPADDR: 1,\"10.45.0.7\"\r\n\r\nOK\r\n");
     expect("AT+CGPADDR", "\r\n+CGPADDR: 1,\"10.45.0.7\"\r\n+CGPADDR: 2\r\n\r\nOK\r\n");
     expect("AT+CGPADDR=2,1", "\r\n+CGPADDR: 2\r\n+CGPADDR: 1,\"10.45.0.7\"\r\n\r\nOK\r\n");
+    m.v.ipv6_addr[0] = 0x20; m.v.ipv6_addr[1] = 1; m.v.ipv6_addr[15] = 42;
+    expect("AT+CGPADDR=1", "\r\n+CGPADDR: 1,\"10.45.0.7\","
+           "\"32.1.0.0.0.0.0.0.0.0.0.0.0.0.0.42\"\r\n\r\nOK\r\n");
+    memset(m.v.ipv4_addr, 0, 4);
+    expect("AT+CGPADDR=1", "\r\n+CGPADDR: 1,"
+           "\"32.1.0.0.0.0.0.0.0.0.0.0.0.0.0.42\"\r\n\r\nOK\r\n");
     expect("AT+CGPADDR=?", "\r\n+CGPADDR: (1,2)\r\n\r\nOK\r\n");
     expect("AT+CMEE=1", "\r\nOK\r\n");
     expect("AT+CGPADDR=3", "\r\n+CME ERROR: 50\r\n");
@@ -880,20 +888,25 @@ static void test_pdp(void)
     new_session();
     expect("AT+CMEE=1", "\r\nOK\r\n");
     expect("AT+CGDCONT?", "\r\n+CGDCONT: 1,\"IPV4V6\",\"internet\",\"\",0,0\r\n\r\nOK\r\n");
-    expect("AT+CGDCONT=2,\"IP\",\"other\"", "\r\n+CME ERROR: 4\r\n");     /* type */
+    expect("AT+CGDCONT=?", "\r\n+CGDCONT: (1-4),\"IP\",,,(0),(0)\r\n"
+           "+CGDCONT: (1-4),\"IPV6\",,,(0),(0)\r\n"
+           "+CGDCONT: (1-4),\"IPV4V6\",,,(0),(0)\r\n\r\nOK\r\n");
+    expect("AT+CGDCONT=2,\"IP\",\"other\"", "\r\nOK\r\n");
+    expect("AT+CGDCONT?", "\r\n+CGDCONT: 1,\"IPV4V6\",\"internet\",\"\",0,0\r\n"
+           "+CGDCONT: 2,\"IP\",\"other\",\"\",0,0\r\n\r\nOK\r\n");
     expect("AT+CGDCONT=2,\"IPV4V6\",\"other\"", "\r\nOK\r\n");
-    /* <PDP_type> "IPV4V6" is the instance's, in any case (27.007 +CGDCONT);
-     * nothing longer, shorter or other is it */
+    /* <PDP_type> in any case; nothing longer, shorter or other. */
     expect("AT+CGDCONT=2,\"ipv4v6\",\"other\"", "\r\nOK\r\n");
     expect("AT+CGDCONT=2,\"Ipv4V6\",\"other\"", "\r\nOK\r\n");
     expect("AT+CGDCONT=2,\"IPV4V6X\",\"other\"", "\r\n+CME ERROR: 4\r\n");
     expect("AT+CGDCONT=2,\"IPV4\",\"other\"", "\r\n+CME ERROR: 4\r\n");
-    expect("AT+CGDCONT=2,\"IPV6\",\"other\"", "\r\n+CME ERROR: 4\r\n");
+    expect("AT+CGDCONT=2,\"IPV6\",\"other\"", "\r\nOK\r\n");
     expect("AT+CGACT?", "\r\n+CGACT: 1,0\r\n+CGACT: 2,0\r\n\r\nOK\r\n");
 
     /* Activation completes when the session is up. */
     expect("AT+CGACT=1,2", "");
     assert(m.connect_calls == 1 && !strcmp(m.connect_apn, "other"));
+    assert(m.connect_type == 2);                /* the context's: IPV6 */
     tick(50);
     assert(!strcmp(drain(), ""));
     m.v.data_state = AT_DATA_ACTIVE;
@@ -1915,8 +1928,7 @@ static void test_codec(void)
 int main(void)
 {
     reset_modem();
-    struct at_config cfg = { .operator_short = "Ella", .pdp_type = "IPV4V6",
-                             .default_apn = "internet" };
+    struct at_config cfg = { .operator_short = "Ella", .default_apn = "internet" };
     at = at_engine_create(&ops, NULL, &cfg);
     assert(at);
     test_codec();

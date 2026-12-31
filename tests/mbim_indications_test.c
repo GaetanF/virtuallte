@@ -268,15 +268,16 @@ static void test_connect_deactivated_indication_fields(void)
     assert(le32(p + 0) == 5);                   /* SessionId */
     assert(le32(p + 4) == 3);                   /* Deactivated */
     assert(le32(p + 8) == 0);                   /* no voice call */
-    assert(le32(p + 12) == 1);                  /* IPv4 */
+    assert(le32(p + 12) == 0);                  /* no session, no type */
     assert(!memcmp(p + 16, internet, 16));
     assert(le32(p + 32) == 36);                 /* NwError */
 
     memset(&c, 0, sizeof(c));
-    assert(mbim_indications_emit_connect_activated(capture_enqueue, &c, 5));
+    assert(mbim_indications_emit_connect_activated(capture_enqueue, &c, 5, 2));
     p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_CONNECT, 36);
     assert(le32(p + 0) == 5 && le32(p + 4) == 1 && le32(p + 32) == 0);
-    assert(!mbim_indications_emit_connect_activated(reject_enqueue, &c, 5));
+    assert(le32(p + 12) == 2);                  /* the type selected */
+    assert(!mbim_indications_emit_connect_activated(reject_enqueue, &c, 5, 2));
 }
 
 /* IP_CONFIGURATION (CID 15): MBIM_IP_CONFIGURATION_INFO, errata Table

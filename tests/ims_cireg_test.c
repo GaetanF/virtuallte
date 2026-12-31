@@ -125,7 +125,7 @@ static int is_registered(void *ud)
 static void start(struct sip_peer *peer)
 {
     struct ue_instance_config cfg;
-    const struct at_config acfg = { .pdp_type = "IP" };
+    const struct at_config acfg = { .default_apn = "internet" };
 
     ims_sip_engine_test_set_timers(&k_timers);
     ims_reg_test_set_backoff(1000, 60000);

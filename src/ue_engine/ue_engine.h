@@ -147,15 +147,19 @@ uint32_t ue_engine_set_desired(struct ue_engine *engine,
                                enum ue_session_kind kind, bool active,
                                const char *dnn);
 /*
- * The MBIM host's Activate: as ue_engine_set_desired(engine, UE_SESS_INTERNET,
- * true, dnn), with a wish that holds for one session. The host recovers its
+ * A host's Activate: as ue_engine_set_desired(engine, UE_SESS_INTERNET, true,
+ * dnn), naming the PDU session type it wants: 1 IPv4, 2 IPv6, 3 IPv4v6, 0 the
+ * one of the last request (IPv4v6 at the start). A session in place keeps its
+ * type.
+ * once: the MBIM host's, a wish that holds for one session. The host recovers its
  * session itself, so the session's end, whatever ended it, and the failure of
  * the establishment made under it (a reject, T3580's end, the radio switched
  * off) end the wish as well: the UE establishes nothing again for it, whatever
  * [data] auto_reconnect says. A later command of another host
  * (ue_engine_set_desired) makes the wish that host's.
  */
-uint32_t ue_engine_set_desired_once(struct ue_engine *engine, const char *dnn);
+uint32_t ue_engine_connect_host(struct ue_engine *engine, const char *dnn,
+                                uint8_t pdu_type, bool once);
 /*
  * The MBIM host's request failed on the host's side (its deadline passed):
  * the wish it wrote ends, as with ue_engine_set_desired(false) (a session in

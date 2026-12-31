@@ -35,6 +35,8 @@ uint32_t mbim_connect_parse_set(const uint8_t *ib, uint32_t ib_len,
     out->activate = (cmd == 1);
     if (ib_len >= 44)
         out->ip_type = get_le32(&ib[40]);
+    if (out->ip_type > MBIM_CONTEXT_IP_TYPE_IPV4_AND_IPV6)
+        return MBIM_STATUS_INVALID_PARAMETERS;
     if (ib_len < 16)
         return MBIM_STATUS_SUCCESS;
 
@@ -241,13 +243,14 @@ void mbim_connect_told_activated(struct modem_state *st)
 
 void mbim_connect_build_info(uint8_t out[MBIM_CONNECT_INFO_LEN],
                              uint32_t session_id, uint32_t activation_state,
-                             uint32_t nw_error)
+                             uint32_t ip_type, uint32_t nw_error)
 {
     memset(out, 0, MBIM_CONNECT_INFO_LEN);
     put_le32(&out[0], session_id);
     put_le32(&out[4], activation_state);
     put_le32(&out[8], 0);                          /* VoiceCallState: none */
-    put_le32(&out[12], MBIM_CONTEXT_IP_TYPE_IPV4); /* the engine is IPv4 */
+    put_le32(&out[12], activation_state == MBIM_ACTIVATION_STATE_ACTIVATED
+                           ? ip_type : 0);         /* Default */
     memcpy(&out[16], context_type_internet, 16);
     put_le32(&out[32], nw_error);
 }
@@ -255,7 +258,8 @@ void mbim_connect_build_info(uint8_t out[MBIM_CONNECT_INFO_LEN],
 uint32_t mbim_connect_build_done(uint8_t *out, uint32_t cap,
                                  const uint8_t cmd_header[48],
                                  uint32_t status, uint32_t session_id,
-                                 uint32_t activation_state, uint32_t nw_error)
+                                 uint32_t activation_state, uint32_t ip_type,
+                                 uint32_t nw_error)
 {
     const uint32_t len = 48 + MBIM_CONNECT_INFO_LEN;
 
@@ -270,6 +274,7 @@ uint32_t mbim_connect_build_done(uint8_t *out, uint32_t cap,
     memcpy(&out[20], &cmd_header[20], 20);         /* service UUID + CID */
     put_le32(&out[40], status);
     put_le32(&out[44], MBIM_CONNECT_INFO_LEN);
-    mbim_connect_build_info(&out[48], session_id, activation_state, nw_error);
+    mbim_connect_build_info(&out[48], session_id, activation_state, ip_type,
+                            nw_error);
     return len;
 }

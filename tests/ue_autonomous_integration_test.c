@@ -1016,7 +1016,7 @@ static void disconnect_then_reconnect(struct loopback *lb)
     assert(state_bridge_get_snapshot(&snap) == 0);
     assert(snap.sm_state == UE_SM_INACTIVE && snap.ims_pdu_active);
 
-    assert(state_bridge_request_connect("internet") == 0);
+    assert(state_bridge_request_connect("internet", 0) == 0);
     assert(loopback_pump(lb, 5000, both_up));
     assert(lb->internet_est == est_before + 1);
     assert(snapshot_matches(UE_SM_ACTIVE, &snap));
@@ -1750,7 +1750,7 @@ static void test_down_up_between_polls_seen(void)
     assert(state_bridge_request_disconnect() == 0);
     assert(loopback_pump(&lb, 3000, released_once));
     assert(snapshot_matches(UE_SM_INACTIVE, &snap));
-    assert(state_bridge_request_connect("internet") == 0);
+    assert(state_bridge_request_connect("internet", 0) == 0);
     assert(loopback_pump(&lb, 5000, both_up));
     assert(lb.internet_est == est_before + 1);
     assert(snapshot_matches(UE_SM_ACTIVE, &snap));
@@ -1929,7 +1929,7 @@ static void test_bridge_follows_advanced_clock(void)
     assert(snapshot_matches(UE_SM_INACTIVE, &snap));
 
     lb.core_silent = true;
-    assert(state_bridge_request_connect("internet") == 0);
+    assert(state_bridge_request_connect("internet", 0) == 0);
     /* The snapshot is refreshed under engine_lock by the step that sends
      * the request and arms T3580: ESTABLISHING seen and the request at the
      * gNB means armed. */
@@ -2018,7 +2018,7 @@ static void test_host_deadline_never_shortens_t3580(void)
     assert(state_bridge_request_disconnect() == 0);
     (void)loopback_pump(&lb, 3000, NULL);
     lb.core_silent = true;
-    assert(state_bridge_request_connect("internet") == 0);
+    assert(state_bridge_request_connect("internet", 0) == 0);
     lb.est_wanted = 1;
     assert(loopback_pump(&lb, 3000, est_count_reached));
     assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_desired);
@@ -2642,7 +2642,7 @@ static void test_session_release_keeps_packet_attached(void)
     assert(count_ind(seq, n, MBIM_BRIDGE_IND_REGISTER_DEREGISTERED) == 0);
 
     /* And the session coming back does not announce it either. */
-    assert(state_bridge_request_connect("internet") == 0);
+    assert(state_bridge_request_connect("internet", 0) == 0);
     assert(loopback_pump(&lb, 5000, both_up));
     assert(snapshot_matches(UE_SM_ACTIVE, &snap));
     n = drain_indications(seq, 16);
@@ -3407,7 +3407,7 @@ static void test_session_end_origin_published(void)
 
     /* Established again, then released by the UE's own request. */
     if (!lb.internet) {
-        assert(state_bridge_request_connect("internet") == 0);
+        assert(state_bridge_request_connect("internet", 0) == 0);
         assert(loopback_pump(&lb, 5000, both_up));
     }
     assert(loopback_pump(&lb, 100, NULL));
@@ -3953,7 +3953,7 @@ static void test_packet_service_set_and_cgatt_agree(void)
     assert(count_ind(seq, n, MBIM_BRIDGE_IND_PACKET_ATTACHED) == 1);
     assert(!g_modem_state.connect_activated);
     /* The CONNECT brings it back. */
-    assert(state_bridge_request_connect("internet") == 0);
+    assert(state_bridge_request_connect("internet", 0) == 0);
     assert(loopback_pump(&lb, 20000, both_up));
     assert(lb.internet_est == est + 1);
     printf("  packet service detach then attach: no registration while "
@@ -3993,19 +3993,19 @@ static void test_connect_under_network_backoff_answers_the_cause(void)
     asked = lb.internet_requests;
     assert(state_bridge_request_disconnect() == 0);
     assert(state_bridge_get_snapshot(&snap) == 0 && !snap.host_desired);
-    assert(state_bridge_request_connect("internet") ==
+    assert(state_bridge_request_connect("internet", 0) ==
            HOST_CONNECT_NW_BACKOFF(26));
     assert(state_bridge_get_snapshot(&snap) == 0 && snap.host_desired);
     /* Nothing leaves while the 4 s timer runs. */
     (void)loopback_pump(&lb, 2000, NULL);
     assert(lb.internet_requests == asked);
-    assert(state_bridge_request_connect("internet") ==
+    assert(state_bridge_request_connect("internet", 0) ==
            HOST_CONNECT_NW_BACKOFF(26));
     /* It ends, the core accepts, the wish brings the session up. */
     lb.internet_reject_cause = 0;
     assert(loopback_pump(&lb, 9000, internet_up));
     assert(lb.internet_requests == asked + 1);
-    assert(state_bridge_request_connect("internet") == 0);
+    assert(state_bridge_request_connect("internet", 0) == 0);
     printf("  a host command under a #26 back-off answers its cause, "
            "sends nothing until the timer ends ok\n");
     state_bridge_shutdown_default();
@@ -4179,7 +4179,7 @@ static void test_backoff_refusal_late_session_announced_once_or_never(void)
         (void)drain_indications(NULL, 0);
         asked = lb.internet_requests;
         assert(state_bridge_request_disconnect() == 0);
-        assert(state_bridge_request_connect("internet") == HOST_CONNECT_NW_BACKOFF(26));
+        assert(state_bridge_request_connect("internet", 0) == HOST_CONNECT_NW_BACKOFF(26));
         assert(state_bridge_poll() == 0 && g_modem_state.data_desired);
         if (cancel)
             assert(state_bridge_request_disconnect() == 0);
@@ -4220,10 +4220,10 @@ static void test_mbim_session_lost_is_not_established_again(void)
 
             start_registered(&lb);
             if (order == 2)
-                assert(state_bridge_request_connect("internet") == 0);
-            assert(state_bridge_request_connect_once("internet") == 0);
+                assert(state_bridge_request_connect("internet", 0) == 0);
+            assert(state_bridge_request_connect_once("internet", 0) == 0);
             if (order == 1)
-                assert(state_bridge_request_connect("internet") == 0);
+                assert(state_bridge_request_connect("internet", 0) == 0);
             (void)loopback_pump(&lb, 100, NULL);
             (void)drain_with_args(seq, args, 16);
             asked = lb.internet_requests;
@@ -4260,7 +4260,7 @@ static void test_mbim_session_lost_is_not_established_again(void)
                 n = drain_with_args(seq, args, 16);
                 assert(count_ind(seq, n, MBIM_BRIDGE_IND_CONNECT_ACTIVATED) == 0);
                 /* The host asks again: the session comes back. */
-                assert(state_bridge_request_connect_once("internet") == 0);
+                assert(state_bridge_request_connect_once("internet", 0) == 0);
             }
             assert(loopback_pump(&lb, 8000, internet_up));
             assert(lb.internet_requests == asked + 1);
@@ -4295,8 +4295,8 @@ static void test_mbim_rejected_establishment_ends_the_wish(void)
         assert(!lb.internet);
         lb.internet_reject_cause = 31;
         asked = lb.internet_requests;
-        assert((mbim ? state_bridge_request_connect_once("internet")
-                     : state_bridge_request_connect("internet")) == 0);
+        assert((mbim ? state_bridge_request_connect_once("internet", 0)
+                     : state_bridge_request_connect("internet", 0)) == 0);
         for (int i = 0; i < 300 && lb.internet_requests == asked; i++)
             (void)loopback_pump(&lb, 10, NULL);
         assert(lb.internet_requests == asked + 1);
@@ -4344,7 +4344,7 @@ static void test_mbim_backoff_refusal_ends_the_wish(void)
     (void)drain_indications(NULL, 0);
     asked = lb.internet_requests;
     assert(state_bridge_request_disconnect() == 0);
-    assert(state_bridge_request_connect_once("internet") ==
+    assert(state_bridge_request_connect_once("internet", 0) ==
            HOST_CONNECT_NW_BACKOFF(26));
     assert(state_bridge_get_snapshot(&snap) == 0 && !snap.host_desired);
     lb.internet_reject_cause = 0;
@@ -4374,9 +4374,9 @@ static void test_mbim_deadline_then_late_accept_is_released(void)
         bool saw_up;
 
         start_with_a_held_accept(&lb);
-        assert(state_bridge_request_connect_once("internet") == 0);
+        assert(state_bridge_request_connect_once("internet", 0) == 0);
         if (at_since)
-            assert(state_bridge_request_connect("internet") == 0);
+            assert(state_bridge_request_connect("internet", 0) == 0);
         rel = lb.releases;
         ended = state_bridge_end_connect_once();
         assert(state_bridge_get_snapshot(&snap) == 0);
@@ -4418,7 +4418,7 @@ static void test_mbim_radio_cycle_ends_the_wish(void)
     int n, asked;
 
     start_registered(&lb);
-    assert(state_bridge_request_connect_once("internet") == 0);
+    assert(state_bridge_request_connect_once("internet", 0) == 0);
     (void)drain_with_args(seq, args, 16);
     assert(state_bridge_set_radio(false) == 0);
     wait_radio_off(&snap);
@@ -4463,8 +4463,8 @@ static void test_mbim_wish_over_a_radio_loss_and_a_pdu_status_end(void)
 
         lb.accept_guti = lb.update_known = lb.answer_sr = true;
         start_registered(&lb);
-        assert((k == 2 ? state_bridge_request_connect("internet")
-                       : state_bridge_request_connect_once("internet")) == 0);
+        assert((k == 2 ? state_bridge_request_connect("internet", 0)
+                       : state_bridge_request_connect_once("internet", 0)) == 0);
         (void)drain_with_args(seq, args, 16);
         est = lb.internet_est;
         lose_the_gnb(&lb, 0, &snap);
@@ -4530,7 +4530,7 @@ static void test_mbim_wish_ends_with_cgatt0_and_data_off(void)
 
         lb.accept_guti = lb.update_known = lb.answer_sr = lb.accept_dereg = true;
         start_registered(&lb);
-        assert(state_bridge_request_connect_once("internet") == 0);
+        assert(state_bridge_request_connect_once("internet", 0) == 0);
         est = lb.internet_est;
         if (how == 0)
             assert(state_bridge_set_attach(false, false) == 0);   /* +CGATT=0 */
@@ -4575,7 +4575,7 @@ static void test_mbim_t3580_abort_ends_the_wish(void)
     assert(state_bridge_request_disconnect() == 0);
     (void)loopback_pump(&lb, 3000, NULL);
     lb.core_silent = true;
-    assert(state_bridge_request_connect_once("internet") == 0);
+    assert(state_bridge_request_connect_once("internet", 0) == 0);
     lb.est_wanted = 1;
     assert(loopback_pump(&lb, 3000, est_count_reached));
     for (int n = 2; n <= 5; n++) {
@@ -5135,7 +5135,7 @@ static void test_down_up_between_polls_one_pair(void)
     assert(state_bridge_request_disconnect() == 0);
     assert(loopback_pump(&lb, 3000, released_once));
     assert(snapshot_matches(UE_SM_INACTIVE, &snap));
-    assert(state_bridge_request_connect("internet") == 0);
+    assert(state_bridge_request_connect("internet", 0) == 0);
     assert(loopback_pump(&lb, 5000, both_up));
     assert(snapshot_matches(UE_SM_ACTIVE, &snap));
     n = 0;
@@ -5217,7 +5217,7 @@ static void test_connect_after_refused_start_registers(void)
     assert(snap.radio_on && snap.mm_state == UE_MM_DEREGISTERED);
 
     assert(usim_tt_provision(&g_refused_tree, &g_started_cfg) == USIM_ST_OK);
-    rc = state_bridge_request_connect("internet");
+    rc = state_bridge_request_connect("internet", 0);
     printf("  connect after provisioning: rc=%d usim_state=%s\n", rc, state_bridge_usim_state());
     assert(rc == 0);
     assert(!strcmp(state_bridge_usim_state(), "ok"));
@@ -5304,7 +5304,7 @@ static void connect_after_reject_sends_nothing(const char *what, int cause,
     setups = lb.setup_requests;
     regs = lb.registration_requests;
     lb.setup_requests = lb.registration_requests = 0;
-    rc = state_bridge_request_connect("internet");
+    rc = state_bridge_request_connect("internet", 0);
     (void)loopback_pump(&lb, 3000, registration_sent);
     assert(state_bridge_get_snapshot(&snap) == 0);
     printf("  %s: connect rc=%d, then setup_requests=%d registration_requests=%d "

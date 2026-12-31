@@ -78,7 +78,8 @@ bool mbim_indications_emit_radio_state(mbim_indications_enqueue_fn enqueue,
 /* CONNECT (Basic Connect CID 12) for the host's session: Activated, and
  * Deactivated with the 5GSM cause that ended it (NwError, 0 when none). */
 bool mbim_indications_emit_connect_activated(
-    mbim_indications_enqueue_fn enqueue, void *user, uint32_t session_id);
+    mbim_indications_enqueue_fn enqueue, void *user, uint32_t session_id,
+    uint32_t ip_type);
 bool mbim_indications_emit_connect_deactivated(
     mbim_indications_enqueue_fn enqueue, void *user, uint32_t session_id,
     uint32_t nw_error);

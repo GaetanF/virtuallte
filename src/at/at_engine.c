@@ -43,6 +43,7 @@ enum deferred { D_NONE, D_CGACT_ON, D_CGACT_OFF, D_CGATT_ON, D_CGATT_OFF, D_CMGS
 
 struct context {
     bool defined;
+    uint8_t type;           /* index of k_pdp_types */
     char apn[64];
 };
 
@@ -590,10 +591,9 @@ static void view(struct at_engine *at, struct at_modem_view *v)
     at->ops->view(at->user, v);
 }
 
-static const char *pdp_type_of(const struct at_engine *at)
-{
-    return at->cfg.pdp_type[0] ? at->cfg.pdp_type : "IP";
-}
+/* <PDP_type> by PDU session type; both families when none is given. */
+static const char *const k_pdp_types[] = { NULL, "IP", "IPV6", "IPV4V6" };
+#define PDP_TYPE_DEFAULT 3
 
 static const char *sms_stat_text(bool unread)
 {
@@ -931,17 +931,18 @@ static enum res cmd_cireg(struct at_engine *at, enum variant var, const struct a
 
 static enum res cmd_cgdcont(struct at_engine *at, enum variant var, const struct args *a)
 {
-    int cid;
+    int cid, type = PDP_TYPE_DEFAULT;
 
     switch (var) {
     case V_TEST:
-        info(at, "+CGDCONT: (1-%d),\"%s\",,,(0),(0)", CID_MAX, pdp_type_of(at));
+        for (type = 1; type <= 3; type++)
+            info(at, "+CGDCONT: (1-%d),\"%s\",,,(0),(0)", CID_MAX, k_pdp_types[type]);
         return R_OK;
     case V_READ:
         for (int i = 1; i <= CID_MAX; i++)
             if (at->ctx[i].defined)
-                info(at, "+CGDCONT: %d,\"%s\",\"%s\",\"\",0,0", i, pdp_type_of(at),
-                     at->ctx[i].apn);
+                info(at, "+CGDCONT: %d,\"%s\",\"%s\",\"\",0,0", i,
+                     k_pdp_types[at->ctx[i].type], at->ctx[i].apn);
         return R_OK;
     case V_SET:
         if (!arg_int(a, 0, 1, CID_MAX, &cid))
@@ -950,16 +951,20 @@ static enum res cmd_cgdcont(struct at_engine *at, enum variant var, const struct
             at->ctx[cid].defined = false;
             return R_OK;
         }
-        /* The PDU type is the instance's; the remaining parameters (address,
-         * compression) only in their default value. */
-        if (!arg_absent(a, 1) && strcasecmp(a->a[1].s, pdp_type_of(at)))
+        for (type = 3; !arg_absent(a, 1) && type; type--)
+            if (!strcasecmp(a->a[1].s, k_pdp_types[type]))
+                break;
+        if (!type)
             return cme(at, 4);
+        /* The remaining parameters (address, compression) only in their
+         * default value. */
         for (int i = 3; i < a->n; i++)
             if (!arg_absent(a, i) && strcmp(a->a[i].s, "0") && strcmp(a->a[i].s, ""))
                 return cme(at, 4);
         if (strlen(a->n > 2 ? a->a[2].s : "") >= sizeof(at->ctx[cid].apn))
             return cme(at, 50);
         at->ctx[cid].defined = true;
+        at->ctx[cid].type = (uint8_t)type;
         snprintf(at->ctx[cid].apn, sizeof(at->ctx[cid].apn), "%.*s",
                  (int)sizeof(at->ctx[cid].apn) - 1, a->n > 2 ? a->a[2].s : "");
         return R_OK;
@@ -1037,7 +1042,7 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
          * lasting wish from here on, so a one-session wish of an MBIM Set
          * does not end with that Set. */
         if (v.data_state == AT_DATA_ACTIVATING && v.data_desired) {
-            if (at->ops->request_connect(at->user, apn) < 0)
+            if (at->ops->request_connect(at->user, apn, at->ctx[cid].type) < 0)
                 return cme(at, 148);
             at->deferred = D_CGACT_ON;
             at->attempt = v.data_attempt ? v.data_attempt - 1 : 0;
@@ -1046,7 +1051,7 @@ static enum res cmd_cgact(struct at_engine *at, enum variant var, const struct a
             at->deadline = at->now + CGACT_TIMEOUT_MS;
             return R_DEFER;
         }
-        rc = at->ops->request_connect(at->user, apn);
+        rc = at->ops->request_connect(at->user, apn, at->ctx[cid].type);
         if (rc == -EBUSY)
             return cme(at, 3);      /* another PDN is up: one data PDU */
         if (host_connect_nw_backoff_cause(rc))
@@ -1189,9 +1194,18 @@ static enum res cmd_cgerep(struct at_engine *at, enum variant var, const struct 
     return R_OK;
 }
 
+/* ,"a1.a2..." at n in t; the new length. */
+static size_t put_dotted(char *t, size_t cap, size_t n, const uint8_t *a, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        n += (size_t)snprintf(t + n, cap - n, "%s%u", i ? "." : ",\"", a[i]);
+    return n + (size_t)snprintf(t + n, cap - n, "\"");
+}
+
 /*
  * +CGPADDR[=<cid>[,<cid>...]] (27.007 10.1.14): the address the
- * session of each context was given, dot-separated ("a1.a2.a3.a4"), or the
+ * session of each context was given, dot-separated ("a1.a2.a3.a4", 16 numbers
+ * for IPv6, after the IPv4 one when it has both), or the
  * cid alone when it has none (the first form of the table, "<cid>" without
  * a trailing comma). Only the host's session has one: the address is given
  * while the session is up, and also during a link loss when it was reported
@@ -1200,13 +1214,17 @@ static enum res cmd_cgerep(struct at_engine *at, enum variant var, const struct 
  */
 static void cgpaddr_line(struct at_engine *at, const struct at_modem_view *v, int cid)
 {
-    const uint8_t *ip = v->ipv4_addr;
+    static const uint8_t none[16];
+    char t[128] = "";
+    size_t n = 0;
 
-    if (ctx_up(at, v, cid) &&
-        (ip[0] | ip[1] | ip[2] | ip[3]))
-        info(at, "+CGPADDR: %d,\"%u.%u.%u.%u\"", cid, ip[0], ip[1], ip[2], ip[3]);
-    else
-        info(at, "+CGPADDR: %d", cid);
+    if (ctx_up(at, v, cid)) {
+        if (memcmp(v->ipv4_addr, none, 4))
+            n = put_dotted(t, sizeof(t), n, v->ipv4_addr, 4);
+        if (memcmp(v->ipv6_addr, none, 16))
+            (void)put_dotted(t, sizeof(t), n, v->ipv6_addr, 16);
+    }
+    info(at, "+CGPADDR: %d%s", cid, t);
 }
 
 static enum res cmd_cgpaddr(struct at_engine *at, enum variant var, const struct args *a)
@@ -1733,6 +1751,7 @@ static void init_contexts(struct at_engine *at)
 {
     memset(at->ctx, 0, sizeof(at->ctx));
     at->ctx[1].defined = true;
+    at->ctx[1].type = PDP_TYPE_DEFAULT;
     snprintf(at->ctx[1].apn, sizeof(at->ctx[1].apn), "%s", at->cfg.default_apn);
 }
 

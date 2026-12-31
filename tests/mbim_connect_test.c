@@ -92,6 +92,8 @@ static void test_parse(void)
     n = build_set_ib(ib, 0, 1, "internet", 1);
     put32(&ib[8], 250);                          /* out of the buffer */
     assert(mbim_connect_parse_set(ib, n, &r) == MBIM_STATUS_INVALID_ACCESS_STRING);
+    n = build_set_ib(ib, 0, 1, "internet", 5);   /* no such IP type */
+    assert(mbim_connect_parse_set(ib, n, &r) == MBIM_STATUS_INVALID_PARAMETERS);
     n = build_set_ib(ib, 0, 1, "inter net", 1);  /* not a DNN */
     assert(mbim_connect_parse_set(ib, n, &r) == MBIM_STATUS_INVALID_ACCESS_STRING);
     n = build_set_ib(ib, 0, 1, "internet", 1);
@@ -235,9 +237,9 @@ static void test_build_done(void)
     put32(&hdr[8], 0x1234);
     memcpy(&hdr[20], UUID_BASIC_CONNECT, 16);
     put32(&hdr[36], MBIM_CID_CONNECT);
-    assert(mbim_connect_build_done(out, 50, hdr, 0, 0, 1, 0) == 0);
+    assert(mbim_connect_build_done(out, 50, hdr, 0, 0, 1, 1, 0) == 0);
     len = mbim_connect_build_done(out, sizeof(out), hdr, MBIM_STATUS_FAILURE, 3,
-                                  MBIM_ACTIVATION_STATE_DEACTIVATED, 26);
+                                  MBIM_ACTIVATION_STATE_DEACTIVATED, 1, 26);
     assert(len == 84);
     assert(le32(&out[0]) == MBIM_COMMAND_DONE && le32(&out[4]) == 84);
     assert(le32(&out[8]) == 0x1234 && le32(&out[12]) == 1 && le32(&out[16]) == 0);
@@ -245,7 +247,10 @@ static void test_build_done(void)
     assert(le32(&out[36]) == MBIM_CID_CONNECT);
     assert(le32(&out[40]) == MBIM_STATUS_FAILURE && le32(&out[44]) == 36);
     assert(le32(&out[48]) == 3 && le32(&out[52]) == MBIM_ACTIVATION_STATE_DEACTIVATED);
-    assert(le32(&out[60]) == MBIM_CONTEXT_IP_TYPE_IPV4 && le32(&out[80]) == 26);
+    assert(le32(&out[60]) == 0 && le32(&out[80]) == 26);
+    (void)mbim_connect_build_done(out, sizeof(out), hdr, MBIM_STATUS_SUCCESS, 3,
+                                  MBIM_ACTIVATION_STATE_ACTIVATED, 3, 0);
+    assert(le32(&out[60]) == MBIM_CONTEXT_IP_TYPE_IPV4V6);
 }
 
 /* ---- handler wiring ---- */
@@ -253,12 +258,14 @@ static void test_build_done(void)
 static struct {
     int connects, disconnects;
     char apn[64];
+    uint8_t pdu_type;
     int connect_rc;
 } fake;
 
-static int fake_connect(void *user, const char *apn)
+static int fake_connect(void *user, const char *apn, uint8_t pdu_type)
 {
     (void)user;
+    fake.pdu_type = pdu_type;
     fake.connects++;
     snprintf(fake.apn, sizeof(fake.apn), "%s", apn);
     return fake.connect_rc;
@@ -341,6 +348,7 @@ static void test_handler(void)
     assert(deferred.pending && deferred.activate && deferred.session_id == 5);
     assert(deferred.start_attempt == 3 && !memcmp(deferred.header, cmd, 48));
     assert(fake.connects == 2 && !strcmp(fake.apn, "web.lab"));
+    assert(fake.pdu_type == 1);
     assert(st.connect_session_bound && st.connect_session_id == 5);
 
     /* While pending: BUSY, no second request. */
@@ -685,8 +693,31 @@ static void test_activate_with_a_withdrawn_wish_starts(void)
     printf("  Activate with the wish withdrawn starts the request ok\n");
 }
 
+/* IPType of the Set: the type asked for; both when the host leaves it open or
+ * wants the two families. */
+static void test_ip_type_asked(void)
+{
+    static const uint8_t asked[] = { 3, 1, 2, 3, 3 };
+    const struct mbim_handler_actions actions = { .request_connect = fake_connect };
+
+    for (uint32_t t = 0; t <= 4; t++) {
+        struct mbim_deferred_command deferred = {0};
+        struct mbim_vendor_event ev = {0};
+        struct modem_state st;
+        uint8_t ib[256], cmd[512], resp[4096];
+        uint32_t resp_len = 0, n = build_set_ib(ib, 0, 1, "internet", t);
+
+        base_state(&st, MODEM_DATA_INACTIVE);
+        memset(&fake, 0, sizeof(fake));
+        assert(mbim_handlers_handle_command(cmd, build_cmd(cmd, 7, 1, ib, n), &st,
+                                            &actions, resp, &resp_len, &ev, &deferred));
+        assert(fake.connects == 1 && fake.pdu_type == asked[t]);
+    }
+}
+
 int main(void)
 {
+    test_ip_type_asked();
     test_parse();
     test_decide();
     test_query_and_poll();

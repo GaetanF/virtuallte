@@ -44,7 +44,6 @@ mnc=01
 dnn=internet
 operator_long=VirtualLTE
 operator_short=VirtualLTE
-pdu_type=ipv4
 slice_sst=1
 
 [data]

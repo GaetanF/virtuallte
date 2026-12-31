@@ -61,7 +61,6 @@ struct ue_network_profile {
     char dnn[64];
     char operator_long[64];
     char operator_short[32];
-    char pdu_type[16];
     uint8_t slice_sst;              /* S-NSSAI SST: 0=omit, 1=eMBB */
 };
 

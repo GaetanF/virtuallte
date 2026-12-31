@@ -71,6 +71,7 @@ static void op_view(void *user, struct at_modem_view *v)
     v->session_up = st->data_up;
     v->session_end_by_network = st->data_end_by_network;
     memcpy(v->ipv4_addr, st->ip.ipv4_addr, sizeof(v->ipv4_addr));
+    memcpy(v->ipv6_addr, st->ip.ipv6_addr, sizeof(v->ipv6_addr));
     COPY(v->data_apn, st->apn);
     COPY(v->plmn, st->oper.plmn);
     COPY(v->oper_long, st->oper.name);
@@ -85,7 +86,11 @@ static void op_view(void *user, struct at_modem_view *v)
 
 static int op_set_radio(void *u, bool on) { (void)u; return state_bridge_set_radio(on); }
 static int op_register(void *u) { (void)u; return state_bridge_request_register(); }
-static int op_connect(void *u, const char *apn) { (void)u; return state_bridge_request_connect(apn); }
+static int op_connect(void *u, const char *apn, uint8_t pdu_type)
+{
+    (void)u;
+    return state_bridge_request_connect(apn, pdu_type);
+}
 static int op_disconnect(void *u) { (void)u; return state_bridge_request_disconnect(); }
 /* +CGATT keeps the host's wish for its data session (the MBIM Detach set
  * does not), hence end_data_wish false. */
@@ -352,13 +357,10 @@ static void wake_ep0(void *arg)
 int at_port_init(const struct ue_instance_config *cfg)
 {
     struct at_config ac;
-    const char *t = cfg->network.pdu_type;
 
     memset(&ac, 0, sizeof(ac));
     snprintf(ac.operator_short, sizeof(ac.operator_short), "%s", cfg->network.operator_short);
     snprintf(ac.default_apn, sizeof(ac.default_apn), "%s", cfg->network.dnn);
-    snprintf(ac.pdp_type, sizeof(ac.pdp_type), "%s",
-             !strcasecmp(t, "ipv6") ? "IPV6" : !strcasecmp(t, "ipv4v6") ? "IPV4V6" : "IP");
     g_at = at_engine_create(&g_ops, NULL, &ac);
     if (g_at)
         at_engine_set_wake(g_at, wake_ep0, NULL);

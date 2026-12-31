@@ -307,7 +307,7 @@ static void expect_no_registration_hint(const char *state, const char *command,
     w = pump(800, true);
     CHECK(state_bridge_request_register() == -EACCES);
     w.pdus += pump(800, true).pdus;
-    CHECK(state_bridge_request_connect("internet") == -EACCES);
+    CHECK(state_bridge_request_connect("internet", 0) == -EACCES);
     struct wire w2 = pump(1200, true);
     w.pdus += w2.pdus;
     w.heartbeats_acked += w2.heartbeats_acked;
@@ -419,7 +419,7 @@ static void test_usim_state_error_in_status_and_event(void)
     capture_start(tt.root);
     CHECK(state_bridge_set_radio(true) == 0);
     CHECK(state_bridge_request_register() == -EACCES);
-    CHECK(state_bridge_request_connect("internet") == -EACCES);
+    CHECK(state_bridge_request_connect("internet", 0) == -EACCES);
     CHECK(state_bridge_request_register() == -EACCES);
     log = capture_end();
     g1 = state_bridge_usim_generation();
@@ -553,7 +553,7 @@ static void test_host_sees_registration_failure(void)
         ;
     CHECK(state_bridge_set_radio(true) == 0);
     reg_rc = state_bridge_request_register();
-    conn_rc = state_bridge_request_connect("internet");
+    conn_rc = state_bridge_request_connect("internet", 0);
     (void)pump(1000, true);
     CHECK(state_bridge_poll() == 0);
     assert(state_bridge_get_snapshot(&s) == 0);

@@ -42,6 +42,7 @@ struct bridge_command {
     bool end_data_wish;
     bool once;          /* BRIDGE_CONNECT: the wish holds for one session */
     const char *apn;
+    uint8_t pdu_type;   /* BRIDGE_CONNECT: ue_engine_connect_host() */
     /* BRIDGE_USIM_CHECK, BRIDGE_USIM_ACCEPT (IMS AKA): the challenge's
      * RAND and SQN, SQN_MS out (check), the use (accept). */
     const uint8_t *rand, *sqn;
@@ -309,10 +310,9 @@ static void bridge_execute_commands(struct state_bridge *b)
                 ue_engine_request_register(&b->engine);
             }
             /* 0 is a refusal (a DNN other than the live session's). */
-            cmd->result = (cmd->once
-                ? ue_engine_set_desired_once(&b->engine, cmd->apn)
-                : ue_engine_set_desired(&b->engine, UE_SESS_INTERNET, true,
-                                        cmd->apn)) ? 0 : -EBUSY;
+            cmd->result = ue_engine_connect_host(&b->engine, cmd->apn,
+                                                 cmd->pdu_type, cmd->once)
+                              ? 0 : -EBUSY;
             /* Taken (the wish is written), but a back-off timer of the
              * network holds the request: the host is told why, and the
              * engine sends nothing until it ends. The MBIM host's wish ends
@@ -1246,7 +1246,7 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
     apn_context_manager_init(&bridge->apn_contexts, cfg->ims.enabled);
     apn_context_upsert(&bridge->apn_contexts,
                        cfg->network.dnn,
-                       APN_CONTEXT_IP_TYPE_IPV4,
+                       APN_CONTEXT_IP_TYPE_IPV4V6,
                        APN_CONTEXT_SOURCE_INTERNAL,
                        NULL);
     /*
@@ -1948,17 +1948,18 @@ int state_bridge_request_register(void)
     return bridge_submit(g_default_bridge, &cmd);
 }
 
-int state_bridge_request_connect(const char *apn)
+int state_bridge_request_connect(const char *apn, uint8_t pdu_type)
 {
-    struct bridge_command cmd = { .type = BRIDGE_CONNECT, .apn = apn };
+    struct bridge_command cmd = { .type = BRIDGE_CONNECT, .apn = apn,
+                                  .pdu_type = pdu_type };
     LOG_INF(SBRG, "request_connect apn=%s", apn);
     return bridge_submit(g_default_bridge, &cmd);
 }
 
-int state_bridge_request_connect_once(const char *apn)
+int state_bridge_request_connect_once(const char *apn, uint8_t pdu_type)
 {
     struct bridge_command cmd = { .type = BRIDGE_CONNECT, .apn = apn,
-                                  .once = true };
+                                  .pdu_type = pdu_type, .once = true };
     LOG_INF(SBRG, "request_connect apn=%s, for one session", apn);
     return bridge_submit(g_default_bridge, &cmd);
 }

@@ -574,7 +574,7 @@ tests/ue_plmn_test: tests/ue_plmn_test.c src/runtime/ue_plmn.c
 tests/ue_instance_config_test: tests/ue_instance_config_test.c src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c
 	$(CC) $(CPPFLAGS) -DUE_CONFIG_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
-tests/mbim_indications_test: tests/mbim_indications_test.c src/mbim_frontend/mbim_indications.c src/mbim_frontend/mbim_protocol.c src/mbim_frontend/mbim_wire.c src/common/log.c src/common/utils.c
+tests/mbim_indications_test: tests/mbim_indications_test.c src/mbim_frontend/mbim_indications.c src/mbim_frontend/mbim_connect.c src/mbim_frontend/mbim_protocol.c src/mbim_frontend/mbim_wire.c src/common/log.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_nas_codec_test: tests/ue_nas_codec_test.c tests/nas_dl_builder.h src/ue_engine/ue_nas_encode.c src/ue_engine/ue_nas_decode.c src/ue_engine/ue_nas_security.c src/common/log.c

@@ -213,10 +213,10 @@ static void bridge_request_register_cb(void *user)
 /* The MBIM host's Activate: a wish for one session. The host recovers its
  * session itself (it is told the end with its cause and asks again), so the
  * UE never establishes it again nor adopts one for it. */
-static int bridge_request_connect_cb(void *user, const char *apn)
+static int bridge_request_connect_cb(void *user, const char *apn, uint8_t pdu_type)
 {
     (void)user;
-    return state_bridge_request_connect_once(apn);
+    return state_bridge_request_connect_once(apn, pdu_type);
 }
 
 /* The packet service set. Detach is the UE-initiated de-registration and
@@ -365,7 +365,7 @@ static void core_complete_deferred_connect(void)
         mbim_connect_told_activated(&g_modem_state);
     len = mbim_connect_build_done(resp, sizeof(resp), g_core_ctx.connect_header,
                                   status, g_core_ctx.connect_session_id,
-                                  act_state, nw_error);
+                                  act_state, g_modem_state.ip.pdu_type, nw_error);
     g_core_ctx.connect_pending = false;
     mbim_resp_enqueue(resp, len, "connect_done");
     mbim_mark_notification_needed("connect_done");
@@ -1473,7 +1473,8 @@ static void core_announce_connect_activated(int fd, uint32_t gen)
         return;
     }
     if (mbim_indications_emit_connect_activated(
-            mbim_enqueue_indication_blob, &fd, g_modem_state.connect_session_id)) {
+            mbim_enqueue_indication_blob, &fd, g_modem_state.connect_session_id,
+            g_modem_state.ip.pdu_type)) {
         g_modem_state.connect_told = true;
         g_modem_state.connect_told_gen = gen;
         LOG_INF(CORE, "CONNECT Activated indicated session_id=%u",

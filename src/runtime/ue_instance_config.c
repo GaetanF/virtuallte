@@ -665,7 +665,10 @@ static int load_file(struct ue_instance_config *cfg, const char *path,
             else if (!strcasecmp(key, "operator_short"))
                 snprintf(cfg->network.operator_short, sizeof(cfg->network.operator_short), "%s", value);
             else if (!strcasecmp(key, "pdu_type"))
-                snprintf(cfg->network.pdu_type, sizeof(cfg->network.pdu_type), "%s", value);
+                /* Older files: the host asks for the type, the network
+                 * selects it. */
+                LOG_WRN(CORE, "[network] pdu_type is ignored: the host asks for "
+                        "the type of its session");
             else if (!strcasecmp(key, "slice_sst"))
                 cfg->network.slice_sst = (uint8_t)atoi(value);
         } else if (!strcasecmp(section, "backend")) {
@@ -1028,7 +1031,6 @@ int ue_instance_config_set_defaults(struct ue_instance_config *cfg)
     snprintf(cfg->network.dnn, sizeof(cfg->network.dnn), "%s", "internet");
     snprintf(cfg->network.operator_long, sizeof(cfg->network.operator_long), "%s", "VirtualLTE");
     snprintf(cfg->network.operator_short, sizeof(cfg->network.operator_short), "%s", "VirtualLTE");
-    snprintf(cfg->network.pdu_type, sizeof(cfg->network.pdu_type), "%s", "ipv4");
     cfg->network.slice_sst = 1;  /* default: eMBB */
 
     snprintf(cfg->ran.gnb_address, sizeof(cfg->ran.gnb_address), "%s", "127.0.0.1");

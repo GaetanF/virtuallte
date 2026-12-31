@@ -26,6 +26,8 @@
 #define MBIM_ACTIVATION_STATE_DEACTIVATING 4u
 
 #define MBIM_CONTEXT_IP_TYPE_IPV4 1u
+#define MBIM_CONTEXT_IP_TYPE_IPV4V6 3u      /* one session, both families */
+#define MBIM_CONTEXT_IP_TYPE_IPV4_AND_IPV6 4u
 
 /* Fixed part of MBIM_SET_CONNECT, and of MBIM_CONNECT_INFO. */
 #define MBIM_CONNECT_SET_FIXED_LEN 60u
@@ -88,15 +90,18 @@ bool mbim_connect_poll(const struct modem_state *st, bool activate,
 void mbim_connect_told_activated(struct modem_state *st);
 
 /* MBIM_CONNECT_INFO (36 bytes) into out. */
+/* ip_type: the type the network selected (modem_state ip.pdu_type has the MBIM
+ * values), told of an activated session only. */
 void mbim_connect_build_info(uint8_t out[MBIM_CONNECT_INFO_LEN],
                              uint32_t session_id, uint32_t activation_state,
-                             uint32_t nw_error);
+                             uint32_t ip_type, uint32_t nw_error);
 
 /* Complete COMMAND_DONE (header from the original command) carrying a
  * MBIM_CONNECT_INFO. Returns the message length or 0 if cap is too small. */
 uint32_t mbim_connect_build_done(uint8_t *out, uint32_t cap,
                                  const uint8_t cmd_header[48],
                                  uint32_t status, uint32_t session_id,
-                                 uint32_t activation_state, uint32_t nw_error);
+                                 uint32_t activation_state, uint32_t ip_type,
+                                 uint32_t nw_error);
 
 #endif /* MBIM_CONNECT_H */

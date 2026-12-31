@@ -1519,8 +1519,9 @@ static void test_deferred_connect(void)
 /* The AT frontend over the real ops (the modem view of g_modem_state, the
  * bridge's Deactivate), the Activate writing the wish as the bridge's
  * command does, without turning a radio on. */
-static int at_test_connect(void *u, const char *apn)
+static int at_test_connect(void *u, const char *apn, uint8_t pdu_type)
 {
+    (void)pdu_type;
     (void)u;
     pthread_mutex_lock(&g_default_bridge->engine_lock);
     assert(ue_engine_set_desired(&g_default_bridge->engine, UE_SESS_INTERNET,
@@ -1557,7 +1558,7 @@ static void test_at_activate_failures_write_nothing(void)
 {
     struct modem_state saved = g_modem_state;
     struct at_ops ops = *at_port_ops();
-    struct at_config ac = { .default_apn = "internet", .pdp_type = "IP" };
+    struct at_config ac = { .default_apn = "internet" };
     struct at_engine *at;
     struct host_wish_mark wish;
     uint64_t now = 100000;
@@ -2481,6 +2482,7 @@ static void test_connect_indication_fields(void)
     g_modem_state.connect_session_bound = true;
     g_modem_state.connect_session_id = 3;
     g_modem_state.connect_told = false;
+    g_modem_state.ip.pdu_type = 2;
     state_bridge_test_reset_indications(&base);
 
     s = synth_conn(true, true, 0, 0);
@@ -2488,7 +2490,7 @@ static void test_connect_indication_fields(void)
     drain_pending_indications(-1);
     next_connect_info(info);
     assert(get_le32(info) == 3 && get_le32(info + 4) == MBIM_ACTIVATION_STATE_ACTIVATED);
-    assert(get_le32(info + 12) == MBIM_CONTEXT_IP_TYPE_IPV4);
+    assert(get_le32(info + 12) == 2);         /* the type selected */
     assert(!memcmp(info + 16, internet, 16) && get_le32(info + 32) == 0);
 
     s = synth_conn(false, false, 1, 36);
@@ -2496,7 +2498,7 @@ static void test_connect_indication_fields(void)
     drain_pending_indications(-1);
     next_connect_info(info);
     assert(get_le32(info) == 3 && get_le32(info + 4) == MBIM_ACTIVATION_STATE_DEACTIVATED);
-    assert(get_le32(info + 12) == MBIM_CONTEXT_IP_TYPE_IPV4);
+    assert(get_le32(info + 12) == 0);         /* no session, no type */
     assert(!memcmp(info + 16, internet, 16));
     assert(get_le32(info + 32) == 36);
     assert(mbim_resp_queue_empty());
@@ -2840,8 +2842,9 @@ static int g_connect_requests, g_disconnect_requests, g_connect_rc;
  * the daemon wires them) instead of the counting fakes. */
 static bool g_connect_real;
 
-static int test_request_connect(void *u, const char *apn)
+static int test_request_connect(void *u, const char *apn, uint8_t pdu_type)
 {
+    (void)pdu_type;
     (void)u; (void)apn;
     g_connect_requests++;
     return g_connect_rc;
@@ -3615,9 +3618,9 @@ static void test_radio_off_ends_the_mbim_wish_not_the_at_one(void)
     for (int mbim = 0; mbim < 2; mbim++) {
         stage_engine_radio_on();
         if (mbim)
-            assert(bridge_request_connect_cb(NULL, "internet") == 0);
+            assert(bridge_request_connect_cb(NULL, "internet", 0) == 0);
         else
-            assert(ops->request_connect(NULL, "internet") == 0);
+            assert(ops->request_connect(NULL, "internet", 0) == 0);
         assert(engine_data_wish());
         assert(ops->set_radio(NULL, false) == 0);
         assert(engine_data_wish() == !mbim);
@@ -3673,7 +3676,7 @@ static void test_set_deadline_leaves_a_wish_another_frontend_wrote(void)
     g_connect_real = true;
     assert(host_connect_set(132, 6, true, false, &d) == 0 && d.pending);
     g_connect_real = false;
-    assert(at_port_ops()->request_connect(NULL, "internet") == 0);
+    assert(at_port_ops()->request_connect(NULL, "internet", 0) == 0);
     g_modem_state.data_state = MODEM_DATA_ACTIVATING;
     g_modem_state.data_desired = true;
     test_store_deferred(&d, test_now_ms() - 1);
@@ -3709,7 +3712,7 @@ static void test_abandoned_set_ends_the_mbim_wish(void)
         g_connect_real = false;
         assert(engine_data_wish() && g_modem_state.connect_wish);
         if (at_wrote)
-            assert(at_port_ops()->request_connect(NULL, "internet") == 0);
+            assert(at_port_ops()->request_connect(NULL, "internet", 0) == 0);
         test_store_deferred(&d, test_now_ms() + 55000);
         core_abandon_deferred_commands("test");
         assert(!g_core_ctx.connect_pending);
@@ -3731,7 +3734,7 @@ static void test_at_join_takes_over_the_mbim_set(void)
 {
     struct modem_state saved = g_modem_state;
     struct mbim_deferred_command d = {0};
-    struct at_config ac = { .default_apn = "internet", .pdp_type = "IP" };
+    struct at_config ac = { .default_apn = "internet" };
     struct at_engine *at;
     uint64_t now = 100000;
 
@@ -3801,7 +3804,7 @@ static void test_takeover_set_is_not_held_by_a_network_backoff(void)
               true, 0);
     pthread_mutex_unlock(&b->engine_lock);
 
-    rc = bridge_request_connect_cb(NULL, "internet");
+    rc = bridge_request_connect_cb(NULL, "internet", 0);
     assert(rc == (int)HOST_CONNECT_NW_BACKOFF(26) && !engine_data_wish());
 
     /* The session in place (the engine is not ticked here: it stays). */
@@ -3810,7 +3813,7 @@ static void test_takeover_set_is_not_held_by_a_network_backoff(void)
     b->engine.ctx.sm.state = UE_SM_ACTIVE;
     strcpy(b->engine.ctx.sm.active_dnn, "internet");
     pthread_mutex_unlock(&b->engine_lock);
-    assert(bridge_request_connect_cb(NULL, "internet") == 0);
+    assert(bridge_request_connect_cb(NULL, "internet", 0) == 0);
     assert(engine_data_wish());
 
     pthread_mutex_lock(&b->engine_lock);

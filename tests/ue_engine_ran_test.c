@@ -15079,14 +15079,16 @@ static void test_not_forwarded_other_no_update_engine(void)
 
 /* A host establishment request out and unanswered, nothing asked again
  * after an end; returns its PSI and PTI. */
-static void est_started(struct engine_rig *r, struct rig_sec *s,
-                        uint8_t *psi, uint8_t *pti)
+/* type: the PDU session type the host asks for. */
+static void est_started_type(struct engine_rig *r, struct rig_sec *s,
+                             const char *type, uint8_t *psi, uint8_t *pti)
 {
     uint8_t plain[256];
     int before, n;
 
     rig_init(r, "208010123456789");
     assert(rig_register(r, s));
+    assert(ue_engine_set_session_profile(&r->e, UE_SESS_INTERNET, NULL, 0, type) == 0);
     before = r->ul_nas;
     r->e.ctx.prof[0].desired_active = true;
     (void)rig_settle(r);
@@ -15095,6 +15097,12 @@ static void est_started(struct engine_rig *r, struct rig_sec *s,
     assert(n > 0 && ul_sm_type(plain, n, psi, pti) == SM_MT_EST_REQUEST);
     assert(r->e.ctx.sm.state == UE_SM_ESTABLISHING && r->e.ctx.sm.pti == *pti);
     r->e.ctx.cfg.data.auto_reconnect = false;     /* not asked for again after an end */
+}
+
+static void est_started(struct engine_rig *r, struct rig_sec *s,
+                        uint8_t *psi, uint8_t *pti)
+{
+    est_started_type(r, s, "ipv4v6", psi, pti);
 }
 
 static void send_status(struct engine_rig *r, struct rig_sec *s, uint8_t psi,
@@ -16019,7 +16027,7 @@ static void test_nw_dereg_rereg_clears_backoffs(void)
                   rig_now(&r) + 600000, true, 0);
         ue_bo_add(&r.e.ctx.backoffs, UE_BO_PLMN_DNN_SNSSAI, &k, 31,
                   rig_now(&r) + 600000, true, 0);
-        k27.pdu_type = 1;       /* the host's own type (IPv4) */
+        k27.pdu_type = 3;       /* the host's own type (IPv4v6) */
         strcpy(k27.dnn, "internet");
         ue_bo_add(&r.e.ctx.backoffs, UE_BO_PDU_TYPE, &k27, 28, UINT64_MAX,
                   true, 0);
@@ -21613,7 +21621,7 @@ static void test_28_blocks_same_pdu_type_only(void)
     uint32_t gen0;
     int before, n;
 
-    est_started(&r, &s, &psi, &pti);
+    est_started_type(&r, &s, "ipv4", &psi, &pti);
     assert(strcmp(r.e.ctx.sm.pdu_type, "ipv4") == 0);
     send_est_reject(&r, &s, psi, pti, 28, GPRS3_60S);   /* the IE is ignored */
     e = bo_entry(&r, UE_BO_PDU_TYPE);
@@ -21653,7 +21661,7 @@ static void test_28_blocks_same_pdu_type_only(void)
     /* The block is the network's: the radio cycle does not lift it, nor does
      * a host connect. An empty profile type goes out as IPv4 and is the
      * type blocked. */
-    est_started(&r, &s, &psi, &pti);
+    est_started_type(&r, &s, "ipv4", &psi, &pti);
     r.e.ctx.sm.pdu_type[0] = '\0';
     send_est_reject(&r, &s, psi, pti, 28, -1);
     e = bo_entry(&r, UE_BO_PDU_TYPE);
@@ -22166,7 +22174,7 @@ static void test_own_row_rejects_block_by_scope(void)
     int before;
 
     for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
-        est_started(&r, &s, &psi, &pti);
+        est_started_type(&r, &s, "ipv4", &psi, &pti);
         send_est_reject(&r, &s, psi, pti, rows[i].cause, GPRS3_60S);
         e = bo_entry(&r, rows[i].scope);
         assert(e && bo_used(&r) == 1 && e->network &&
@@ -22186,7 +22194,7 @@ static void test_own_row_rejects_block_by_scope(void)
         rig_deinit(&r);
     }
 
-    est_started(&r, &s, &psi, &pti);
+    est_started_type(&r, &s, "ipv4", &psi, &pti);
     send_est_reject(&r, &s, psi, pti, 50, -1);
     assert(bo_used(&r) == 1 && !bo_blocked(&r, &r.e.ctx.sm));
     assert(r.e.ctx.prof[0].impl.until_ms > rig_now(&r));
@@ -22282,6 +22290,46 @@ static void test_ipv6_session_address(void)
         rig_deinit(&r);
     }
     printf("  IPv6 and IPv4v6 sessions: the address follows the prefix ok\n");
+}
+
+/* The type goes with the host's request: another one takes the next session,
+ * also when the release of the last is still awaited; none keeps it. A
+ * session in place keeps its own. */
+static void test_type_of_the_last_request(void)
+{
+    static struct engine_rig r;
+    struct rig_sec s;
+    uint8_t plain[256], acc[160], psi, pti;
+    int before, n;
+
+    est_started(&r, &s, &psi, &pti);
+    send_sm_settle(&r, &s, psi, acc, accept_ipv6(acc, psi, pti, 3));
+    assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+    before = r.ul_nas;
+    assert(ue_engine_connect_host(&r.e, "internet", 1, false) != 0);
+    (void)rig_settle(&r);
+    assert(r.ul_nas == before && r.e.ctx.sm.ip.pdu_type == 3);
+
+    for (uint8_t type = 2; type; type -= 2) {
+        assert(ue_engine_set_desired(&r.e, UE_SESS_INTERNET, false, NULL) != 0);
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_REL_REQUEST);
+        assert(r.e.ctx.sm.state == UE_SM_RELEASING);
+        assert(ue_engine_connect_host(&r.e, "internet", type, false) != 0);
+        before = r.ul_nas;
+        send_release_command(&r, &s, psi, pti, 36);
+        assert(rig_wait_ul(&r, before + 1, 3000));      /* Complete, then the request */
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+        assert(plain[12] == (0x90 | 2));
+        send_sm_settle(&r, &s, psi, acc, accept_ipv6(acc, psi, pti, 2));
+        assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
+        before = r.ul_nas;
+    }
+    (void)ue_engine_set_radio(&r.e, false);
+    rig_deinit(&r);
+    printf("  the type of the last request makes the next session ok\n");
 }
 
 /* The IMS session's, apart from the host's, and the P-CSCFs it can reach. */
@@ -27366,15 +27414,15 @@ static void test_profile_change_lifts_only_the_implementation_backoff(void)
 
     /* Nothing changes: nothing is lifted. */
     assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, "internet", 1,
-                                         "ipv4") == 0);
+                                         "ipv4v6") == 0);
     assert(r.e.ctx.prof[0].impl.step == 3);
 
     assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, NULL, 0,
-                                         "ipv4v6") == 0);
+                                         "ipv4") == 0);
     assert(r.e.ctx.prof[0].impl.step == 0 && r.e.ctx.prof[0].impl.until_ms == 0);
     assert(r.e.ctx.prof[1].impl.step == 2);
     assert(bo_has(&r, true, UE_BO_DNN) && r.e.ctx.backoffs.gen == gen0);
-    assert(strcmp(r.e.ctx.prof[0].pdu_type, "ipv4v6") == 0);
+    assert(strcmp(r.e.ctx.prof[0].pdu_type, "ipv4") == 0);
 
     r.e.ctx.prof[0].impl.step = 3;
     assert(ue_engine_set_session_profile(&r.e, UE_SESS_INTERNET, NULL, 2, NULL) == 0);
@@ -28051,6 +28099,7 @@ static void run_early_tests(void)
     test_own_row_rejects_block_by_scope();
     test_both_families_narrowed_by_the_network();
     test_ipv6_session_address();
+    test_type_of_the_last_request();
     test_ipv6_ims_session();
     test_plmn_change_lifts_pdu_type_block();
     test_t3580_abort_backs_off();

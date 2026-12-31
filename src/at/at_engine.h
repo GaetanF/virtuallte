@@ -57,7 +57,8 @@ struct at_modem_view {
     uint32_t session_gen;
     bool session_up;
     bool session_end_by_network;
-    uint8_t ipv4_addr[4];
+    uint8_t ipv4_addr[4];     /* all zero: none, as the next */
+    uint8_t ipv6_addr[16];
     char plmn[16];            /* registered PLMN; empty when not registered */
     char oper_long[64];
     char manufacturer[64], model[64], firmware[64];
@@ -199,8 +200,8 @@ struct at_ops {
     /* 0 taken; -EBUSY another DNN holds the data session; a value of
      * HOST_CONNECT_NW_BACKOFF(cause) (src/common/host_connect.h): taken, but
      * a back-off timer of the network holds the request; another negative
-     * errno. */
-    int (*request_connect)(void *user, const char *apn);
+     * errno. pdu_type: 1 IPv4, 2 IPv6, 3 IPv4v6, 0 as the last request. */
+    int (*request_connect)(void *user, const char *apn, uint8_t pdu_type);
     int (*request_disconnect)(void *user);
     /* The host's attach wish (+CGATT, ctl attach): true registers, false
      * de-registers and releases the sessions locally. The host's wish for its
@@ -290,7 +291,6 @@ struct at_ops {
 
 struct at_config {
     char operator_short[32];
-    char pdp_type[8];       /* "IP", "IPV6" or "IPV4V6": the configured PDU type */
     char default_apn[64];
 };
 

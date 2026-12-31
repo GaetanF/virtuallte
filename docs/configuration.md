@@ -86,7 +86,6 @@ A normal user must be in the `virtuallte-usim` group.
 | `dnn` (alias `apn`) | `internet` | DNN of the host data session. Must not be empty. |
 | `operator_long` | `VirtualLTE` | Operator name shown while registered (20 characters at most over MBIM). |
 | `operator_short` | `VirtualLTE` | Short operator name, for `+COPS`. |
-| `pdu_type` | `ipv4` | PDU session type requested: `ipv4`, `ipv6` or `ipv4v6`. |
 | `slice_sst` | `1` | SST of the requested S-NSSAI; `0` omits the requested NSSAI. |
 
 `mcc` and `mnc` are those of the gNB. When they differ from the home network of

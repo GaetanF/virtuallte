@@ -187,17 +187,18 @@ int state_bridge_request_register(void);
  * 0 taken; -EBUSY another DNN holds the one data session;
  * HOST_CONNECT_NW_BACKOFF(cause) taken, but a back-off timer of the network
  * holds the request (src/common/host_connect.h); another negative errno.
+ * pdu_type: 1 IPv4, 2 IPv6, 3 IPv4v6, 0 as the last request.
  */
-int state_bridge_request_connect(const char *apn);
+int state_bridge_request_connect(const char *apn, uint8_t pdu_type);
 /*
  * The MBIM host's CONNECT Activate: as state_bridge_request_connect, with a
- * wish that holds for one session (ue_engine_set_desired_once). The session's
+ * wish that holds for one session (ue_engine_connect_host). The session's
  * end, the failure of its establishment and a refusal under a network
  * back-off (answered as above) end the wish; nothing is established again
  * for it. A Set for a session in place takes it over and is held by no
  * back-off.
  */
-int state_bridge_request_connect_once(const char *apn);
+int state_bridge_request_connect_once(const char *apn, uint8_t pdu_type);
 /*
  * The MBIM host's Activate was answered a failure at its deadline: the wish
  * it wrote ends (ue_engine_end_wish_once), unless another host wrote the wish

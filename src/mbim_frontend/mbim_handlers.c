@@ -652,7 +652,7 @@ static bool handle_vendor_command(const uint8_t *cmd,
 
             put_le32(&el->contextid, 1);
             memcpy(el->contexttype, context_type_internet, 16);
-            put_le32(&el->iptype, 1);                       /* IPV4 */
+            put_le32(&el->iptype, MBIM_CONTEXT_IP_TYPE_IPV4V6);
             put_le32(&el->enable, 1);                       /* Enabled */
             put_le32(&el->roaming, 6);                      /* AllowAll */
             put_le32(&el->mediatype, 0);                    /* CellularOnly */
@@ -719,7 +719,7 @@ static bool handle_vendor_command(const uint8_t *cmd,
                 mbim_wire_append_string(&b, apn, &apn_ref);
                 b.frame_base = 0;
 
-                put_le32(&cfg->iptype, 1);                  /* IPV4 */
+                put_le32(&cfg->iptype, MBIM_CONTEXT_IP_TYPE_IPV4V6);
                 put_le32(&cfg->roaming, i);                 /* Home/Partner/NonPartner */
                 put_le32(&cfg->source, 0);                  /* Admin */
                 mbim_wire_put_string(&cfg->accessstring, apn_ref);
@@ -766,7 +766,7 @@ static bool handle_vendor_command(const uint8_t *cmd,
             mbim_wire_append_string(&b, "", &pwd_ref);
 
             put_le32(&s->lteattachstate, attach_state);
-            put_le32(&s->iptype, 1);                        /* IPV4 */
+            put_le32(&s->iptype, state ? state->ip.pdu_type : 0);
             mbim_wire_put_string(&s->accessstring, acc_ref);
             mbim_wire_put_string(&s->username, usr_ref);
             mbim_wire_put_string(&s->password, pwd_ref);
@@ -1023,7 +1023,8 @@ static bool handle_vendor_command(const uint8_t *cmd,
 }
 
 static void connect_reply(uint8_t *resp, uint32_t *resp_len, uint32_t status,
-                          uint32_t session_id, uint32_t activation_state)
+                          uint32_t session_id, uint32_t activation_state,
+                          uint32_t ip_type)
 {
     put_le32(&resp[40], status);
     if (status != MBIM_STATUS_SUCCESS) {
@@ -1032,7 +1033,7 @@ static void connect_reply(uint8_t *resp, uint32_t *resp_len, uint32_t status,
         *resp_len = 48;
         return;
     }
-    mbim_connect_build_info(&resp[48], session_id, activation_state, 0);
+    mbim_connect_build_info(&resp[48], session_id, activation_state, ip_type, 0);
     put_le32(&resp[4], 48 + MBIM_CONNECT_INFO_LEN);
     put_le32(&resp[44], MBIM_CONNECT_INFO_LEN);
     *resp_len = 48 + MBIM_CONNECT_INFO_LEN;
@@ -1126,6 +1127,7 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
     const uint8_t *ib = &cmd[48];
     struct mbim_connect_request req;
     struct mbim_connect_decision d;
+    uint8_t pdu_type;
     uint32_t status;
     int rc;
 
@@ -1134,7 +1136,8 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
         uint32_t st = mbim_connect_query_state(state, sid);
 
         LOG_DBG(MBIM, "CONNECT query session_id=%u -> state=%u", sid, st);
-        connect_reply(resp, resp_len, MBIM_STATUS_SUCCESS, sid, st);
+        connect_reply(resp, resp_len, MBIM_STATUS_SUCCESS, sid, st,
+                      state->ip.pdu_type);
         return true;
     }
 
@@ -1142,9 +1145,13 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
     if (status != MBIM_STATUS_SUCCESS) {
         LOG_WRN(MBIM, "CONNECT set rejected: malformed request status=0x%08x",
                 status);
-        connect_reply(resp, resp_len, status, 0, 0);
+        connect_reply(resp, resp_len, status, 0, 0, 0);
         return true;
     }
+    /* Default leaves the type to the network, which selects one when both
+     * families are asked for; two sessions of one family each are not made. */
+    pdu_type = req.ip_type == 0 || req.ip_type == MBIM_CONTEXT_IP_TYPE_IPV4_AND_IPV6
+                   ? MBIM_CONTEXT_IP_TYPE_IPV4V6 : (uint8_t)req.ip_type;
     mbim_connect_decide(state, &req, actions && actions->ims_enabled,
                         actions && actions->connect_pending,
                         actions ? actions->connect_pending_session_id : 0, &d);
@@ -1162,7 +1169,8 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
                      ? actions->request_connect(actions->user,
                                                 req.access_string[0]
                                                     ? req.access_string
-                                                    : state->apn)
+                                                    : state->apn,
+                                                pdu_type)
                      : 0;
             if (rc != 0)
                 LOG_WRN(MBIM, "CONNECT set on a live session: wish not "
@@ -1178,7 +1186,7 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
                  d.activation_state == MBIM_ACTIVATION_STATE_ACTIVATED)
             mbim_connect_told_activated(state);
         connect_reply(resp, resp_len, d.status, req.session_id,
-                      d.activation_state);
+                      d.activation_state, state->ip.pdu_type);
         return true;
 
     case MBIM_CONNECT_ACT_STOP:
@@ -1191,12 +1199,12 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
             connect_defer(cmd, state, &req, deferred, resp_len))
             return true;
         connect_reply(resp, resp_len, MBIM_STATUS_SUCCESS, req.session_id,
-                      MBIM_ACTIVATION_STATE_DEACTIVATED);
+                      MBIM_ACTIVATION_STATE_DEACTIVATED, 0);
         return true;
 
     case MBIM_CONNECT_ACT_START:
         rc = (actions && actions->request_connect)
-                 ? actions->request_connect(actions->user, d.dnn) : -1;
+                 ? actions->request_connect(actions->user, d.dnn, pdu_type) : -1;
         /* The engine took the wish: the frontend's record of it, which a
          * failure of this Set ends (core_complete_deferred_connect). A Set
          * the network's back-off holds is answered a failure now and its
@@ -1214,7 +1222,7 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
             put_le32(&resp[40], MBIM_STATUS_FAILURE);
             mbim_connect_build_info(&resp[48], req.session_id,
                                     MBIM_ACTIVATION_STATE_DEACTIVATED,
-                                    (uint32_t)host_connect_nw_backoff_cause(rc));
+                                    0, (uint32_t)host_connect_nw_backoff_cause(rc));
             put_le32(&resp[4], 48 + MBIM_CONNECT_INFO_LEN);
             put_le32(&resp[44], MBIM_CONNECT_INFO_LEN);
             *resp_len = 48 + MBIM_CONNECT_INFO_LEN;
@@ -1225,7 +1233,7 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
         if (rc != 0) {
             connect_reply(resp, resp_len,
                           rc == -EBUSY ? MBIM_STATUS_MAX_ACTIVATED_CONTEXTS
-                                       : MBIM_STATUS_FAILURE, 0, 0);
+                                       : MBIM_STATUS_FAILURE, 0, 0, 0);
             return true;
         }
         state->connect_session_id = req.session_id;
@@ -1233,7 +1241,8 @@ static bool handle_connect(const uint8_t *cmd, uint32_t cmd_len,
         if (connect_defer(cmd, state, &req, deferred, resp_len))
             return true;
         connect_reply(resp, resp_len, MBIM_STATUS_SUCCESS, req.session_id,
-                      mbim_connect_query_state(state, req.session_id));
+                      mbim_connect_query_state(state, req.session_id),
+                      state->ip.pdu_type);
         return true;
     }
     return false;

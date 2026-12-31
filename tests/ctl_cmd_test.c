@@ -353,9 +353,10 @@ static int f_ims_export(void *u, char *buf, size_t cap, size_t *len)
 }
 
 static int f_set_radio(void *u, bool on) { (void)u; m.radio_calls++; m.radio_on_arg = on; return m.rc; }
-static int f_connect(void *u, const char *apn)
+static int f_connect(void *u, const char *apn, uint8_t pdu_type)
 {
     (void)u;
+    (void)pdu_type;
     m.connect_calls++;
     snprintf(m.connect_apn, sizeof(m.connect_apn), "%s", apn);
     return m.rc;
@@ -1614,6 +1615,8 @@ static void test_worst_case_fits(void)
     m.snap.sm_last_cause = UE_SM_CAUSE_ESTABLISH_REJECTED;
     m.snap.sm_last_reject_cause_code = UINT32_MAX;
     memset(&m.snap.ip, 255, sizeof(m.snap.ip));
+    m.snap.ip.pdu_type = 3;
+    m.snap.ip.has_ipv6 = m.snap.ip.dns6_nas = true;
     m.sms_used = m.sms_total = UINT32_MAX;
     m.ncalls = IMS_CALL_MAX;
     for (int i = 0; i < IMS_CALL_MAX; i++) {

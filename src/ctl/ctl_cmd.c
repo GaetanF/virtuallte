@@ -1287,7 +1287,7 @@ static void data_connect(struct ctl_client *c, const char *id, char **w, int n)
         reply_error(c, id, "not_supported", "not supported");
         return;
     }
-    rc = g.ops->request_connect(g.user, dnn);
+    rc = g.ops->request_connect(g.user, dnn, 0);
     if (host_connect_nw_backoff_cause(rc)) {
         char msg[96];
 

@@ -54,7 +54,7 @@ int ue_context_init_from_config(struct ue_context *ctx,
     ue_mm_set_profile(&ctx->mm, cfg->sim.imsi,
                       ue_plmn_is_set(&ctx->home_plmn)
                           ? (uint8_t)strlen(ctx->home_plmn.mnc) : 0);
-    ue_sm_set_profile(&ctx->sm, cfg->network.dnn, cfg->network.pdu_type);
+    ue_sm_set_profile(&ctx->sm, cfg->network.dnn, "ipv4v6");
     /* The IMS session: DNN "ims", IPv4, the configured slice. */
     ue_sm_init_kind(&ctx->sm_ims, UE_SESS_IMS, "ims");
     ctx->sm_ims.s_nssai_sst = cfg->network.slice_sst;

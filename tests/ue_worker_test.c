@@ -23,7 +23,7 @@ static void *send_commands(void *arg)
         switch ((i + client) % 4) {
         case 0: rc = state_bridge_set_radio(true); break;
         case 1: rc = state_bridge_request_register(); break;
-        case 2: rc = state_bridge_request_connect("internet"); break;
+        case 2: rc = state_bridge_request_connect("internet", 0); break;
         default: rc = state_bridge_request_disconnect(); break;
         }
         assert(rc == 0);

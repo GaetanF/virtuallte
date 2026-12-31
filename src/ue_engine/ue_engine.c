@@ -7742,7 +7742,8 @@ int ue_engine_set_session_profile(struct ue_engine *engine,
 
 static uint32_t engine_set_desired(struct ue_engine *engine,
                                    enum ue_session_kind kind, bool active,
-                                   const char *dnn, bool lapses)
+                                   const char *dnn, const char *pdu_type,
+                                   bool lapses)
 {
     struct ue_context *ctx;
     struct ue_session_profile *p;
@@ -7773,7 +7774,7 @@ static uint32_t engine_set_desired(struct ue_engine *engine,
             (unsigned)p->intent_seq,
             p->wish_lapses ? ", for this session only" : "");
     if (active)
-        (void)ue_engine_set_session_profile(engine, kind, dnn, 0, NULL);
+        (void)ue_engine_set_session_profile(engine, kind, dnn, 0, pdu_type);
     /* A host action lifts the UE's own back-off of the session, never a
      * network one. */
     ue_bo_on_retry_event(&ctx->backoffs, &p->impl, UE_RETRY_HOST_ACTION);
@@ -7795,8 +7796,11 @@ static uint32_t engine_set_desired(struct ue_engine *engine,
     } else if (sm->state == UE_SM_INACTIVE) {
         engine_request_establish(ctx, kind, false);
     } else if (sm->state == UE_SM_RELEASING) {
-        /* The release goes on; the request follows it. */
+        /* The release goes on; the request follows it, of the type asked for
+         * now. */
         p->attempt_seq = p->intent_seq;
+        ue_sm_set_profile(sm, NULL, engine_request_type(ctx, p->dnn, p->sst,
+                                                        p->pdu_type));
         ue_sm_request_connect(sm, NULL);
     } else {
         /* ACTIVE PENDING or ACTIVE: a deactivation that has not acted yet is
@@ -7816,12 +7820,16 @@ uint32_t ue_engine_set_desired(struct ue_engine *engine,
                                enum ue_session_kind kind, bool active,
                                const char *dnn)
 {
-    return engine_set_desired(engine, kind, active, dnn, false);
+    return engine_set_desired(engine, kind, active, dnn, NULL, false);
 }
 
-uint32_t ue_engine_set_desired_once(struct ue_engine *engine, const char *dnn)
+uint32_t ue_engine_connect_host(struct ue_engine *engine, const char *dnn,
+                                uint8_t pdu_type, bool once)
 {
-    return engine_set_desired(engine, UE_SESS_INTERNET, true, dnn, true);
+    static const char *const types[] = { NULL, "ipv4", "ipv6", "ipv4v6" };
+
+    return engine_set_desired(engine, UE_SESS_INTERNET, true, dnn,
+                              pdu_type <= 3 ? types[pdu_type] : NULL, once);
 }
 
 bool ue_engine_end_wish_once(struct ue_engine *engine)

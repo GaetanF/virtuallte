@@ -12,8 +12,8 @@ struct mbim_subscriptions;
 struct mbim_handler_actions {
     void (*request_register)(void *user);
     /* Data PDU session only (never the IMS one). 0 on success; -EBUSY when
-     * another DNN is already up/pending. */
-    int (*request_connect)(void *user, const char *apn);
+     * another DNN is already up/pending. pdu_type: 1 IPv4, 2 IPv6, 3 IPv4v6. */
+    int (*request_connect)(void *user, const char *apn, uint8_t pdu_type);
     int (*request_disconnect)(void *user);
     void (*set_radio)(void *user, bool on);
     /* The packet service set (Attach or Detach): the host's attach wish,

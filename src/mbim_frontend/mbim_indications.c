@@ -313,36 +313,29 @@ bool mbim_indications_emit_radio_state(mbim_indications_enqueue_fn enqueue,
     return true;
 }
 
-/* CONNECT (Basic Connect CID 12), MBIM_CONNECT_INFO (errata Table 10-62):
- * the host's session, its state, the Internet context type and the 5GSM
- * cause that ended it (NwError, 0 when none). */
+/* CONNECT (Basic Connect CID 12): the host's session and its state. */
 static bool emit_connect(mbim_indications_enqueue_fn enqueue, void *user,
                          uint32_t session_id, uint32_t activation_state,
-                         uint32_t nw_error)
+                         uint32_t ip_type, uint32_t nw_error)
 {
-    static const uint8_t context_type_internet[16] = MBIM_CONTEXT_TYPE_INTERNET_UUID;
     uint8_t payload[MBIM_CONNECT_INFO_LEN];
 
-    memset(payload, 0, sizeof(payload));
-    put_le32(&payload[0], session_id);
-    put_le32(&payload[4], activation_state);
-    put_le32(&payload[8], 0);                          /* VoiceCallState: none */
-    put_le32(&payload[12], MBIM_CONTEXT_IP_TYPE_IPV4);
-    memcpy(&payload[16], context_type_internet, 16);
-    put_le32(&payload[32], nw_error);
+    mbim_connect_build_info(payload, session_id, activation_state, ip_type, nw_error);
     if (!queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT,
                                    MBIM_CID_CONNECT, payload, sizeof(payload)))
         return false;
-    LOG_DBG(MBIM, "emitted MBIM_CONNECT indication session=%u state=%u nw_error=%u",
-            session_id, activation_state, nw_error);
+    LOG_DBG(MBIM, "emitted MBIM_CONNECT indication session=%u state=%u "
+            "ip_type=%u nw_error=%u", session_id, activation_state, ip_type,
+            nw_error);
     return true;
 }
 
 bool mbim_indications_emit_connect_activated(mbim_indications_enqueue_fn enqueue,
-                                             void *user, uint32_t session_id)
+                                             void *user, uint32_t session_id,
+                                             uint32_t ip_type)
 {
     return emit_connect(enqueue, user, session_id,
-                        MBIM_ACTIVATION_STATE_ACTIVATED, 0);
+                        MBIM_ACTIVATION_STATE_ACTIVATED, ip_type, 0);
 }
 
 bool mbim_indications_emit_connect_deactivated(mbim_indications_enqueue_fn enqueue,
@@ -350,7 +343,7 @@ bool mbim_indications_emit_connect_deactivated(mbim_indications_enqueue_fn enque
                                                uint32_t nw_error)
 {
     return emit_connect(enqueue, user, session_id,
-                        MBIM_ACTIVATION_STATE_DEACTIVATED, nw_error);
+                        MBIM_ACTIVATION_STATE_DEACTIVATED, 0, nw_error);
 }
 
 bool mbim_indications_emit_ip_configuration(mbim_indications_enqueue_fn enqueue,
@@ -393,7 +386,7 @@ bool mbim_indications_emit_lte_attach_status(mbim_indications_enqueue_fn enqueue
     mbim_wire_append_string(&b, "", &pwd_ref);
 
     put_le32(&s->lteattachstate, attach_state);
-    put_le32(&s->iptype, 1);                         /* IPV4 */
+    put_le32(&s->iptype, state->ip.pdu_type);
     mbim_wire_put_string(&s->accessstring, acc_ref);
     mbim_wire_put_string(&s->username, usr_ref);
     mbim_wire_put_string(&s->password, pwd_ref);
