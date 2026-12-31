@@ -385,7 +385,7 @@ void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *o
  * set held, buf "" ), or -1 for a NULL argument or no room, buf then
  * wiped whole. *len: the bytes written, '\0' not counted.
  */
-#define IMS_IPSEC_EXPORT_LINE_MAX 256   /* one SA's line, '\n' included */
+#define IMS_IPSEC_EXPORT_LINE_MAX 272   /* one SA's line, '\n' included */
 int ims_ipsec_export_wireshark(const struct ims_ipsec *ip, const struct ue_ip_addr *ue,
                                const struct ue_ip_addr *pcscf, char *buf, size_t cap,
                                size_t *len);

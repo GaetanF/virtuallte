@@ -287,7 +287,7 @@ struct at_ops {
 
 /* The export of two sets (eight SAs) of IMS_IPSEC_EXPORT_LINE_MAX bytes
  * each ('\0' included). */
-#define AT_IMS_EXPORT_MAX 2049
+#define AT_IMS_EXPORT_MAX 2177
 
 struct at_config {
     char operator_short[32];

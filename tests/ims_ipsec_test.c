@@ -2527,8 +2527,160 @@ static void test_export_wireshark_no_room_wiped(void)
     printf("test_export_wireshark_no_room_wiped: ok\n");
 }
 
+/* ------------------------------------------------------------------------ */
+/* over IPv6                                                                 */
+/* ------------------------------------------------------------------------ */
+
+static const struct ue_ip_addr UE6 = { 6, { 0x20, 0x01, 0x0d, 0xb8, 0, 0x46, [15] = 2 } };
+static const struct ue_ip_addr PC6 = { 6, { 0x20, 0x01, 0x0d, 0xb8, 0, 0x46, [15] = 1 } };
+
+static size_t udp6_pkt(uint8_t *out, size_t cap, bool up, uint16_t sp, uint16_t dp,
+                       const char *sip)
+{
+    size_t n = 0;
+
+    assert(ims_ip_build_udp_to(up ? &UE6 : &PC6, sp, up ? &PC6 : &UE6, dp,
+                               (const uint8_t *)sip, strlen(sip), out, cap, &n) == 0);
+    return n;
+}
+
+static unsigned g_ffff;
+
+/* Every datagram protected has a right, non-zero UDP checksum: zero is
+ * no checksum, refused over IPv6 (RFC 8200 §8.1). */
+static void inner6_csum(void *ud, const uint8_t *ip_udp, size_t len)
+{
+    struct ims_udp_packet u;
+
+    (void)ud;
+    assert(ims_ip_parse_udp(ip_udp, len, &u) == 0);
+    g_ffff += ip_udp[46] == 0xff && ip_udp[47] == 0xff;
+}
+
+/* Both suites, both ways, against the P-CSCF's own framing: the ports of the
+ * set, the addresses untouched; a replay, a changed octet, an unknown SPI. */
+static void test_ipv6_both_ways(void)
+{
+    static const char sip[] = "MESSAGE sip:x SIP/2.0\r\n\r\n";
+
+    for (int suite = GCM; suite <= CBC; suite++) {
+        struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+        static struct esp_peer pe;
+        struct ims_ipsec_tx tx = { IMS_IPSEC_SEL_CUR, 0, false, 0 };
+        struct ims_ipsec_set_status s;
+        struct ims_udp_packet u;
+        uint8_t pkt[1024], esp[2048], in[2048];
+        size_t k, n, m;
+        ims_ipsec_set_id used, set;
+        bool temp;
+        int ps;
+
+        register_set(ip, suite, 1, CK1, IK1, 600, NOW0);
+        s = set_of(ip, IMS_IPSEC_ROLE_CUR);
+        esp_peer_init(&pe);
+        ps = peer_install(&pe, ip, IMS_IPSEC_ROLE_CUR, CK1, IK1);
+        assert(ps >= 0);
+
+        k = udp6_pkt(pkt, sizeof(pkt), true, 5062, 5060, sip);
+        assert(ims_ipsec_protect(ip, &tx, pkt, k, esp, sizeof(esp), &n, &used, NOW0) ==
+               IMS_ESP_OK && used == s.id);
+        assert((esp[0] >> 4) == 6 && esp[6] == 50 && (size_t)(esp[4] << 8 | esp[5]) == n - 40);
+        assert(!memcmp(esp + 8, pkt + 8, 32) && !memmem(esp, n, "MESSAGE", 7));
+        assert(esp_peer_open(&pe, esp, n, in, sizeof(in), &m) == IMS_ESP_OK);
+        assert(ims_ip_parse_udp(in, m, &u) == 0 && u.src_port == s.port_uc &&
+               u.dst_port == s.port_ps && u.payload_len == strlen(sip) &&
+               !memcmp(u.payload, sip, u.payload_len));
+
+        /* An extension header, a fragment's included: refused. */
+        for (int nh = 0; nh < 256; nh++) {
+            if (nh == 17)
+                continue;
+            pkt[6] = (uint8_t)nh;
+            assert(ims_ipsec_protect(ip, &tx, pkt, k, esp, sizeof(esp), &n, &used, NOW0) ==
+                   IMS_ESP_E_MALFORMED && n == 0 && used == 0);
+        }
+
+        k = udp6_pkt(pkt, sizeof(pkt), false, s.port_pc, s.port_us, sip);
+        esp_peer_use(&pe, ps);
+        assert(esp_peer_seal(&pe, pkt, k, esp, sizeof(esp), &n) == IMS_ESP_OK);
+        esp[n - 1] ^= 1;
+        assert(ims_ipsec_unprotect(ip, esp, n, in, sizeof(in), &m, &set, &temp, NOW0) ==
+               IMS_ESP_E_ICV && m == 0);
+        esp[n - 1] ^= 1;
+        assert(ims_ipsec_unprotect(ip, esp, n, in, sizeof(in), &m, &set, &temp, NOW0) ==
+               IMS_ESP_OK && set == s.id && !temp);
+        assert(m == k && !memcmp(in, pkt, k));
+        assert(ims_ipsec_unprotect(ip, esp, n, in, sizeof(in), &m, &set, &temp, NOW0) ==
+               IMS_ESP_E_REPLAY && m == 0);
+        esp[40] ^= 0x40;
+        assert(ims_ipsec_unprotect(ip, esp, n, in, sizeof(in), &m, &set, &temp, NOW0) ==
+               IMS_ESP_E_UNKNOWN_SPI && m == 0);
+        ims_ipsec_destroy(ip);
+    }
+    printf("test_ipv6_both_ways: ok\n");
+}
+
+/* The checksum that follows the ports, over every value it can take. */
+static void test_ipv6_checksum_never_zero(void)
+{
+    struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+    struct ims_ipsec_tx tx = { IMS_IPSEC_SEL_CUR, 0, false, 0 };
+    uint8_t pkt[128], esp[256];
+    struct ims_udp_packet u;
+    ims_ipsec_set_id used;
+    size_t n;
+
+    register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
+    ims_ipsec_set_inner_observer(ip, inner6_csum, NULL);
+    g_ffff = 0;
+    for (unsigned v = 0; v < 65536; v++) {
+        uint8_t b[2] = { (uint8_t)(v >> 8), (uint8_t)v };
+        size_t k;
+
+        assert(ims_ip_build_udp_to(&UE6, 5062, &PC6, 5060, b, 2, pkt, sizeof(pkt), &k) == 0);
+        assert(v % 4096 || ims_ip_parse_udp(pkt, k, &u) == 0);
+        assert(ims_ipsec_protect(ip, &tx, pkt, k, esp, sizeof(esp), &n, &used, NOW0) ==
+               IMS_ESP_OK);
+    }
+    assert(g_ffff >= 1);
+    ims_ipsec_destroy(ip);
+    printf("test_ipv6_checksum_never_zero: ok\n");
+}
+
+static void test_ipv6_export_wireshark(void)
+{
+    static const struct ue_ip_addr far = {
+        6, { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } };
+
+    for (int suite = GCM; suite <= CBC; suite++) {
+        struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
+        char buf[4096], *line[8];
+        size_t len = 0;
+
+        register_set(ip, suite, 1, CK1, IK1, 600, NOW0);
+        assert(ims_ipsec_export_wireshark(ip, &UE6, &PC6, buf, sizeof(buf), &len) == 4);
+        assert(lines_of(buf, line) == 4);
+        for (int j = 0; j < 4; j++) {
+            const char *want = j < 2 ? "\"IPv6\",\"2001:db8:46::2\",\"2001:db8:46::1\",\"0x"
+                                     : "\"IPv6\",\"2001:db8:46::1\",\"2001:db8:46::2\",\"0x";
+
+            assert(!strncmp(line[j], want, strlen(want)));
+        }
+        assert(ims_ipsec_export_wireshark(ip, &far, &far, buf, sizeof(buf), &len) == 4);
+        assert(lines_of(buf, line) == 4);
+        for (int j = 0; j < 4; j++)
+            assert(strlen(line[j]) + 1 <= IMS_IPSEC_EXPORT_LINE_MAX);
+        ims_ipsec_destroy(ip);
+    }
+    printf("test_ipv6_export_wireshark: ok\n");
+}
+
 int main(void)
 {
+    test_ipv6_both_ways();
+    test_ipv6_checksum_never_zero();
+    test_ipv6_export_wireshark();
     test_names_complete();
     test_export_wireshark_suites();
     test_export_wireshark_every_set();
