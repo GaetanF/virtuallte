@@ -174,6 +174,17 @@ struct ue_engine_runtime_ip {
     uint8_t dns1[4];
     uint8_t dns2[4];
     uint32_t mtu;
+
+    uint8_t pdu_type;           /* selected by the network: 1 IPv4, 2 IPv6,
+                                 * 3 IPv4v6; 0 before its Accept */
+    uint8_t ipv6_iid[8];        /* the interface identifier it gave */
+    bool has_ipv6;              /* a prefix was advertised: ipv6_addr, a /64,
+                                 * and ipv6_mtu are set */
+    uint8_t ipv6_addr[16];
+    uint32_t ipv6_mtu;
+    uint8_t dns6[16];           /* all zero: none */
+    bool dns6_nas;              /* given in NAS: the advertised one is not
+                                 * looked at */
 };
 
 struct ue_engine_snapshot {

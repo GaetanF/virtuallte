@@ -355,6 +355,14 @@ void ue_bo_on_pdu_type_set(struct ue_sm_backoffs *b, const struct ue_bo_key *k)
         b->gen++;
 }
 
+uint8_t ue_bo_allowed_pdu_type(const struct ue_sm_backoffs *b,
+                               const struct ue_bo_key *k)
+{
+    int i = b && k ? bo_find(b, UE_BO_PDU_TYPE_ALLOWED, k, true) : -1;
+
+    return i < 0 ? 0 : b->e[i].key.pdu_type;
+}
+
 void ue_bo_on_plmn_changed(struct ue_sm_backoffs *b, const uint8_t plmn[3])
 {
     bool dropped = false;

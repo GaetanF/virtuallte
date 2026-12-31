@@ -185,6 +185,11 @@ void ue_bo_on_nw_dereg_rereg(struct ue_sm_backoffs *b);
  */
 void ue_bo_on_pdu_type_set(struct ue_sm_backoffs *b, const struct ue_bo_key *k);
 
+/* The one PDU session type the network allows for the key's PLMN, DNN and
+ * S-NSSAI (UE_BO_PDU_TYPE_ALLOWED), 0 when it said nothing. */
+uint8_t ue_bo_allowed_pdu_type(const struct ue_sm_backoffs *b,
+                               const struct ue_bo_key *k);
+
 /*
  * The UE's own back-off after a PDU session establishment reject the
  * network gave no timer for (§6.2.12, TS 24.501 §6.2.12: "a local back-off

@@ -112,6 +112,9 @@
 /* P-CSCF IPv4 addresses kept of an Extended PCO (TS 24.008 §10.5.6.3.1: a UE
  * may ignore all but the first 3). */
 #define NAS_PCSCF_MAX 3
+/* Those read from a message, before the ones of a family the session does not
+ * have are left out. */
+#define NAS_PCSCF_READ_MAX 8
 
 /*
  * Recognized NAS event type (what the engine needs to know).
@@ -228,14 +231,20 @@ struct ue_nas_event {
     uint8_t pti;                 /* Procedure Transaction Identity */
     uint8_t sm_cause;            /* 5GSM cause value (Reject) */
 
-    /* PDU Session Accept: extracted IP address */
+    /* PDU Session Accept: the PDU address (§9.11.4.10). The interface
+     * identifier is that of the link-local address; the prefix comes in a
+     * Router Advertisement. */
     bool has_pdu_address;
     uint8_t pdu_addr_type;       /* 1=IPv4, 2=IPv6, 3=IPv4v6 */
     uint8_t ipv4_addr[4];
+    uint8_t ipv6_iid[8];
 
-    /* PDU Session Accept: DNS server IPv4 from Extended PCO (container 0x000D) */
+    /* The first DNS server of each family from the Extended PCO (containers
+     * 0x000D and 0x0003) */
     bool has_dns;
     uint8_t dns_ipv4[4];
+    bool has_dns6;
+    uint8_t dns_ipv6[16];
 
     /* The Extended PCO IE (0x7B) of an Accept or a Command, raw, as the IE
      * walk found it (it points into the PDU) */
@@ -243,12 +252,12 @@ struct ue_nas_event {
     const uint8_t *epco;
     size_t epco_len;
 
-    /* P-CSCF IPv4 addresses from the Extended PCO (container 0x000C), in
-     * order, up to NAS_PCSCF_MAX (TS 24.008 §10.5.6.3.1). IPv6 P-CSCF
-     * (0001H) is not read. */
+    /* P-CSCF addresses from the Extended PCO (containers 0x000C and 0x0001),
+     * both families in the network's order, up to NAS_PCSCF_READ_MAX (TS 24.008
+     * §10.5.6.3.1). */
     bool has_pcscf;
     uint8_t n_pcscf;
-    struct ue_ip_addr pcscf_list[NAS_PCSCF_MAX];
+    struct ue_ip_addr pcscf_list[NAS_PCSCF_READ_MAX];
 
     /* The Back-off timer value IE (IEI 37, GPRS timer 3, §9.11.2.5), in ms;
      * UINT64_MAX = deactivated (see ue_nas_gprs_timer3_ms64). Of a DL NAS

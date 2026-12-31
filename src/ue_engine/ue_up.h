@@ -30,6 +30,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ue_slaac.h"
 #include "ue_types.h"
 
 /*
@@ -68,6 +69,10 @@ struct ue_up_session {
     uint8_t dns1[4];
     uint8_t dns2[4];
     uint32_t mtu;
+
+    /* Its IPv6 address, off on an IPv4 session. Under the lock: the RLS
+     * thread hands it what it receives, the engine's tick its deadlines. */
+    struct ue_slaac slaac;
 
     /* The network released this session's user-plane resources with the N1
      * connection (5GMM-IDLE): the session stays, its data path is down until
@@ -174,6 +179,10 @@ struct ue_up_ctx {
      * uplink (RFC 6864 §4.3); starts at random, so that a restart does not
      * repeat the last ones. */
     uint16_t ul_ip_id;
+
+    /* The sessions whose IPv6 address, MTU or DNS server moved since
+     * ue_up_take_ipv6_changes(). */
+    uint16_t ipv6_changed_psis;
 
     /* Statistics */
     uint64_t ul_packets;
@@ -318,6 +327,13 @@ int ue_up_process_downlink(struct ue_up_ctx *up);
 int ue_up_tick(struct ue_up_ctx *up, uint64_t now_ms);
 /* When ue_up_tick has a reassembly to discard; UINT64_MAX: never. */
 uint64_t ue_up_next_deadline(const struct ue_up_ctx *up);
+
+/* The sessions whose IPv6 configuration moved since the last call (bit n =
+ * PSI n). The wake-up is called when one does. */
+uint16_t ue_up_take_ipv6_changes(struct ue_up_ctx *up);
+/* The IPv6 address, MTU and DNS server of a session into ip: those of the
+ * Router Advertisement; a DNS server given in NAS (ip->dns6_nas) stays. */
+void ue_up_get_ipv6(struct ue_up_ctx *up, int psi, struct ue_engine_runtime_ip *ip);
 
 /*
  * Suspend/resume data path (e.g. when RAN transport is lost/recovered).

@@ -880,9 +880,9 @@ static int decode_mm_message(const uint8_t *pdu, size_t len,
  * The containers of the Extended protocol configuration options IE that
  * walk_sm_qos_ies found (IEI 0x7B, TLV-E, bounded by its own length): the
  * configuration protocol octet 0x80, then items of id(2) + length(1) +
- * contents (TS 24.008 §10.5.6.3A). The first DNS server IPv4 address (000DH)
- * and up to NAS_PCSCF_MAX P-CSCF IPv4 addresses (000CH, one per item,
- * §10.5.6.3.1) are taken, each of 4 octets. The ePCO is read from the decoded
+ * contents (TS 24.008 §10.5.6.3A). The first DNS server of each family (000DH,
+ * 0003H) and up to NAS_PCSCF_READ_MAX P-CSCF addresses (000CH, 0001H, one per item,
+ * §10.5.6.3.1) are taken, of 4 or 16 octets. The ePCO is read from the decoded
  * IE alone, never from a scan of the message: the QoS rules and flow
  * descriptions of a Command are network-controlled bytes too.
  */
@@ -903,8 +903,14 @@ static void decode_epco(struct ue_nas_event *event)
             memcpy(event->dns_ipv4, v + p + 3, 4);
             event->has_dns = true;
         } else if (id == 0x000C && clen == 4 &&
-                   event->n_pcscf < NAS_PCSCF_MAX) {
+                   event->n_pcscf < NAS_PCSCF_READ_MAX) {
             event->pcscf_list[event->n_pcscf++] = ue_ip_v4(v + p + 3);
+        } else if (id == 0x0003 && clen == 16 && !event->has_dns6) {
+            memcpy(event->dns_ipv6, v + p + 3, 16);
+            event->has_dns6 = true;
+        } else if (id == 0x0001 && clen == 16 &&
+                   event->n_pcscf < NAS_PCSCF_READ_MAX) {
+            event->pcscf_list[event->n_pcscf++] = ue_ip_v6(v + p + 3);
         }
         p += 3 + clen;
     }
@@ -1034,11 +1040,19 @@ static void walk_sm_qos_ies(const uint8_t *pdu, size_t len, size_t pos,
             event->qos_flows_len = vl;
         } else if (iei == 0x29 && !command && !event->has_pdu_address &&
                    vl >= 5) {
-            /* PDU address (table 8.3.2.1.1): the type, then the address */
+            /* PDU address (§9.11.4.10): the type (bits 1 to 3), then the
+             * IPv4 address, the interface identifier, or the identifier and
+             * the IPv4 address. One cut short is not an address. */
+            uint8_t type = v[0] & 0x07;
+
+            if ((type == 2 && vl < 9) || (type == 3 && vl < 13))
+                continue;
             event->has_pdu_address = true;
-            event->pdu_addr_type = v[0];
-            if (v[0] == 1)
-                memcpy(event->ipv4_addr, v + 1, 4);
+            event->pdu_addr_type = type;
+            if (type == 1 || type == 3)
+                memcpy(event->ipv4_addr, v + (type == 1 ? 1 : 9), 4);
+            if (type == 2 || type == 3)
+                memcpy(event->ipv6_iid, v + 1, 8);
         } else if (iei == 0x2A && command && !event->has_session_ambr &&
                    vl == sizeof(event->session_ambr)) {
             event->has_session_ambr = true;

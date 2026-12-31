@@ -136,7 +136,10 @@ int ue_up_bind_session_ex(struct ue_up_ctx *up,
         memcpy(s->dns1, ip->dns1, 4);
         memcpy(s->dns2, ip->dns2, 4);
         s->mtu = ip->mtu;
+        if (ip->pdu_type == 2 || ip->pdu_type == 3)
+            ue_slaac_start(&s->slaac, ip->ipv6_iid, ue_timers_now_ms());
     }
+    up->ipv6_changed_psis &= (uint16_t)~(1u << psi);
 
     if (host_visible) {
         up->session = *s;
@@ -179,20 +182,26 @@ static void latch_clear_locked(struct ue_up_ctx *up, uint16_t psis)
 }
 
 /*
- * up->lock held: data of session psi is dropped while its user plane is
- * released, and held in the latch. True on the latch's rise: the caller
+ * up->lock held: session psi has something to send while its user plane is
+ * released: the latch asks for it. True on the latch's rise: the caller
  * calls the wake-up, once the lock is released.
  */
-static bool latch_set_locked(struct ue_up_ctx *up, int psi)
+static bool latch_raise_locked(struct ue_up_ctx *up, int psi)
 {
     bool rise = !atomic_load(&up->ul_pending);
 
-    up->ul_dropped_suspended++;
     if (up->ul_failed_psis & (1u << psi))
         return false;
     atomic_fetch_or(&up->ul_pending_psis, (uint16_t)(1u << psi));
     atomic_store(&up->ul_pending, true);
     return rise;
+}
+
+/* The same for data, which is dropped. */
+static bool latch_set_locked(struct ue_up_ctx *up, int psi)
+{
+    up->ul_dropped_suspended++;
+    return latch_raise_locked(up, psi);
 }
 
 static void resume_psis_locked(struct ue_up_ctx *up, uint16_t psis);
@@ -505,6 +514,29 @@ static int deliver_internal_locked(struct ue_up_ctx *up, int psi, const uint8_t 
 }
 
 /*
+ * up->lock held: a packet received on session psi, which may be Neighbor
+ * Discovery for its IPv6 address. True: it is, and an internal session's
+ * callback is not given it; the host, a node of its own, gets everything.
+ * *wake: the engine has something to read, or an earlier deadline.
+ */
+static bool slaac_input_locked(struct ue_up_ctx *up, int psi, const uint8_t *pkt,
+                               size_t len, uint8_t *reply, size_t *reply_len,
+                               bool *wake)
+{
+    struct ue_up_session *s = &up->sessions[psi];
+    uint64_t before = ue_slaac_deadline(&s->slaac, true);
+    bool changed = false, nd;
+
+    /* Another node answers for the host's addresses: the host. */
+    nd = ue_slaac_input(&s->slaac, pkt, len, ue_timers_now_ms(),
+                        s->host_visible ? NULL : reply, reply_len, &changed);
+    if (changed)
+        up->ipv6_changed_psis |= (uint16_t)(1u << psi);
+    *wake |= changed || ue_slaac_deadline(&s->slaac, true) < before;
+    return nd;
+}
+
+/*
  * RLS thread (on_data_rx): route the queued downlink. Each packet is routed
  * and delivered under up->lock, so a callback replaced or removed by
  * ue_up_set_*downlink_callback is never called afterwards; the callbacks
@@ -549,8 +581,18 @@ int ue_up_process_downlink(struct ue_up_ctx *up)
                                                      sizeof(pkt_buf))) > 0) {
         void (*wake)(void *) = NULL;
         void *wake_arg = NULL;
+        uint8_t reply[UE_SLAAC_PKT_MAX];
+        size_t reply_len = 0;
+        bool nd = false, engine_due = false;
 
         pthread_mutex_lock(&up->lock);
+        if (psi >= 1 && psi <= 15 && up->sessions[psi].used)
+            nd = slaac_input_locked(up, psi, pkt_buf, (size_t)pkt_len, reply,
+                                    &reply_len, &engine_due);
+        if (engine_due) {
+            wake = up->wake;
+            wake_arg = up->wake_arg;
+        }
         /* The first downlink PDU of a session the network was to set up
          * says it did (see ue_up_expect_dl_resume). */
         if (psi >= 1 && psi <= 15 && (up->dl_resume_psis & (1u << psi)) &&
@@ -566,7 +608,9 @@ int ue_up_process_downlink(struct ue_up_ctx *up)
                 up->dl_seen_psis |= (uint16_t)(1u << psi);
             }
         }
-        if (psi != up->host_psi) {
+        if (nd && psi != up->host_psi) {
+            /* Handled above. */
+        } else if (psi != up->host_psi) {
             if (psi >= 1 && psi <= 15 && up->sessions[psi].used &&
                 !up->sessions[psi].host_visible && up->internal_dl_callback) {
                 bool armed = false;
@@ -590,6 +634,8 @@ int ue_up_process_downlink(struct ue_up_ctx *up)
             up->dl_drops++;
         }
         pthread_mutex_unlock(&up->lock);
+        if (reply_len)
+            (void)ue_ran_transport_send_data_pdu(transport, psi, reply, reply_len);
         if (wake)
             wake(wake_arg);
     }
@@ -597,10 +643,58 @@ int ue_up_process_downlink(struct ue_up_ctx *up)
     return delivered;
 }
 
+/* up->lock held: whether session psi can send now, or (its user plane
+ * released) has not asked for it yet. */
+static bool slaac_can_act_locked(const struct ue_up_ctx *up, int psi, bool connected)
+{
+    uint16_t asked = (uint16_t)(atomic_load(&up->ul_pending_psis) | up->ul_failed_psis);
+
+    return connected && (!up->sessions[psi].released || !(asked & (1u << psi)));
+}
+
+/* The IPv6 addresses that end, the Router Solicitations that are due. One
+ * due while the user plane is released asks for it, as data does. */
+static void slaac_tick(struct ue_up_ctx *up, uint64_t now_ms)
+{
+    struct ue_ran_transport_ctx *transport = up->transport;
+    bool connected = transport && ue_ran_transport_is_connected(transport);
+
+    for (int psi = 1; psi <= 15; psi++) {
+        struct ue_up_session *s = &up->sessions[psi];
+        uint8_t rs[UE_SLAAC_PKT_MAX];
+        size_t len = 0;
+        void (*wake)(void *) = NULL;
+        void *wake_arg = NULL;
+        bool changed = false;
+
+        pthread_mutex_lock(&up->lock);
+        if (s->used && s->slaac.on) {
+            len = ue_slaac_tick(&s->slaac, now_ms, connected && !s->released,
+                                rs, &changed);
+            if (changed)
+                up->ipv6_changed_psis |= (uint16_t)(1u << psi);
+            if (s->released && now_ms >= s->slaac.rs_at_ms &&
+                slaac_can_act_locked(up, psi, connected) &&
+                latch_raise_locked(up, psi)) {
+                wake = up->wake;
+                wake_arg = up->wake_arg;
+            }
+        }
+        pthread_mutex_unlock(&up->lock);
+        if (len) {
+            LOG_DBG(UP, "Router Solicitation sent psi=%d", psi);
+            (void)ue_ran_transport_send_data_pdu(transport, psi, rs, len);
+        }
+        if (wake)
+            wake(wake_arg);
+    }
+}
+
 int ue_up_tick(struct ue_up_ctx *up, uint64_t now_ms)
 {
     if (!up)
         return -1;
+    slaac_tick(up, now_ms);
 
     pthread_mutex_lock(&up->lock);
     if (up->reasm_timer_ms != 0 && now_ms >= up->reasm_timer_ms) {
@@ -700,13 +794,48 @@ static pthread_mutex_t *up_lock_of(const struct ue_up_ctx *up)
 uint64_t ue_up_next_deadline(const struct ue_up_ctx *up)
 {
     uint64_t at;
+    bool connected;
 
     if (!up)
         return UINT64_MAX;
+    connected = up->transport && ue_ran_transport_is_connected(up->transport);
     pthread_mutex_lock(up_lock_of(up));
-    at = up->reasm_timer_ms;
+    at = up->reasm_timer_ms ? up->reasm_timer_ms : UINT64_MAX;
+    for (int psi = 1; psi <= 15; psi++) {
+        uint64_t d = !up->sessions[psi].used ? UINT64_MAX :
+            ue_slaac_deadline(&up->sessions[psi].slaac,
+                              slaac_can_act_locked(up, psi, connected));
+
+        if (d < at)
+            at = d;
+    }
     pthread_mutex_unlock(up_lock_of(up));
-    return at ? at : UINT64_MAX;
+    return at;
+}
+
+uint16_t ue_up_take_ipv6_changes(struct ue_up_ctx *up)
+{
+    uint16_t psis;
+
+    pthread_mutex_lock(&up->lock);
+    psis = up->ipv6_changed_psis;
+    up->ipv6_changed_psis = 0;
+    pthread_mutex_unlock(&up->lock);
+    return psis;
+}
+
+void ue_up_get_ipv6(struct ue_up_ctx *up, int psi, struct ue_engine_runtime_ip *ip)
+{
+    static const uint8_t none[16];
+    const struct ue_slaac *a = &up->sessions[psi].slaac;
+
+    pthread_mutex_lock(&up->lock);
+    ip->has_ipv6 = a->has_addr;
+    memcpy(ip->ipv6_addr, a->has_addr ? a->addr : none, 16);
+    ip->ipv6_mtu = a->mtu && a->mtu < ip->mtu ? a->mtu : ip->mtu;
+    if (!ip->dns6_nas)
+        memcpy(ip->dns6, a->dns, 16);
+    pthread_mutex_unlock(&up->lock);
 }
 
 bool ue_up_user_plane_set_up(const struct ue_up_ctx *up)

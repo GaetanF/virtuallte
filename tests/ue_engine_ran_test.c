@@ -102,6 +102,7 @@
 #define LOOPBACK_GNB_ENGINE_RIG
 #include "loopback_gnb.h"
 #include "nas_dl_builder.h"
+#include "nd_test_peer.h"
 #include "rrc_pcch_builder.h"
 #include "rrc_ul_reader.h"
 
@@ -22195,6 +22196,171 @@ static void test_own_row_rejects_block_by_scope(void)
            "a host action or the radio ok\n");
 }
 
+/* An Accept with a PDU address of 9 (IPv6) or 13 octets (IPv4v6), the default
+ * QoS rule, and an ePCO: a P-CSCF of each family, IPv4 first. */
+static size_t accept_ipv6(uint8_t *b, uint8_t psi, uint8_t pti, uint8_t type)
+{
+    static const uint8_t mid[] = {
+        0x00, 0x09, 0x01, 0x00, 0x06, 0x31, 0x31, 0x01, 0x01, 0xff, 0x01,
+        0x06, 0x06, 0x03, 0xe8, 0x06, 0x03, 0xe8 };
+    static const uint8_t iid[8] = { 0, 0, 0, 0, 0, 0, 0, 0x2a };
+    static const uint8_t qfd[] = { 0x79, 0, 6, 1, 0x20, 0x41, 1, 1, 9 };
+    static const uint8_t pco[] = { 0x7b, 0, 27, 0x80, 0, 0x0c, 4, 10, 46, 255, 1,
+                                   0, 0x01, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+                                   0, 0, 0, 0, 0, 0, 0, 1 };
+    size_t n = 0;
+
+    b[n++] = 0x2e; b[n++] = psi; b[n++] = pti; b[n++] = 0xc2;
+    b[n++] = (uint8_t)(0x10 | type);
+    memcpy(b + n, mid, sizeof(mid)); n += sizeof(mid);
+    b[n++] = 0x29; b[n++] = type == 2 ? 9 : 13; b[n++] = type;
+    memcpy(b + n, iid, 8); n += 8;
+    if (type == 3) {
+        b[n++] = 10; b[n++] = 45; b[n++] = 0; b[n++] = 9;
+    }
+    memcpy(b + n, qfd, sizeof(qfd)); n += sizeof(qfd);
+    memcpy(b + n, pco, sizeof(pco)); n += sizeof(pco);
+    return n;
+}
+
+static bool host_has_ipv6(struct engine_rig *r)
+{
+    return r->e.ctx.sm.ip.has_ipv6;
+}
+
+static bool ims_has_ipv6(struct engine_rig *r)
+{
+    return r->e.ctx.ims_ip.has_ipv6;
+}
+
+/* The type the network selects is the session's; the prefix completes the
+ * address, and another one is a change of the host's configuration. */
+static void test_ipv6_session_address(void)
+{
+    static const uint8_t p1[8] = { 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 1 };
+    static const uint8_t p2[8] = { 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 2 };
+    static const uint8_t none[16];
+    static const uint8_t pco[] = { 0x80, 0, 0x03, 16, 0xfd, 0, 0, 0, 0, 0, 0, 0,
+                                   0, 0, 0, 0, 0, 0, 0, 0x53 };
+
+    for (uint8_t type = 2; type <= 3; type++) {
+        static struct engine_rig r;
+        const struct ue_engine_runtime_ip *ip = &r.e.ctx.sm.ip;
+        struct rig_sec s;
+        uint8_t acc[160], ra[88], psi, pti;
+        uint32_t gen;
+        int n;
+
+        est_started(&r, &s, &psi, &pti);
+        send_sm_settle(&r, &s, psi, acc, accept_ipv6(acc, psi, pti, type));
+        assert(r.e.ctx.sm.state == UE_SM_ACTIVE && ip->pdu_type == type);
+        assert(!ip->has_ipv6 && ip->ipv6_iid[7] == 0x2a);
+        assert(type == 3 ? ip->ipv4_addr[3] == 9 : !memcmp(ip->ipv4_addr, none, 4));
+        gen = r.e.ctx.host_ip_gen;
+
+        rig_send_dl_data(&r, psi, ra, nd_router_advert(ra, p1, ND_FOREVER, ND_FOREVER));
+        assert(rig_pump(&r, 3000, host_has_ipv6));
+        assert(!memcmp(ip->ipv6_addr, p1, 8) && ip->ipv6_addr[15] == 0x2a);
+        assert(r.e.ctx.host_ip_gen == gen + 1 && ip->ipv6_mtu == ip->mtu);
+        assert(!memcmp(ue_engine_snapshot(&r.e)->ip.ipv6_addr, ip->ipv6_addr, 16));
+
+        /* A DNS server given by a Modification Command: a change too. */
+        n = nb_sm_mod_command(acc, sizeof(acc), psi, 0, NULL, 0, NULL, 0, pco,
+                              sizeof(pco));
+        assert(n > 0);
+        send_sm_settle(&r, &s, psi, acc, (size_t)n);
+        assert(ip->dns6[0] == 0xfd && ip->dns6[15] == 0x53);
+        assert(r.e.ctx.host_ip_gen == gen + 2);
+
+        r.e.ctx.sm.ip.has_ipv6 = false;     /* to see it written again */
+        rig_send_dl_data(&r, psi, ra, nd_router_advert(ra, p2, ND_FOREVER, ND_FOREVER));
+        assert(rig_pump(&r, 3000, host_has_ipv6));
+        assert(!memcmp(ip->ipv6_addr, p2, 8) && r.e.ctx.host_ip_gen == gen + 3);
+        assert(ip->dns6[15] == 0x53);
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  IPv6 and IPv4v6 sessions: the address follows the prefix ok\n");
+}
+
+/* The IMS session's, apart from the host's, and the P-CSCFs it can reach. */
+static void test_ipv6_ims_session(void)
+{
+    static const uint8_t p1[8] = { 0x20, 0x01, 0x0d, 0xb8, 0, 2, 0, 1 };
+
+    for (uint8_t type = 2; type <= 3; type++) {
+        static struct engine_rig r;
+        struct rig_sec s;
+        uint8_t plain[256], acc[160], ra[88], psi, pti;
+        int before, n;
+
+        rig_init(&r, "208010123456789");
+        (void)rig_host_session_up(&r, &s);
+        before = r.ul_nas;
+        assert(ue_engine_request_ims_pdu(&r.e) == 0);
+        (void)rig_settle(&r);
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+        send_sm_settle(&r, &s, psi, acc, accept_ipv6(acc, psi, pti, type));
+        assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE && r.e.ctx.ims_ip.pdu_type == type);
+        assert(r.e.ctx.ims_pcscf_n == type - 1);
+        assert(r.e.ctx.ims_pcscf_list[type - 2].family == 6);
+        rig_send_dl_data(&r, psi, ra, nd_router_advert(ra, p1, ND_FOREVER, ND_FOREVER));
+        assert(rig_pump(&r, 3000, ims_has_ipv6));
+        assert(!memcmp(r.e.ctx.ims_ip.ipv6_addr, p1, 8) && !r.e.ctx.sm.ip.has_ipv6);
+        (void)ue_engine_set_radio(&r.e, false);
+        assert(!r.e.ctx.ims_ip.has_ipv6);
+        rig_deinit(&r);
+    }
+    printf("  the IMS session has its own IPv6 address and reachable P-CSCFs ok\n");
+}
+
+/*
+ * #50 and #51 to a request for both families: the retry carries the type
+ * allowed, and so does every later request. A host that asked for IPv6 alone
+ * is told no, never given IPv4 (§6.4.1.4.3).
+ */
+static void test_both_families_narrowed_by_the_network(void)
+{
+    static const struct { const char *wanted; uint8_t cause, sent; } t[] = {
+        { "ipv4v6", 50, 1 }, { "ipv4v6", 51, 2 }, { "ipv6", 50, 0 }, { "ipv4", 51, 0 } };
+
+    for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        static struct engine_rig r;
+        struct rig_sec s;
+        uint8_t plain[256], psi, pti;
+        int before, n;
+
+        rig_init(&r, "208010123456789");
+        assert(rig_register(&r, &s));
+        snprintf(r.e.ctx.prof[0].pdu_type, sizeof(r.e.ctx.prof[0].pdu_type), "%s",
+                 t[i].wanted);
+        before = r.ul_nas;
+        r.e.ctx.prof[0].desired_active = true;
+        (void)rig_settle(&r);
+        assert(rig_wait_ul(&r, before, 3000));
+        n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+        assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+        before = r.ul_nas;
+        send_est_reject(&r, &s, psi, pti, t[i].cause, -1);
+        if (!t[i].sent) {
+            (void)rig_run_until(&r, 3000, 100, NULL);
+            assert(r.ul_nas == before && ue_engine_host_network_backoff(&r.e) == t[i].cause);
+        } else {
+            assert(rig_wait_ul(&r, before, 3000));
+            n = rig_unprotect_ul(&r, &s, plain, sizeof(plain));
+            assert(n > 0 && ul_sm_type(plain, n, &psi, &pti) == SM_MT_EST_REQUEST);
+            assert(plain[12] == (0x90 | t[i].sent));
+            assert(ue_engine_host_network_backoff(&r.e) == 0);
+            assert(!strcmp(r.e.ctx.prof[0].pdu_type, "ipv4v6"));    /* the wish */
+        }
+        (void)ue_engine_set_radio(&r.e, false);
+        rig_deinit(&r);
+    }
+    printf("  #50 and #51 narrow a request for both families, no other ok\n");
+}
+
 /*
  * A reject #50..#61 or #68 blocks until the serving PLMN changes
  * (TS 24.501 §6.4.1.4.3): a host action and a radio cycle lift nothing, the
@@ -27882,6 +28048,9 @@ static void run_early_tests(void)
     test_reject_27_retry_after_12_minutes();
     test_impl_backoff_event_driven_and_reset();
     test_own_row_rejects_block_by_scope();
+    test_both_families_narrowed_by_the_network();
+    test_ipv6_session_address();
+    test_ipv6_ims_session();
     test_plmn_change_lifts_pdu_type_block();
     test_t3580_abort_backs_off();
     test_two_contexts_get_different_rng();

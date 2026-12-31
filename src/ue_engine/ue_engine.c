@@ -1472,6 +1472,23 @@ static void engine_bo_key(const struct ue_context *ctx,
 }
 
 /*
+ * The PDU session type to request where `wanted` is: a session wanted with
+ * both families takes the one the network allows (#50, #51, §6.4.1.4.3).
+ * Another wish stays as it is, and is blocked when the network allows
+ * another type: a host that wants IPv6 is not given an IPv4 session.
+ */
+static const char *engine_request_type(const struct ue_context *ctx, const char *dnn,
+                                       uint8_t sst, const char *wanted)
+{
+    struct ue_bo_key k;
+    uint8_t allowed;
+
+    engine_bo_key_of(ctx, dnn, sst, wanted, &k);
+    allowed = k.pdu_type == 3 ? ue_bo_allowed_pdu_type(&ctx->backoffs, &k) : 0;
+    return allowed == 1 ? "ipv4" : allowed == 2 ? "ipv6" : wanted;
+}
+
+/*
  * The block a #28 reject puts on a PDU session type ends when the profile's
  * PDU session type for that DNN is another one (TS 24.501 §6.4.1.4.3: another
  * PDU session type may be sent): the type back again is then free.
@@ -1603,7 +1620,8 @@ static bool engine_auto_wanted(const struct ue_context *ctx,
         (k == UE_SESS_INTERNET && ctx->admin_data_off))
         return false;
     /* 4 */
-    engine_bo_key_of(ctx, p->dnn, p->sst, p->pdu_type, &key);
+    engine_bo_key_of(ctx, p->dnn, p->sst,
+                     engine_request_type(ctx, p->dnn, p->sst, p->pdu_type), &key);
     return !ue_bo_blocks(&ctx->backoffs, &key, now_ms, NULL) &&
            !ue_bo_impl_blocks(&p->impl, now_ms);
 }
@@ -1631,7 +1649,8 @@ uint8_t ue_engine_host_network_backoff(const struct ue_engine *engine)
         return 0;
     ctx = &engine->ctx;
     p = &ctx->prof[0];
-    engine_bo_key_of(ctx, p->dnn, p->sst, p->pdu_type, &key);
+    engine_bo_key_of(ctx, p->dnn, p->sst,
+                     engine_request_type(ctx, p->dnn, p->sst, p->pdu_type), &key);
     if (!ue_bo_blocks(&ctx->backoffs, &key, ctx->last_tick_ms, &cause))
         return 0;
     return cause ? cause : 255;
@@ -1685,7 +1704,7 @@ static void engine_request_establish(struct ue_context *ctx,
     struct ue_session_profile *p = engine_prof(ctx, k);
     struct ue_sm_ctx *sm = engine_sm_of(ctx, k);
 
-    ue_sm_set_profile(sm, p->dnn, p->pdu_type);
+    ue_sm_set_profile(sm, p->dnn, engine_request_type(ctx, p->dnn, p->sst, p->pdu_type));
     sm->s_nssai_sst = p->sst;
     p->attempt_seq = p->intent_seq;
     if (automatic) {
@@ -1824,10 +1843,11 @@ static bool engine_est_cause_has_own_row(unsigned cause)
  * What no timer of the network holds after that gets the UE's own back-off.
  */
 static void engine_on_est_reject(struct ue_context *ctx,
-                                 const struct ue_sm_ctx *sm, unsigned cause,
+                                 struct ue_sm_ctx *sm, unsigned cause,
                                  bool has_bo, uint64_t bo_ms, uint64_t now_ms)
 {
     struct ue_bo_key k;
+    const char *type;
 
     switch (cause) {
     case 26:
@@ -1860,6 +1880,11 @@ static void engine_on_est_reject(struct ue_context *ctx,
                   UE_BO_FOREVER, true, now_ms);
         LOG_INF(SM, "only PDU session type %u allowed for dnn %s (cause #%u)",
                 (unsigned)k.pdu_type, k.dnn, cause);
+        /* The retry 5GSM makes goes with that type, if it may. */
+        type = engine_request_type(ctx, sm->active_dnn, sm->s_nssai_sst,
+                                   sm->pdu_type);
+        if (type != sm->pdu_type)
+            ue_sm_set_profile(sm, NULL, type);
         break;
     case 68:
         /* The IE is ignored (TS 24.501 §6.4.1.4.3): the SSC mode sent is not sent
@@ -3023,20 +3048,77 @@ static void engine_ims_set_pcscf(struct ue_context *ctx,
                                  const struct ue_nas_event *ev)
 {
     char t[UE_IP_STRLEN];
+    struct ue_ip_addr list[NAS_PCSCF_MAX] = {0};
+    uint8_t n = 0;
 
-    if (ctx->ims_has_pcscf && ctx->ims_pcscf_n == ev->n_pcscf &&
-        !memcmp(ctx->ims_pcscf_list, ev->pcscf_list,
-                ev->n_pcscf * sizeof(ev->pcscf_list[0])))
+    /* Those the session has no address for cannot be reached. */
+    for (uint8_t i = 0; i < ev->n_pcscf && n < NAS_PCSCF_MAX; i++)
+        if (ctx->ims_ip.pdu_type != (ev->pcscf_list[i].family == 4 ? 2 : 1))
+            list[n++] = ev->pcscf_list[i];
+    if (n == 0 || (ctx->ims_has_pcscf && ctx->ims_pcscf_n == n &&
+                   !memcmp(ctx->ims_pcscf_list, list, sizeof(list))))
         return;
-    memset(ctx->ims_pcscf_list, 0, sizeof(ctx->ims_pcscf_list));
-    memcpy(ctx->ims_pcscf_list, ev->pcscf_list, ev->n_pcscf * sizeof(ev->pcscf_list[0]));
-    ctx->ims_pcscf_n = ev->n_pcscf;
+    memcpy(ctx->ims_pcscf_list, list, sizeof(list));
+    ctx->ims_pcscf_n = n;
     ctx->ims_has_pcscf = true;
     ctx->ims_pcscf_gen++;
     LOG_INF(SM, "IMS P-CSCF list changed: %u address(es), first "
-            "%s, generation %u", (unsigned)ev->n_pcscf,
-            ue_ip_str(&ev->pcscf_list[0], t, sizeof(t)),
+            "%s, generation %u", (unsigned)n,
+            ue_ip_str(&list[0], t, sizeof(t)),
             (unsigned)ctx->ims_pcscf_gen);
+}
+
+/*
+ * The address configuration of an Accept. The type selected by the network
+ * is the session's, whatever was asked for (§6.4.1.3); an IPv6 session has
+ * no IPv4 address, and its IPv6 one waits for the prefix.
+ */
+static void engine_ip_from_accept(struct ue_engine_runtime_ip *ip,
+                                  const struct ue_nas_event *ev)
+{
+    uint8_t type = ev->has_pdu_address ? ev->pdu_addr_type : ev->pdu_session_type;
+
+    ip->pdu_type = type >= 1 && type <= 3 ? type : 1;
+    if (ev->has_pdu_address && (type == 1 || type == 3))
+        memcpy(ip->ipv4_addr, ev->ipv4_addr, 4);
+    if (type == 2) {
+        memset(ip->ipv4_addr, 0, 4);
+        memset(ip->ipv4_gw, 0, 4);
+        memset(ip->dns1, 0, 4);
+        memset(ip->dns2, 0, 4);
+    } else if (ev->has_dns) {
+        memcpy(ip->dns1, ev->dns_ipv4, 4);
+    }
+    memcpy(ip->ipv6_iid, ev->ipv6_iid, 8);
+    ip->has_ipv6 = false;
+    memset(ip->ipv6_addr, 0, 16);
+    memcpy(ip->dns6, ev->dns_ipv6, 16);
+    ip->dns6_nas = ev->has_dns6;
+}
+
+/* What the Router Advertisements brought since the last tick. */
+static void engine_ipv6_update(struct ue_context *ctx)
+{
+    uint16_t psis = ue_up_take_ipv6_changes(&ctx->up);
+    char t[UE_IP_STRLEN];
+
+    for (int k = 0; k < 2; k++) {
+        struct ue_sm_ctx *sm = k ? &ctx->sm_ims : &ctx->sm;
+        struct ue_engine_runtime_ip *ip = k ? &ctx->ims_ip : &sm->ip;
+        struct ue_ip_addr a;
+
+        if (sm->state != UE_SM_ACTIVE || sm->psi < 1 || sm->psi > 15 ||
+            !(psis & (1u << sm->psi)))
+            continue;
+        ue_up_get_ipv6(&ctx->up, sm->psi, ip);
+        a = ue_ip_v6(ip->ipv6_addr);
+        LOG_INF(SM, "%s session IPv6 address: %s", k ? "IMS" : "host",
+                ip->has_ipv6 ? ue_ip_str(&a, t, sizeof(t)) : "none");
+        if (!k)
+            ctx->host_ip_gen++;
+        ctx->changed_flags |= UE_ENGINE_CHANGED_IP;
+        engine_refresh_snapshot(ctx);
+    }
 }
 
 /*
@@ -3065,7 +3147,7 @@ static void engine_ims_set_pcscf(struct ue_context *ctx,
  */
 /*
  * A Modification Command accepted for the host's established session brings
- * a DNS server (ePCO container 000DH) other than the one held: the session
+ * a DNS server (ePCO container 000DH or 0003H) other than the one held: the session
  * keeps its address, its configuration changed (§8.3.9: a command carries no
  * PDU address). Counted once per real change, for the host to read it again.
  * A session being established takes its configuration with its Accept and
@@ -3074,10 +3156,19 @@ static void engine_ims_set_pcscf(struct ue_context *ctx,
 static void engine_host_dns_changed(struct ue_context *ctx,
                                     const struct ue_nas_event *ev)
 {
-    if (!ev->has_dns || !engine_host_established(ctx) ||
-        memcmp(ctx->sm.ip.dns1, ev->dns_ipv4, 4) == 0)
+    struct ue_engine_runtime_ip *ip = &ctx->sm.ip;
+    bool v4 = ev->has_dns && ip->pdu_type != 2 && memcmp(ip->dns1, ev->dns_ipv4, 4) != 0;
+    bool v6 = ev->has_dns6 && (ip->pdu_type == 2 || ip->pdu_type == 3) &&
+              memcmp(ip->dns6, ev->dns_ipv6, 16) != 0;
+
+    if (!engine_host_established(ctx) || (!v4 && !v6))
         return;
-    memcpy(ctx->sm.ip.dns1, ev->dns_ipv4, 4);
+    if (v4)
+        memcpy(ip->dns1, ev->dns_ipv4, 4);
+    if (v6) {
+        memcpy(ip->dns6, ev->dns_ipv6, 16);
+        ip->dns6_nas = true;
+    }
     ctx->host_ip_gen++;
     LOG_DBG(SM, "host session DNS server changed, address configuration "
             "generation %u", (unsigned)ctx->host_ip_gen);
@@ -4185,10 +4276,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
          * answers the request under the PSI and PTI that context sent.
          */
         if (engine_sm_answers(&ctx->sm_ims, event)) {
-            if (event->has_pdu_address && event->pdu_addr_type == 1)
-                memcpy(ctx->ims_ip.ipv4_addr, event->ipv4_addr, 4);
-            if (event->has_dns)
-                memcpy(ctx->ims_ip.dns1, event->dns_ipv4, 4);
+            engine_ip_from_accept(&ctx->ims_ip, event);
             if (event->has_pcscf)
                 engine_ims_set_pcscf(ctx, event);
             ctx->ims_ip.mtu = ctx->ims_ip.mtu ? ctx->ims_ip.mtu : 1500;
@@ -4205,7 +4293,8 @@ static void engine_process_nas_event(struct ue_context *ctx,
             if (!engine_qos_on_accept(ctx, &ctx->sm_ims, event, now_ms)) {
                 ue_bo_impl_reset(&ctx->prof[1].impl);
                 if (!ctx->sm_ims.disconnect_requested)
-                    ue_up_bind_session_ex(&ctx->up, event->psi, "ims", "ipv4",
+                    ue_up_bind_session_ex(&ctx->up, event->psi, "ims",
+                                          ctx->sm_ims.pdu_type,
                                           &ctx->ims_ip, false);
             }
             LOG_INF(SM, "IMS PDU Session active psi=%u", event->psi);
@@ -4217,12 +4306,7 @@ static void engine_process_nas_event(struct ue_context *ctx,
             engine_unmatched_sm_answer(ctx, event, "PDU Session Accept");
             break;
         }
-        if (event->has_pdu_address && event->pdu_addr_type == 1) {
-            memcpy(ctx->sm.ip.ipv4_addr, event->ipv4_addr, 4);
-        }
-        if (event->has_dns) {
-            memcpy(ctx->sm.ip.dns1, event->dns_ipv4, 4);
-        }
+        engine_ip_from_accept(&ctx->sm.ip, event);
         ue_sm_on_pdu_session_established(&ctx->sm);
         memset(&ctx->last_release[0], 0, sizeof(ctx->last_release[0]));
 
@@ -7014,6 +7098,7 @@ static int engine_real_tick(struct ue_context *ctx, uint64_t now_ms)
 
     /* 6. Tick user plane: process downlink data, state transitions */
     ue_up_tick(&ctx->up, now_ms);
+    engine_ipv6_update(ctx);
     {
         bool up_active = ue_up_user_plane_set_up(&ctx->up);
 

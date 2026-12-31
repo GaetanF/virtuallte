@@ -889,7 +889,7 @@ static int encode_pdu_session_est_request_inner(uint8_t *buf, size_t buf_len,
 {
     size_t pos = 0;
 
-    if (buf_len < 20)
+    if (buf_len < 32)
         return -1;
 
     buf[pos++] = NAS_EPD_5GSM;
@@ -918,17 +918,11 @@ static int encode_pdu_session_est_request_inner(uint8_t *buf, size_t buf_len,
     buf[pos++] = 0x01;
     buf[pos++] = 0x00;
 
-    /* Optional TLV-E: Extended PCO (IEI=0x7B, len=8)
-     *
-     * UERANSIM establishment.cpp:101-110, proto_conf.cpp:23-45.
-     * Type 6 TLV: IEI(1) + Length(2 bytes) + Content.
-     * EPCO header: 0x80 (configProtocol=PPP, extension=true).
-     * Each container item: id(2) + len(1) + content. UERANSIM uses empty
-     * content (len=0) for both items, matching byte-for-byte:
-     *   Item 1: 0x000A (IP address allocation via NAS signalling), len=0
-     *   Item 2: 0x000D (DNS server IPv4 address request), len=0
-     *   Item 3: 0x000C (P-CSCF IPv4 address request), len=0 — needed for SMS
-     *           over IMS; the network only returns P-CSCF when requested here.
+    /*
+     * Optional TLV-E: Extended PCO (IEI 0x7B, TS 24.008 §10.5.6.3): the
+     * header octet 0x80 (PPP, extension), then one empty container per
+     * parameter asked for, those the PDU session type can use. The network
+     * gives a P-CSCF only when asked.
      */
     buf[pos++] = 0x7B;
 
@@ -939,15 +933,25 @@ static int encode_pdu_session_est_request_inner(uint8_t *buf, size_t buf_len,
     size_t content_start = pos;
 
     buf[pos++] = 0x80;
-    buf[pos++] = 0x00;
-    buf[pos++] = 0x0A;
-    buf[pos++] = 0x00;
-    buf[pos++] = 0x00;
-    buf[pos++] = 0x0D;
-    buf[pos++] = 0x00;
-    buf[pos++] = 0x00;
-    buf[pos++] = 0x0C;
-    buf[pos++] = 0x00;
+    if (pdu_session_type != 2) {
+        static const uint8_t v4[] = {
+            0x00, 0x0A, 0x00,   /* IP address allocation via NAS signalling */
+            0x00, 0x0D, 0x00,   /* DNS server IPv4 address */
+            0x00, 0x0C, 0x00,   /* P-CSCF IPv4 address */
+        };
+
+        memcpy(buf + pos, v4, sizeof(v4));
+        pos += sizeof(v4);
+    }
+    if (pdu_session_type == 2 || pdu_session_type == 3) {
+        static const uint8_t v6[] = {
+            0x00, 0x03, 0x00,   /* DNS server IPv6 address */
+            0x00, 0x01, 0x00,   /* P-CSCF IPv6 address */
+        };
+
+        memcpy(buf + pos, v6, sizeof(v6));
+        pos += sizeof(v6);
+    }
 
     size_t epco_len = pos - content_start;
     buf[len_pos]     = (epco_len >> 8) & 0xff;

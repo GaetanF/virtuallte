@@ -129,6 +129,85 @@ static void test_pdu_session_establishment_request(void)
                                                  "internet", 1) < 0);
 }
 
+/* The Extended PCO asks for what the PDU session type can use (TS 24.008
+ * §10.5.6.3.1), and the IPv4 request is what it has always been. */
+static void test_establishment_request_epco_of_each_type(void)
+{
+    static const uint8_t v4[] = { 0x7b, 0, 10, 0x80, 0, 0x0a, 0, 0, 0x0d, 0, 0, 0x0c, 0 };
+    static const uint8_t v6[] = { 0x7b, 0, 7, 0x80, 0, 0x03, 0, 0, 0x01, 0 };
+    static const uint8_t both[] = { 0x7b, 0, 16, 0x80, 0, 0x0a, 0, 0, 0x0d, 0, 0, 0x0c, 0,
+                                    0, 0x03, 0, 0, 0x01, 0 };
+    static const struct { const uint8_t *epco; size_t n; } want[] = {
+        { v4, sizeof(v4) }, { v6, sizeof(v6) }, { both, sizeof(both) } };
+
+    for (uint8_t type = 1; type <= 3; type++) {
+        uint8_t msg[256];
+        size_t inner;
+
+        assert(ue_nas_encode_pdu_session_est_request(msg, sizeof(msg), 7, 9, type, 1,
+                                                     "internet", 1) > 0);
+        inner = (size_t)msg[4] << 8 | msg[5];
+        assert(msg[12] == (0x90 | type));
+        assert(inner == 11 + want[type - 1].n);
+        assert(!memcmp(msg + 6 + 11, want[type - 1].epco, want[type - 1].n));
+    }
+}
+
+/* The PDU address of each type (§9.11.4.10), and the addresses of both
+ * families in the Extended PCO, in the network's order. */
+static void test_accept_addresses_of_each_type(void)
+{
+    static const uint8_t head[] = { NAS_EPD_5GSM, 5, 6, NAS_MSG_PDU_SESSION_EST_ACCEPT,
+                                    0x11, 0, 0, 6, 1, 0, 1, 1, 0, 1 };
+    static const uint8_t iid[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    static const uint8_t v4[4] = { 10, 45, 0, 2 };
+    static const uint8_t dns6[16] = { 0x20, 0x01, 0x48, 0x60, [15] = 0x88 };
+    static const uint8_t cscf6[16] = { 0x20, 0x01, 0x0d, 0xb8, [15] = 0x10 };
+    static const uint8_t cscf4[4] = { 10, 45, 0, 1 };
+
+    for (int i = 0; i < 6; i++) {
+        /* 3: SI6LLA and the SMF's address after it; 4, 5: cut short. */
+        static const uint8_t type[] = { 1, 2, 3, 0x0a, 2, 3 };
+        static const uint8_t vlen[] = { 5, 9, 13, 25, 8, 12 };
+        uint8_t m[160] = {0};
+        struct ue_nas_event ev;
+        size_t n = sizeof(head), k;
+
+        memcpy(m, head, n);
+        m[4] = (uint8_t)(0x10 | (type[i] & 7));
+        m[n] = 0x29;
+        m[n + 1] = vlen[i];
+        m[n + 2] = type[i];
+        if ((type[i] & 7) == 1) {
+            memcpy(m + n + 3, v4, 4);
+        } else {
+            memcpy(m + n + 3, iid, 8);
+            memcpy(m + n + 11, v4, 4);
+        }
+        n += 2u + vlen[i];
+        k = n;
+        m[n++] = 0x7b; m[n++] = 0; m[n++] = 1 + 3 * 3 + 16 + 16 + 4;
+        m[n++] = 0x80;
+        m[n++] = 0; m[n++] = 0x03; m[n++] = 16; memcpy(m + n, dns6, 16); n += 16;
+        m[n++] = 0; m[n++] = 0x01; m[n++] = 16; memcpy(m + n, cscf6, 16); n += 16;
+        m[n++] = 0; m[n++] = 0x0c; m[n++] = 4; memcpy(m + n, cscf4, 4); n += 4;
+        assert(n - k == 3u + m[k + 2]);
+
+        assert(ue_nas_decode_inner_sm(m, n, (memset(&ev, 0, sizeof(ev)), &ev)) == 0);
+        assert(ev.pdu_session_type == (type[i] & 7));
+        assert(ev.has_pdu_address == (i < 4));
+        if (i < 4) {
+            assert(ev.pdu_addr_type == (type[i] & 7));
+            assert(!memcmp(ev.ipv4_addr, v4, 4) == (i == 0 || i == 2));
+            assert(!memcmp(ev.ipv6_iid, iid, 8) == (i != 0));
+        }
+        assert(ev.has_dns6 && !memcmp(ev.dns_ipv6, dns6, 16) && !ev.has_dns);
+        assert(ev.n_pcscf == 2);
+        assert(ev.pcscf_list[0].family == 6 && !memcmp(ev.pcscf_list[0].b, cscf6, 16));
+        assert(ev.pcscf_list[1].family == 4 && !memcmp(ev.pcscf_list[1].b, cscf4, 4));
+    }
+}
+
 static void test_decode_downlink_events(void)
 {
     struct ue_nas_event ev;
@@ -1352,6 +1431,8 @@ int main(void)
     test_reg_req_for_bit();
     test_simple_uplink_encoders();
     test_pdu_session_establishment_request();
+    test_establishment_request_epco_of_each_type();
+    test_accept_addresses_of_each_type();
     test_decode_downlink_events();
     test_decode_sm_backoff_ie();
     test_accept_tlv_t3512_540s();
