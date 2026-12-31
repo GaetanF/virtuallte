@@ -573,7 +573,7 @@ static void known_modem(void)
     m.ims_gen = 3;
     m.ims.registered = true;
     m.ims.pcscf_in_use = true;
-    memcpy(m.ims.pcscf, (uint8_t[]){10, 45, 0, 1}, 4);
+    m.ims.pcscf = (struct ue_ip_addr){4, {10, 45, 0, 1}};
     SET(m.ims.impu, "sip:001010000000001@ims.mnc001.mcc001.3gppnetwork.org");
     m.ims.has_expiry = true;
     m.ims.expires_in_s = 3599;
@@ -2582,7 +2582,7 @@ static void test_ims_event_on_state_change(void)
     ctl_cmd_tick();
     assert(count_events(0) == 9);
     /* Registered on another P-CSCF (failover), all else alike. */
-    memcpy(m.ims.pcscf, (uint8_t[]){10, 45, 0, 9}, 4);
+    m.ims.pcscf = (struct ue_ip_addr){4, {10, 45, 0, 9}};
     m.ims_gen++;
     ctl_cmd_tick();
     assert(count_events(0) == 10);

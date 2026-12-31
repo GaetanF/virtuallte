@@ -20,6 +20,8 @@
 
 #include <pjmedia.h>
 
+#include "../common/ue_ip_addr.h"
+
 #define IMS_MEDIA_CLOCK_RATE    8000
 #define IMS_MEDIA_PTIME_MS      20
 #define IMS_MEDIA_FRAME_SAMPLES 160     /* 20 ms at 8 kHz */
@@ -38,7 +40,7 @@ typedef int (*ims_media_tx_cb)(const uint8_t *packet, size_t len, void *ud);
 typedef void (*ims_media_dtmf_cb)(void *ud, char digit);
 
 struct ims_media_cfg {
-    uint8_t local_ip[4];
+    struct ue_ip_addr local_ip;
     uint16_t local_port;          /* RTP; RTCP = local_port + 1 */
     ims_media_tx_cb tx;
     void *tx_ud;

@@ -94,9 +94,9 @@ int main(void)
     pj_caching_pool cp;
     pj_pool_t *pool;
     struct ims_media_endpt *me;
-    struct ims_media_cfg ca = { .local_ip = {10, 60, 0, 2}, .local_port = 40000,
+    struct ims_media_cfg ca = { .local_ip = {4, {10, 60, 0, 2}}, .local_port = 40000,
                                 .tx = tx_a };
-    struct ims_media_cfg cb = { .local_ip = {10, 60, 0, 1}, .local_port = 50000,
+    struct ims_media_cfg cb = { .local_ip = {4, {10, 60, 0, 1}}, .local_port = 50000,
                                 .tx = tx_b, .on_dtmf = on_dtmf_b };
     pjmedia_sdp_session *offer, *answer_base;
     const pjmedia_sdp_session *la, *ra, *lb, *rb;

@@ -166,7 +166,8 @@ static struct tsx_values run_unanswered(struct eng_obs *o, uint64_t max_ms,
     v.t2 = pjsip_cfg()->tsx.t2;
     v.t4 = pjsip_cfg()->tsx.t4;
     v.td = pjsip_cfg()->tsx.td;
-    assert(ims_sip_engine_set_addresses(eng, ue, 5062, pcscf, 5060) == 0);
+    assert(ims_sip_engine_set_addresses(eng, &(struct ue_ip_addr){4, {10, 61, 0, 2}}, 5062,
+                                        &(struct ue_ip_addr){4, {10, 61, 0, 1}}, 5060) == 0);
     ims_sip_engine_set_tx_callback(eng, eng_tx, o);
     o->send_rc = ims_sip_engine_send(eng, &req, eng_rsp, o);
     end = test_now_ms() + max_ms;

@@ -17,6 +17,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common/ue_ip_addr.h"
+
 /* Registration status of TS 27.007 +CREG/+CEREG/+C5GREG <stat>. */
 enum at_reg {
     AT_REG_NOT_SEARCHING = 0,
@@ -134,7 +136,7 @@ struct at_ims_recovery {
 struct at_ims_status {
     bool registered;
     bool pcscf_in_use;
-    uint8_t pcscf[4];                 /* the P-CSCF in use */
+    struct ue_ip_addr pcscf;          /* the P-CSCF in use */
     char impu[AT_IMS_URI_MAX];        /* the public identity registered */
     bool has_expiry;
     uint64_t expires_in_s;            /* the binding's time left */

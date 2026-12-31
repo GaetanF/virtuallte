@@ -14598,13 +14598,13 @@ static void test_ims_release_clears_pcscf(void)
     rig_init(&r, "208010123456789");
     ims_psi = rig_both_sessions_up(&r, &s);
     r.e.ctx.ims_has_pcscf = true;
-    r.e.ctx.ims_pcscf_ipv4[0] = 10;
-    r.e.ctx.ims_pcscf_ipv4[3] = 9;
+    r.e.ctx.ims_pcscf_list[0].b[0] = 10;
+    r.e.ctx.ims_pcscf_list[0].b[3] = 9;
 
     send_release_command(&r, &s, ims_psi, 0, 36);
     assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
     assert(!r.e.ctx.ims_has_pcscf);
-    assert(r.e.ctx.ims_pcscf_ipv4[0] == 0 && r.e.ctx.ims_pcscf_ipv4[3] == 0);
+    assert(r.e.ctx.ims_pcscf_list[0].b[0] == 0 && r.e.ctx.ims_pcscf_list[0].b[3] == 0);
     assert(r.e.ctx.sm.state == UE_SM_ACTIVE);
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -23837,8 +23837,8 @@ static void test_mod_command_pcscf_change_published(void)
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_COMPLETE && u.psi == ims);
     assert(r.e.ctx.ims_has_pcscf);
-    assert(r.e.ctx.ims_pcscf_ipv4[0] == 10 && r.e.ctx.ims_pcscf_ipv4[1] == 46 &&
-           r.e.ctx.ims_pcscf_ipv4[2] == 0 && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_pcscf_list[0].b[0] == 10 && r.e.ctx.ims_pcscf_list[0].b[1] == 46 &&
+           r.e.ctx.ims_pcscf_list[0].b[2] == 0 && r.e.ctx.ims_pcscf_list[0].b[3] == 9);
     assert(r.e.ctx.ims_pcscf_gen == gen0 + 1);
     assert(ue_engine_snapshot(&r.e)->ims_pcscf_gen == gen0 + 1);
     assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE);
@@ -23848,7 +23848,7 @@ static void test_mod_command_pcscf_change_published(void)
     send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_b, 1, true);
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_COMPLETE && u.psi == ims);
-    assert(r.e.ctx.ims_pcscf_ipv4[3] == 10);
+    assert(r.e.ctx.ims_pcscf_list[0].b[3] == 10);
     assert(r.e.ctx.ims_pcscf_gen == gen0 + 2);
 
     /* the same list again: completed, nothing moves (no re-registration
@@ -23857,7 +23857,7 @@ static void test_mod_command_pcscf_change_published(void)
     send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_b, 1, false);
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_COMPLETE && u.psi == ims);
-    assert(r.e.ctx.ims_pcscf_ipv4[3] == 10);
+    assert(r.e.ctx.ims_pcscf_list[0].b[3] == 10);
     assert(r.e.ctx.ims_pcscf_gen == gen0 + 2);
     assert(ue_engine_snapshot(&r.e)->ims_pcscf_gen == gen0 + 2);
     assert(ue_engine_snapshot(&r.e)->host_session_gen == host_gen0);
@@ -23893,7 +23893,7 @@ static void test_mod_command_without_pcscf_keeps_it(void)
     send_mod_command_epco(&r, &s, ims, 0, NULL, 0, NULL, 0, true);
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_COMPLETE);
-    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 9);
     assert(r.e.ctx.ims_pcscf_gen == gen0);
 
     before = r.ul_nas;
@@ -23901,7 +23901,7 @@ static void test_mod_command_without_pcscf_keeps_it(void)
                      false);
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_COMPLETE);
-    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 9);
     assert(r.e.ctx.ims_pcscf_gen == gen0);
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -23936,7 +23936,7 @@ static void test_mod_command_not_accepted_keeps_pcscf(void)
                           pc_b, 1, false);
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_REJECT && u.psi == ims && u.o10 == 83);
-    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 9);
     assert(r.e.ctx.ims_pcscf_gen == gen0);
     assert(r.e.ctx.sm_ims.state == UE_SM_ACTIVE);
 
@@ -23947,7 +23947,7 @@ static void test_mod_command_not_accepted_keeps_pcscf(void)
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_REL_REQUEST && u.psi == ims);
     assert(r.e.ctx.sm_ims.state == UE_SM_RELEASING);
-    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 9);
     assert(r.e.ctx.ims_pcscf_gen == gen0);
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -23979,19 +23979,19 @@ static void test_mod_command_pcscf_on_host_session_ignored(void)
     send_mod_command_epco(&r, &s, host, 0, NULL, 0, pc_a, 1, false);
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_COMPLETE && u.psi == host);
-    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 0);
+    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 0);
     assert(r.e.ctx.ims_pcscf_gen == gen0);
 
     before = r.ul_nas;
     send_mod_command_epco(&r, &s, ims, 0, NULL, 0, pc_b, 1, false);
     (void)next_sm_ul(&r, &s, before);
-    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 10);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 10);
     gen0 = r.e.ctx.ims_pcscf_gen;
     before = r.ul_nas;
     send_mod_command_epco(&r, &s, host, 0, NULL, 0, pc_a, 1, false);
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_COMPLETE && u.psi == host);
-    assert(r.e.ctx.ims_pcscf_ipv4[3] == 10 && r.e.ctx.ims_pcscf_gen == gen0);
+    assert(r.e.ctx.ims_pcscf_list[0].b[3] == 10 && r.e.ctx.ims_pcscf_gen == gen0);
 
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -24079,7 +24079,7 @@ static void test_mod_command_pcscf_signature_in_rules_ignored(void)
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_COMPLETE && u.psi == ims);
     assert(r.e.ctx.qos[1].n_rules == 2);     /* the rule was taken */
-    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 0);
+    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 0);
     assert(r.e.ctx.ims_pcscf_gen == gen0);
 
     /* with a real ePCO after it: the real one is read */
@@ -24088,7 +24088,7 @@ static void test_mod_command_pcscf_signature_in_rules_ignored(void)
                           sizeof(qv_fake_epco_create), pc_b, 1, false);
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_COMPLETE);
-    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 10);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 10);
     assert(r.e.ctx.ims_pcscf_gen == gen0 + 1);
 
     (void)ue_engine_set_radio(&r.e, false);
@@ -24107,7 +24107,7 @@ static void test_accept_pcscf_signature_in_rules_ignored(void)
     rig_init(&r, "208010123456789");
     (void)rig_ims_up_with_accept(&r, &s, qv_fake_epco_default,
                                  sizeof(qv_fake_epco_default), NULL, 0);
-    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 0);
+    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 0);
     assert(r.e.ctx.ims_pcscf_gen == 0);
     (void)ue_engine_set_radio(&r.e, false);
     rig_deinit(&r);
@@ -24140,12 +24140,12 @@ static void test_accept_epco_gives_dns_and_pcscf_list(void)
     ims = rig_ims_up_with_accept(&r, &s, qv_fake_epco_default,
                                  sizeof(qv_fake_epco_default), epco,
                                  sizeof(epco));
-    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 9);
     assert(r.e.ctx.ims_ip.dns1[3] == 53);
     assert(r.e.ctx.ims_pcscf_gen == 1 &&
            ue_engine_snapshot(&r.e)->ims_pcscf_gen == 1);
 #ifndef RED_PARENT
-    assert(r.e.ctx.ims_pcscf_n == 2 && r.e.ctx.ims_pcscf_list[1][3] == 10);
+    assert(r.e.ctx.ims_pcscf_n == 2 && r.e.ctx.ims_pcscf_list[1].b[3] == 10);
 #endif
 
     /* the second address alone changes */
@@ -24153,10 +24153,10 @@ static void test_accept_epco_gives_dns_and_pcscf_list(void)
     send_mod_command_epco(&r, &s, ims, 0, NULL, 0, two_b, 2, false);
     u = next_sm_ul(&r, &s, before);
     assert(u.type == SM_MT_MOD_COMPLETE);
-    assert(r.e.ctx.ims_pcscf_ipv4[3] == 9);          /* the first, unchanged */
+    assert(r.e.ctx.ims_pcscf_list[0].b[3] == 9);          /* the first, unchanged */
     assert(r.e.ctx.ims_pcscf_gen == 2);
 #ifndef RED_PARENT
-    assert(r.e.ctx.ims_pcscf_n == 2 && r.e.ctx.ims_pcscf_list[1][3] == 11);
+    assert(r.e.ctx.ims_pcscf_n == 2 && r.e.ctx.ims_pcscf_list[1].b[3] == 11);
 #endif
     /* the list shortened to its first entry: a change too */
     before = r.ul_nas;
@@ -24172,7 +24172,7 @@ static void test_accept_epco_gives_dns_and_pcscf_list(void)
     /* the release of the IMS session withdraws it */
     send_release_command(&r, &s, ims, 0, 36);
     assert(r.e.ctx.sm_ims.state == UE_SM_INACTIVE);
-    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 0);
+    assert(!r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 0);
     assert(r.e.ctx.ims_pcscf_gen == 4 &&
            ue_engine_snapshot(&r.e)->ims_pcscf_gen == 4);
 
@@ -24207,7 +24207,7 @@ static void test_mod_command_pcscf_release_with_complete_and_unknown_psi(void)
     before = r.ul_nas;
     send_mod_command_epco(&r, &s, 9, 0, NULL, 0, pc_b, 1, false);
     assert(assert_uplink_status(&r, &s, before, 9, 43) == 0);
-    assert(r.e.ctx.ims_pcscf_ipv4[3] == 9 && r.e.ctx.ims_pcscf_gen == gen0);
+    assert(r.e.ctx.ims_pcscf_list[0].b[3] == 9 && r.e.ctx.ims_pcscf_gen == gen0);
 
     memcpy(two, qv_default_qfi3, sizeof(qv_default_qfi3));
     memcpy(two + sizeof(qv_default_qfi3), qv_create2, sizeof(qv_create2));
@@ -24217,7 +24217,7 @@ static void test_mod_command_pcscf_release_with_complete_and_unknown_psi(void)
     next_two_sm_ul(&r, &s, before, two_ul);
     assert(two_ul[0].type == SM_MT_MOD_COMPLETE && two_ul[0].psi == ims);
     assert(two_ul[1].type == SM_MT_REL_REQUEST);
-    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_ipv4[3] == 9);
+    assert(r.e.ctx.ims_has_pcscf && r.e.ctx.ims_pcscf_list[0].b[3] == 9);
     assert(r.e.ctx.ims_pcscf_gen == gen0);
 
     (void)ue_engine_set_radio(&r.e, false);

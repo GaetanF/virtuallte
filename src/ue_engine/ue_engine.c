@@ -1999,7 +1999,6 @@ static void engine_drop_ims_session(struct ue_context *ctx,
     ctx->ims_has_pcscf = false;
     ctx->ims_pcscf_n = 0;
     memset(ctx->ims_pcscf_list, 0, sizeof(ctx->ims_pcscf_list));
-    memset(ctx->ims_pcscf_ipv4, 0, sizeof(ctx->ims_pcscf_ipv4));
     memset(&ctx->ims_ip, 0, sizeof(ctx->ims_ip));
     if (!established)
         return;
@@ -3017,27 +3016,26 @@ static void engine_mod_answer(struct ue_context *ctx, int k, uint8_t psi,
 /*
  * The P-CSCF the network gave the IMS session (an Accept's, or a
  * Modification Command's for P-CSCF restoration, TS 24.501 §6.3.2.2). The
- * published generation moves when the list changes (any entry); ims_pcscf_ipv4,
- * the first entry, is what the IMS service is given: the same list again is no
- * change. Only IPv4 addresses are kept.
+ * published generation moves when the list changes (any entry): the same list
+ * again is no change.
  */
 static void engine_ims_set_pcscf(struct ue_context *ctx,
                                  const struct ue_nas_event *ev)
 {
+    char t[UE_IP_STRLEN];
+
     if (ctx->ims_has_pcscf && ctx->ims_pcscf_n == ev->n_pcscf &&
         !memcmp(ctx->ims_pcscf_list, ev->pcscf_list,
-                (size_t)ev->n_pcscf * 4))
+                ev->n_pcscf * sizeof(ev->pcscf_list[0])))
         return;
     memset(ctx->ims_pcscf_list, 0, sizeof(ctx->ims_pcscf_list));
-    memcpy(ctx->ims_pcscf_list, ev->pcscf_list, (size_t)ev->n_pcscf * 4);
+    memcpy(ctx->ims_pcscf_list, ev->pcscf_list, ev->n_pcscf * sizeof(ev->pcscf_list[0]));
     ctx->ims_pcscf_n = ev->n_pcscf;
-    memcpy(ctx->ims_pcscf_ipv4, ev->pcscf_list[0], 4);
     ctx->ims_has_pcscf = true;
     ctx->ims_pcscf_gen++;
     LOG_INF(SM, "IMS P-CSCF list changed: %u address(es), first "
-            "%u.%u.%u.%u, generation %u", (unsigned)ev->n_pcscf,
-            (unsigned)ev->pcscf_list[0][0], (unsigned)ev->pcscf_list[0][1],
-            (unsigned)ev->pcscf_list[0][2], (unsigned)ev->pcscf_list[0][3],
+            "%s, generation %u", (unsigned)ev->n_pcscf,
+            ue_ip_str(&ev->pcscf_list[0], t, sizeof(t)),
             (unsigned)ctx->ims_pcscf_gen);
 }
 

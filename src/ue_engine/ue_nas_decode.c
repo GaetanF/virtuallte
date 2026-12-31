@@ -904,15 +904,12 @@ static void decode_epco(struct ue_nas_event *event)
             event->has_dns = true;
         } else if (id == 0x000C && clen == 4 &&
                    event->n_pcscf < NAS_PCSCF_MAX) {
-            memcpy(event->pcscf_list[event->n_pcscf], v + p + 3, 4);
-            event->n_pcscf++;
+            event->pcscf_list[event->n_pcscf++] = ue_ip_v4(v + p + 3);
         }
         p += 3 + clen;
     }
-    if (event->n_pcscf) {
+    if (event->n_pcscf)
         event->has_pcscf = true;
-        memcpy(event->pcscf_ipv4, event->pcscf_list[0], 4);
-    }
 }
 
 /*
@@ -1113,11 +1110,13 @@ static int decode_sm_message(const uint8_t *pdu, size_t len,
             LOG_DBG(NAS, "PDU Session Accept: DNS IPv4 %u.%u.%u.%u",
                     event->dns_ipv4[0], event->dns_ipv4[1],
                     event->dns_ipv4[2], event->dns_ipv4[3]);
-        if (event->has_pcscf)
-            LOG_DBG(NAS, "PDU Session Accept: %u P-CSCF IPv4, first "
-                    "%u.%u.%u.%u", (unsigned)event->n_pcscf,
-                    event->pcscf_ipv4[0], event->pcscf_ipv4[1],
-                    event->pcscf_ipv4[2], event->pcscf_ipv4[3]);
+        if (event->has_pcscf) {
+            char t[UE_IP_STRLEN];
+
+            LOG_DBG(NAS, "PDU Session Accept: %u P-CSCF, first %s",
+                    (unsigned)event->n_pcscf,
+                    ue_ip_str(&event->pcscf_list[0], t, sizeof(t)));
+        }
         return 0;
 
     case NAS_MSG_PDU_SESSION_MOD_COMMAND:

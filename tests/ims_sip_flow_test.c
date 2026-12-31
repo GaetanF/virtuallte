@@ -780,14 +780,25 @@ static void sec_ended(void *ud, const struct ims_sip_result *res,
  * fast. */
 static struct ims_sip_engine *sec_engine(void)
 {
-    static const uint8_t ue[4] = {10, 60, 0, 2}, pc[4] = {10, 60, 0, 1};
+    static const struct ue_ip_addr ue = {4, {10, 60, 0, 2}}, pc = {4, {10, 60, 0, 1}};
     struct ims_sip_test_timers t = { .t1_ms = 50, .t2_ms = 400, .t4_ms = 50,
                                      .timeout_ms = 2000 };
 
     memset(&g_sec, 0, sizeof(g_sec));
     ims_sip_engine_test_set_timers(&t);
     assert(ims_sip_engine_create(&g_sec_eng) == 0);
-    assert(ims_sip_engine_set_addresses(g_sec_eng, ue, 5062, pc, 5060) == 0);
+    assert(ims_sip_engine_set_addresses(g_sec_eng, &ue, 5062, &pc, 5060) == 0);
+    /* A pair that is not IPv4 on both sides is refused, the transport kept. */
+    for (int i = 1; i < 4; i++) {
+        struct ue_ip_addr l = ue, p = pc;
+
+        if (i & 1)
+            l.family = 6;
+        if (i & 2)
+            p.family = 6;
+        assert(ims_sip_engine_set_addresses(g_sec_eng, &l, 5062, &p, 5060) == -1);
+        assert(ims_sip_engine_ready(g_sec_eng));
+    }
     ims_sip_engine_set_tx_callback(g_sec_eng, sec_tx, &g_sec);
     ims_sip_engine_set_request_callback(g_sec_eng, sec_answer_200, NULL);
     return g_sec_eng;
@@ -1130,7 +1141,7 @@ static void test_txn_ref_balanced(void)
     struct ims_call_identity id = {
         .from = "<sip:+33600000001@ims.test>",
         .contact = "<sip:208010123456789@10.60.0.2:5100>",
-        .realm = "ims.test", .local_ip = {10, 60, 0, 2}, .binding = 1,
+        .realm = "ims.test", .local_ip = {4, {10, 60, 0, 2}}, .binding = 1,
     };
     struct ims_call_mgr *mgr = NULL;
     char extra[256];
@@ -1178,7 +1189,7 @@ static void test_late_answer_and_ack_keep_their_set(void)
     struct ims_call_identity id = {
         .from = "<sip:+33600000001@ims.test>",
         .contact = "<sip:208010123456789@10.60.0.2:5100>",
-        .realm = "ims.test", .local_ip = {10, 60, 0, 2}, .binding = 1,
+        .realm = "ims.test", .local_ip = {4, {10, 60, 0, 2}}, .binding = 1,
     };
     struct ims_call_mgr *mgr = NULL;
     char inv[2048];
@@ -1237,7 +1248,7 @@ static void test_response_in_dispatch_matched_by_transaction(void)
     struct ims_call_identity id = {
         .from = "<sip:+33600000001@ims.test>",
         .contact = "<sip:208010123456789@10.60.0.2:5100>",
-        .realm = "ims.test", .local_ip = {10, 60, 0, 2}, .binding = 1,
+        .realm = "ims.test", .local_ip = {4, {10, 60, 0, 2}}, .binding = 1,
     };
     struct ims_call_mgr *mgr = NULL;
     char inv[2048], cancel[1024];

@@ -1000,16 +1000,15 @@ static void exp_hex(struct exp_buf *e, const uint8_t *k, size_t n)
     }
 }
 
-static void exp_addr(struct exp_buf *e, const uint8_t a[4])
+static void exp_addr(struct exp_buf *e, const struct ue_ip_addr *a)
 {
-    char t[16];
+    char t[UE_IP_STRLEN];
 
     if (!a) {
         exp_str(e, "*");
         return;
     }
-    snprintf(t, sizeof(t), "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
-    exp_str(e, t);
+    exp_str(e, ue_ip_str(a, t, sizeof(t)));
 }
 
 /* Wireshark's labels (packet-ipsec.c, esp_sa UAT), as checked on the
@@ -1030,7 +1029,7 @@ static const char *exp_auth(enum ims_esp_suite s)
 }
 
 static void exp_sa(struct exp_buf *e, const struct ims_esp *esp, enum ims_esp_slot slot,
-                   const uint8_t ue[4], const uint8_t pcscf[4])
+                   const struct ue_ip_addr *ue, const struct ue_ip_addr *pcscf)
 {
     const struct ims_esp_sa *sa = &esp->sa[slot];
     const struct ims_esp_keys *k = &esp->keys;
@@ -1038,7 +1037,7 @@ static void exp_sa(struct exp_buf *e, const struct ims_esp *esp, enum ims_esp_sl
     char spi[16];
 
     snprintf(spi, sizeof(spi), "0x%08x", (unsigned)sa->spi);
-    exp_str(e, "\"IPv4\",\"");
+    exp_str(e, (ue && ue->family == 6) ? "\"IPv6\",\"" : "\"IPv4\",\"");
     exp_addr(e, out ? ue : pcscf);
     exp_str(e, "\",\"");
     exp_addr(e, out ? pcscf : ue);
@@ -1062,8 +1061,8 @@ static void exp_sa(struct exp_buf *e, const struct ims_esp *esp, enum ims_esp_sl
     exp_str(e, "\",\"32-bit\",\"\"\n");
 }
 
-int ims_ipsec_export_wireshark(const struct ims_ipsec *ip, const uint8_t ue[4],
-                               const uint8_t pcscf[4], char *buf, size_t cap,
+int ims_ipsec_export_wireshark(const struct ims_ipsec *ip, const struct ue_ip_addr *ue,
+                               const struct ue_ip_addr *pcscf, char *buf, size_t cap,
                                size_t *len)
 {
     struct exp_buf e = { buf, cap, 0, false };

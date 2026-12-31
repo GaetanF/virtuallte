@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common/ue_ip_addr.h"
 #include "../runtime/ue_instance_config.h"
 #include "ims_esp.h"
 #include "ims_ipsec_kdf.h"
@@ -385,8 +386,8 @@ void ims_ipsec_get_status(const struct ims_ipsec *ip, struct ims_ipsec_status *o
  * wiped whole. *len: the bytes written, '\0' not counted.
  */
 #define IMS_IPSEC_EXPORT_LINE_MAX 256   /* one SA's line, '\n' included */
-int ims_ipsec_export_wireshark(const struct ims_ipsec *ip, const uint8_t ue[4],
-                               const uint8_t pcscf[4], char *buf, size_t cap,
+int ims_ipsec_export_wireshark(const struct ims_ipsec *ip, const struct ue_ip_addr *ue,
+                               const struct ue_ip_addr *pcscf, char *buf, size_t cap,
                                size_t *len);
 
 #ifdef IMS_IPSEC_TESTING

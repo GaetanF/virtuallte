@@ -948,8 +948,8 @@ static void run_export(struct ims_service *svc)
     if (!x->ip) {
         rc = -ENOENT;
     } else {
-        rc = ims_ipsec_export_wireshark(x->ip, svc->tp_bound ? svc->tp_local : NULL,
-                                        svc->tp_bound ? svc->tp_pcscf : NULL, buf, cap,
+        rc = ims_ipsec_export_wireshark(x->ip, svc->tp_bound ? &svc->tp_local : NULL,
+                                        svc->tp_bound ? &svc->tp_pcscf : NULL, buf, cap,
                                         &len);
         rc = rc < 0 ? -ENOSPC : rc == 0 ? -ENOENT : 0;
     }

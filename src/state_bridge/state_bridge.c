@@ -610,10 +610,10 @@ static void bridge_ims_pdu(struct state_bridge *b, struct ims_pdu_facts *out)
     out->ims_session_gen = ctx->ims_session_gen;
     if (!out->active)
         return;
-    memcpy(out->ipv4, ctx->ims_ip.ipv4_addr, 4);
+    out->ip = ue_ip_v4(ctx->ims_ip.ipv4_addr);
     if (ctx->ims_has_pcscf) {
         out->n_pcscf = ctx->ims_pcscf_n;
-        memcpy(out->pcscf, ctx->ims_pcscf_list, (size_t)out->n_pcscf * 4);
+        memcpy(out->pcscf, ctx->ims_pcscf_list, out->n_pcscf * sizeof(out->pcscf[0]));
     }
 }
 
@@ -2192,7 +2192,7 @@ void state_bridge_ims_view(const struct ims_service_reg_info *ri,
         memset(st, 0, sizeof(*st));
         st->registered = ri->registered;
         st->pcscf_in_use = ri->pcscf_in_use;
-        memcpy(st->pcscf, ri->pcscf_used, 4);
+        st->pcscf = ri->pcscf_used;
         snprintf(st->impu, sizeof(st->impu), "%s", ri->impu);
         st->has_expiry = ri->registered && ri->expires_at_ms != 0;
         st->expires_in_s = st->has_expiry ? left_s(ri->expires_at_ms, now_ms) : 0;

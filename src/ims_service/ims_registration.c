@@ -323,10 +323,10 @@ static uint64_t retry_delay_ms(struct ims_registration *reg)
 /* known P-CSCFs (TS 24.229 §5.1.9)                                          */
 /* ------------------------------------------------------------------------ */
 
-static int pcscf_index(const struct ims_registration *reg, const uint8_t ip[4])
+static int pcscf_index(const struct ims_registration *reg, const struct ue_ip_addr *ip)
 {
     for (unsigned i = 0; i < reg->n_pcscf; i++)
-        if (!memcmp(reg->pcscf[i].ip, ip, 4))
+        if (ue_ip_eq(&reg->pcscf[i].ip, ip))
             return (int)i;
     return -1;
 }
@@ -335,7 +335,7 @@ static int pcscf_index(const struct ims_registration *reg, const uint8_t ip[4])
  * list. */
 static struct ims_reg_pcscf *pcscf_in_use(struct ims_registration *reg)
 {
-    int i = reg->pcscf_in_use ? pcscf_index(reg, reg->pcscf_ip) : -1;
+    int i = reg->pcscf_in_use ? pcscf_index(reg, &reg->pcscf_ip) : -1;
 
     return i >= 0 ? &reg->pcscf[i] : NULL;
 }
@@ -385,22 +385,22 @@ static int pcscf_choose(struct ims_registration *reg, uint64_t now_ms)
 
 static void pcscf_use(struct ims_registration *reg, uint64_t now_ms)
 {
+    char t[UE_IP_STRLEN];
     int i = pcscf_choose(reg, now_ms);
     bool same;
 
     if (i < 0)
         return;
-    same = reg->pcscf_in_use && !memcmp(reg->pcscf_ip, reg->pcscf[i].ip, 4);
-    memcpy(reg->pcscf_ip, reg->pcscf[i].ip, 4);
+    same = reg->pcscf_in_use && ue_ip_eq(&reg->pcscf_ip, &reg->pcscf[i].ip);
+    reg->pcscf_ip = reg->pcscf[i].ip;
     reg->pcscf_in_use = true;
     if (!same)
-        LOG_INF(IMS, "IMS P-CSCF %u.%u.%u.%u chosen (%d of %u known)",
-                reg->pcscf_ip[0], reg->pcscf_ip[1], reg->pcscf_ip[2],
-                reg->pcscf_ip[3], i + 1, reg->n_pcscf);
+        LOG_INF(IMS, "IMS P-CSCF %s chosen (%d of %u known)",
+                ue_ip_str(&reg->pcscf_ip, t, sizeof(t)), i + 1, reg->n_pcscf);
 }
 
 void ims_reg_set_pcscf_list(struct ims_registration *reg,
-                            const uint8_t (*list)[4], unsigned n, uint32_t gen)
+                            const struct ue_ip_addr *list, unsigned n, uint32_t gen)
 {
     struct ims_reg_pcscf next[IMS_REG_MAX_PCSCF];
     unsigned k = 0;
@@ -409,11 +409,11 @@ void ims_reg_set_pcscf_list(struct ims_registration *reg,
         n = IMS_REG_MAX_PCSCF;
     memset(next, 0, sizeof(next));
     for (unsigned i = 0; i < n; i++) {
-        int old = pcscf_index(reg, list[i]);
+        int old = pcscf_index(reg, &list[i]);
         bool dup = false;
 
         for (unsigned j = 0; j < k; j++)
-            dup |= !memcmp(next[j].ip, list[i], 4);
+            dup |= ue_ip_eq(&next[j].ip, &list[i]);
         if (dup)
             continue;
         /* An address still known keeps its mark and its tried state; a
@@ -421,9 +421,9 @@ void ims_reg_set_pcscf_list(struct ims_registration *reg,
         if (old >= 0) {
             next[k] = reg->pcscf[old];
         } else {
-            memcpy(next[k].ip, list[i], 4);
+            next[k].ip = list[i];
             for (unsigned j = 0; j < reg->n_kept_bars; j++)
-                if (!memcmp(reg->kept_bars[j].ip, list[i], 4))
+                if (ue_ip_eq(&reg->kept_bars[j].ip, &list[i]))
                     next[k].held_until_ms = next[k].unavailable_until_ms =
                         reg->kept_bars[j].until_ms;
         }
@@ -434,17 +434,17 @@ void ims_reg_set_pcscf_list(struct ims_registration *reg,
     reg->pcscf_gen = gen;
 }
 
-bool ims_reg_pcscf(const struct ims_registration *reg, uint8_t out[4])
+bool ims_reg_pcscf(const struct ims_registration *reg, struct ue_ip_addr *out)
 {
     if (!reg->pcscf_in_use)
         return false;
-    memcpy(out, reg->pcscf_ip, 4);
+    *out = reg->pcscf_ip;
     return true;
 }
 
 bool ims_reg_pcscf_listed(const struct ims_registration *reg)
 {
-    return reg->pcscf_in_use && pcscf_index(reg, reg->pcscf_ip) >= 0;
+    return reg->pcscf_in_use && pcscf_index(reg, &reg->pcscf_ip) >= 0;
 }
 
 /* No binding and nothing in flight: the routes and identities go. */
@@ -485,6 +485,7 @@ static void enter_backoff(struct ims_registration *reg, uint64_t now_ms)
 static void mark_pcscf(struct ims_registration *reg, uint64_t until,
                        uint64_t held_until, uint64_t now_ms)
 {
+    char t[UE_IP_STRLEN];
     struct ims_reg_pcscf *p = pcscf_in_use(reg);
 
     if (!p)
@@ -495,8 +496,8 @@ static void mark_pcscf(struct ims_registration *reg, uint64_t until,
     if (held_until > p->held_until_ms)
         p->held_until_ms = held_until;
     if (until > now_ms)
-        LOG_INF(IMS, "IMS P-CSCF %u.%u.%u.%u marked unavailable for %llu s%s",
-                p->ip[0], p->ip[1], p->ip[2], p->ip[3],
+        LOG_INF(IMS, "IMS P-CSCF %s marked unavailable for %llu s%s",
+                ue_ip_str(&p->ip, t, sizeof(t)),
                 (unsigned long long)((p->unavailable_until_ms - now_ms) / 1000),
                 held_until > now_ms ? " (Retry-After)" : "");
 }
@@ -507,7 +508,7 @@ static int pcscf_fresh(const struct ims_registration *reg, uint64_t now_ms)
 {
     for (unsigned i = 0; i < reg->n_pcscf; i++)
         if (!reg->pcscf[i].tried && !pcscf_marked(&reg->pcscf[i], now_ms) &&
-            !(reg->pcscf_in_use && !memcmp(reg->pcscf[i].ip, reg->pcscf_ip, 4)))
+            !(reg->pcscf_in_use && ue_ip_eq(&reg->pcscf[i].ip, &reg->pcscf_ip)))
             return (int)i;
     return -1;
 }
@@ -587,6 +588,7 @@ static void wait_bars(struct ims_registration *reg, uint64_t now_ms)
 static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
                                bool mark_delay, uint64_t held_until)
 {
+    char t[UE_IP_STRLEN];
     uint64_t delay;
     int next;
 
@@ -602,9 +604,8 @@ static void after_flow_failure(struct ims_registration *reg, uint64_t now_ms,
     next = pcscf_fresh(reg, now_ms);
     if (next >= 0) {
         reg->retry_at_ms = now_ms;
-        LOG_INF(IMS, "IMS P-CSCF %u.%u.%u.%u next, at once",
-                reg->pcscf[next].ip[0], reg->pcscf[next].ip[1],
-                reg->pcscf[next].ip[2], reg->pcscf[next].ip[3]);
+        LOG_INF(IMS, "IMS P-CSCF %s next, at once",
+                ue_ip_str(&reg->pcscf[next].ip, t, sizeof(t)));
         return;
     }
     if (reg->n_pcscf)
@@ -1031,18 +1032,18 @@ void ims_reg_init(struct ims_registration *reg,
 }
 
 /* Keep `ip`'s bar ending at `until` (the later one when it is there). */
-static void keep_bar(struct ims_reg_bar *bars, unsigned *n, const uint8_t ip[4],
+static void keep_bar(struct ims_reg_bar *bars, unsigned *n, const struct ue_ip_addr *ip,
                      uint64_t until)
 {
     for (unsigned j = 0; j < *n; j++)
-        if (!memcmp(bars[j].ip, ip, 4)) {
+        if (ue_ip_eq(&bars[j].ip, ip)) {
             if (until > bars[j].until_ms)
                 bars[j].until_ms = until;
             return;
         }
     if (*n >= IMS_REG_MAX_PCSCF)
         return;
-    memcpy(bars[*n].ip, ip, 4);
+    bars[*n].ip = *ip;
     bars[*n].until_ms = until;
     (*n)++;
 }
@@ -1057,9 +1058,9 @@ void ims_reg_reset(struct ims_registration *reg)
     /* The list's bars first, then those kept from before. */
     for (unsigned i = 0; i < keep.n_pcscf; i++)
         if (keep.pcscf[i].held_until_ms)
-            keep_bar(bars, &nb, keep.pcscf[i].ip, keep.pcscf[i].held_until_ms);
+            keep_bar(bars, &nb, &keep.pcscf[i].ip, keep.pcscf[i].held_until_ms);
     for (unsigned j = 0; j < keep.n_kept_bars; j++)
-        keep_bar(bars, &nb, keep.kept_bars[j].ip, keep.kept_bars[j].until_ms);
+        keep_bar(bars, &nb, &keep.kept_bars[j].ip, keep.kept_bars[j].until_ms);
     /* The defaults only: the values the registration started with are
      * restored below (no test seam is read again). */
     reg_defaults(reg, &keep.id);
@@ -1122,24 +1123,24 @@ void ims_reg_set_random(struct ims_registration *reg,
 /* The Contact on the local address, at `port`. */
 static void contact_build(struct ims_registration *reg, uint16_t port)
 {
-    const uint8_t *ip = reg->local_ip;
+    char ip[UE_IP_STRLEN];
 
     snprintf(reg->contact, sizeof(reg->contact),
-             "<sip:%s@%u.%u.%u.%u:%u>;+g.3gpp.smsip%s",
-             reg->id.contact_user, ip[0], ip[1], ip[2], ip[3], port,
+             "<sip:%s@%s:%u>;+g.3gpp.smsip%s",
+             reg->id.contact_user, ue_ip_uri(&reg->local_ip, ip, sizeof(ip)), port,
              reg->id.mmtel ? k_mmtel_tag : "");
 }
 
 enum ims_reg_event ims_reg_start(struct ims_registration *reg,
-                                 const uint8_t local_ip[4],
+                                 const struct ue_ip_addr *local_ip,
                                  uint16_t local_port,
                                  uint64_t now_ms)
 {
     /* A new address: the security agreement's failures in a row start
      * again. */
-    if (memcmp(reg->local_ip, local_ip, 4))
+    if (!ue_ip_eq(&reg->local_ip, local_ip))
         reg->sec_failures = 0;
-    memcpy(reg->local_ip, local_ip, 4);
+    reg->local_ip = *local_ip;
     reg->local_port = local_port;
     contact_build(reg, local_port);
     pcscf_use(reg, now_ms);
@@ -1192,7 +1193,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
  *    attempt waits for the first bar to end, on the retry deadline.
  */
 enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
-                                   const uint8_t local_ip[4],
+                                   const struct ue_ip_addr *local_ip,
                                    uint16_t local_port, uint64_t now_ms)
 {
     bool waiting = reg->state == IMS_REG_BACKOFF && !reg->due &&
@@ -1202,7 +1203,7 @@ enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
 
     for (unsigned k = 0; k < reg->n_pcscf; k++)
         fresh |= !reg->pcscf[k].tried && !pcscf_marked(&reg->pcscf[k], now_ms);
-    memcpy(reg->local_ip, local_ip, 4);
+    reg->local_ip = *local_ip;
     reg->local_port = local_port;
     if (waiting && !fresh) {
         wait_bars(reg, now_ms);
@@ -1215,7 +1216,7 @@ enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
     if (i >= 0 && reg->pcscf[i].held_until_ms > now_ms) {
         uint64_t at = reg->pcscf[i].held_until_ms;
 
-        memcpy(reg->pcscf_ip, reg->pcscf[i].ip, 4);
+        reg->pcscf_ip = reg->pcscf[i].ip;
         reg->pcscf_in_use = true;
         reg->state = IMS_REG_BACKOFF;
         reg->due = false;
@@ -2760,7 +2761,7 @@ static enum ims_reg_event start_retry(struct ims_registration *reg,
     reg->due = false;
     return reg->keep_binding
                ? restart_keeping_binding(reg, now_ms)
-               : ims_reg_start(reg, reg->local_ip, reg->local_port, now_ms);
+               : ims_reg_start(reg, &reg->local_ip, reg->local_port, now_ms);
 }
 
 enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
@@ -2923,7 +2924,7 @@ enum ims_reg_event ims_reg_network_removed(struct ims_registration *reg,
     switch (how) {
     case IMS_REG_NET_REREGISTER:
         if (++reg->net_rereg_streak == 1)
-            return ims_reg_restart(reg, reg->local_ip, reg->local_port,
+            return ims_reg_restart(reg, &reg->local_ip, reg->local_port,
                                    now_ms);
         w = reg->backoff_base_ms;
         for (unsigned k = 1; k < reg->net_rereg_streak && w < reg->backoff_max_ms;

@@ -124,7 +124,7 @@ static const char *session_doubt(const struct ims_levels *lv,
         return "IMS 5GSM procedure running";
     if (s->session_gen != lv->cycle_session_gen ||
         s->pcscf_gen != lv->cycle_pcscf_gen ||
-        memcmp(s->ipv4, lv->cycle_ipv4, 4) != 0)
+        !ue_ip_eq(&s->ip, &lv->cycle_ip))
         return "IMS PDU session, address or P-CSCF list changed in the cycle";
     return NULL;
 }
@@ -141,10 +141,10 @@ static uint64_t n4_wait(struct ims_levels *lv, unsigned c)
     return uniform(lv, (w + 1) / 2, w);
 }
 
-static bool was_tried(const struct ims_levels *lv, const uint8_t ip[4])
+static bool was_tried(const struct ims_levels *lv, const struct ue_ip_addr *ip)
 {
     for (unsigned i = 0; i < lv->n_tried; i++)
-        if (!memcmp(lv->tried[i], ip, 4))
+        if (ue_ip_eq(&lv->tried[i], ip))
             return true;
     return false;
 }
@@ -156,7 +156,7 @@ static unsigned tried_known(const struct ims_levels *lv,
     unsigned n = 0;
 
     for (unsigned i = 0; i < f->known && i < IMS_REG_MAX_PCSCF; i++)
-        n += was_tried(lv, f->list[i]);
+        n += was_tried(lv, &f->list[i]);
     return n;
 }
 
@@ -181,15 +181,15 @@ void ims_levels_on_failure(struct ims_levels *lv,
         lv->reg_failures++;
     lv->c4_reset_armed = false;
     lv->known = f->known;
-    if (f->on_register && f->has_pcscf && !was_tried(lv, f->pcscf) &&
+    if (f->on_register && f->has_pcscf && !was_tried(lv, &f->pcscf) &&
         lv->n_tried < IMS_REG_MAX_PCSCF)
-        memcpy(lv->tried[lv->n_tried++], f->pcscf, 4);
+        lv->tried[lv->n_tried++] = f->pcscf;
     lv->c2 = tried_known(lv, f);
     if (!lv->cycle_open) {
         lv->cycle_open = true;
         lv->cycle_session_gen = facts->session_gen;
         lv->cycle_pcscf_gen = facts->pcscf_gen;
-        memcpy(lv->cycle_ipv4, facts->ipv4, 4);
+        lv->cycle_ip = facts->ip;
     }
     if (lv->level < IMS_LEVEL_N1)
         set_level(lv, IMS_LEVEL_N1,

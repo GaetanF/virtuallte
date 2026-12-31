@@ -33,6 +33,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common/ue_ip_addr.h"
+
 /* Extended Protocol Discriminator values */
 #define NAS_EPD_5GMM  0x7E
 #define NAS_EPD_5GSM  0x2E
@@ -242,12 +244,11 @@ struct ue_nas_event {
     size_t epco_len;
 
     /* P-CSCF IPv4 addresses from the Extended PCO (container 0x000C), in
-     * order, up to NAS_PCSCF_MAX (TS 24.008 §10.5.6.3.1); pcscf_ipv4 is the
-     * first. IPv6 P-CSCF (0001H) is not read. */
+     * order, up to NAS_PCSCF_MAX (TS 24.008 §10.5.6.3.1). IPv6 P-CSCF
+     * (0001H) is not read. */
     bool has_pcscf;
-    uint8_t pcscf_ipv4[4];
     uint8_t n_pcscf;
-    uint8_t pcscf_list[NAS_PCSCF_MAX][4];
+    struct ue_ip_addr pcscf_list[NAS_PCSCF_MAX];
 
     /* The Back-off timer value IE (IEI 37, GPRS timer 3, §9.11.2.5), in ms;
      * UINT64_MAX = deactivated (see ue_nas_gprs_timer3_ms64). Of a DL NAS

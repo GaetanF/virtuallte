@@ -162,7 +162,7 @@ static void eng_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
     addrs.count = 1;
     addrs.entry[0].type = PJSIP_TRANSPORT_UDP;
     pj_sockaddr_init(pj_AF_INET(), &addrs.entry[0].addr, NULL, eng->peer_port);
-    memcpy(pj_sockaddr_get_addr(&addrs.entry[0].addr), eng->peer_ip, 4);
+    memcpy(pj_sockaddr_get_addr(&addrs.entry[0].addr), eng->peer_ip.b, 4);
     addrs.entry[0].addr_len = (int)pj_sockaddr_get_len(&addrs.entry[0].addr);
     cb(PJ_SUCCESS, token, &addrs);
 }
@@ -486,7 +486,7 @@ static pj_status_t tp_send_msg(pjsip_transport *transport,
         payload_len = 0;    /* refused below */
     if (payload_len > 0 && payload_len <= IMS_SIP_MAX_PKT) {
         packet_len = ims_ip_build_udp_ipv4(packet, sizeof(packet),
-                                           eng->local_ip, eng->peer_ip,
+                                           eng->local_ip.b, eng->peer_ip.b,
                                            eng->local_port, eng->peer_port,
                                            (const uint8_t *)tdata->buf.start,
                                            (size_t)payload_len);
@@ -574,8 +574,8 @@ static int tp_create(struct ims_sip_engine *eng)
         pj_pool_release(pool);
         return -1;
     }
-    pj_inet_ntop(pj_AF_INET(), eng->local_ip, tp->local_str, sizeof(tp->local_str));
-    pj_inet_ntop(pj_AF_INET(), eng->peer_ip, tp->peer_str, sizeof(tp->peer_str));
+    ue_ip_str(&eng->local_ip, tp->local_str, sizeof(tp->local_str));
+    ue_ip_str(&eng->peer_ip, tp->peer_str, sizeof(tp->peer_str));
 
     tp->base.key.type = PJSIP_TRANSPORT_UDP;
     host = pj_str(tp->peer_str);
@@ -585,7 +585,7 @@ static int tp_create(struct ims_sip_engine *eng)
     tp->base.flag = PJSIP_TRANSPORT_DATAGRAM;
     tp->base.addr_len = (int)sizeof(pj_sockaddr_in);
     pj_sockaddr_init(pj_AF_INET(), &tp->base.local_addr, NULL, eng->local_port);
-    memcpy(pj_sockaddr_get_addr(&tp->base.local_addr), eng->local_ip, 4);
+    memcpy(pj_sockaddr_get_addr(&tp->base.local_addr), eng->local_ip.b, 4);
     tp->base.dir = PJSIP_TP_DIR_NONE;
     tp->base.endpt = eng->endpt;
     tp->base.tpmgr = eng->tpmgr;
@@ -1034,23 +1034,23 @@ void ims_sip_engine_destroy(struct ims_sip_engine *eng)
 }
 
 int ims_sip_engine_set_addresses(struct ims_sip_engine *eng,
-                                 const uint8_t local_ipv4[4],
+                                 const struct ue_ip_addr *local,
                                  uint16_t local_port,
-                                 const uint8_t peer_ipv4[4],
+                                 const struct ue_ip_addr *peer,
                                  uint16_t peer_port)
 {
-    if (!eng || !local_ipv4 || !peer_ipv4)
+    if (!eng || !local || !peer || local->family != 4 || peer->family != 4)
         return -1;
-    if (eng->tp && !memcmp(eng->local_ip, local_ipv4, 4) &&
-        !memcmp(eng->peer_ip, peer_ipv4, 4) &&
+    if (eng->tp && ue_ip_eq(&eng->local_ip, local) &&
+        ue_ip_eq(&eng->peer_ip, peer) &&
         eng->local_port == local_port && eng->peer_port == peer_port)
         return 0;
 
     /* Outstanding transactions belong to the old binding. */
     ims_sip_engine_cancel_all(eng);
     tp_release(eng);
-    memcpy(eng->local_ip, local_ipv4, 4);
-    memcpy(eng->peer_ip, peer_ipv4, 4);
+    eng->local_ip = *local;
+    eng->peer_ip = *peer;
     eng->local_port = local_port;
     eng->peer_port = peer_port;
     return tp_create(eng);

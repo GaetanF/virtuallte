@@ -53,7 +53,7 @@ struct ims_call_mgr {
     char realm[128];
     char routes[IMS_CALL_MAX_ROUTES][IMS_SIP_URI_MAX];
     size_t n_routes;
-    uint8_t local_ip[4];
+    struct ue_ip_addr local_ip;
     struct ims_call calls[IMS_CALL_MAX];
 };
 
@@ -139,7 +139,7 @@ static struct ims_call *claim_slot(struct ims_call_mgr *mgr)
     memset(c, 0, sizeof(*c));
     c->slot = pick;
     memset(&mc, 0, sizeof(mc));
-    memcpy(mc.local_ip, mgr->local_ip, 4);
+    mc.local_ip = mgr->local_ip;
     mc.local_port = (uint16_t)(IMS_CALL_RTP_BASE + 2u * (unsigned)pick);
     mc.tx = media_tx;
     mc.tx_ud = mgr->eng;
@@ -624,7 +624,7 @@ void ims_call_set_identity(struct ims_call_mgr *mgr,
     for (size_t i = 0; i < id->n_routes && i < IMS_CALL_MAX_ROUTES; i++)
         snprintf(mgr->routes[mgr->n_routes++], IMS_SIP_URI_MAX, "%s",
                  id->routes[i]);
-    memcpy(mgr->local_ip, id->local_ip, 4);
+    mgr->local_ip = id->local_ip;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -636,12 +636,12 @@ void ims_call_set_identity(struct ims_call_mgr *mgr,
 static int set_route_set(struct ims_call_mgr *mgr, pjsip_dialog *dlg)
 {
     pjsip_route_hdr set;
-    char pcscf[64];
+    char pcscf[UE_IP_STRLEN + 16], host[UE_IP_STRLEN];
     const struct ims_sip_engine *eng = mgr->eng;
 
     pj_list_init(&set);
-    snprintf(pcscf, sizeof(pcscf), "<sip:%u.%u.%u.%u:%u;lr>", eng->peer_ip[0],
-             eng->peer_ip[1], eng->peer_ip[2], eng->peer_ip[3], eng->peer_port);
+    snprintf(pcscf, sizeof(pcscf), "<sip:%s:%u;lr>",
+             ue_ip_uri(&eng->peer_ip, host, sizeof(host)), eng->peer_port);
     for (size_t i = 0; i <= mgr->n_routes; i++) {
         const char *v = i == 0 ? pcscf : mgr->routes[i - 1];
         pjsip_hdr *first = ims_sip_parse_hdr(dlg->pool, "Route", v);

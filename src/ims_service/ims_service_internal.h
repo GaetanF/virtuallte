@@ -250,7 +250,7 @@ struct ims_service {
     uint32_t ims_gen;
     struct {
         bool registered, pcscf_in_use, akav2_held;
-        uint8_t pcscf[4];
+        struct ue_ip_addr pcscf;
         enum ims_level level;
         unsigned akav1, learn_failures, learn_io;
         char impu[IMS_SIP_URI_MAX];
@@ -306,8 +306,8 @@ struct ims_service {
     /* The SIP transport's ends: the address and the P-CSCF it sends to
      * (tp_bound false: none yet). It follows the registration's P-CSCF. */
     bool tp_bound;
-    uint8_t tp_local[4];
-    uint8_t tp_pcscf[4];
+    struct ue_ip_addr tp_local;
+    struct ue_ip_addr tp_pcscf;
     /* The access facts as applied: requests leave only with `access_ok`
      * (available, and no service request blocked by T3525). */
     unsigned seen_access_seq;

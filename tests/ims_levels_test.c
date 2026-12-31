@@ -39,22 +39,21 @@ static struct ims_level_facts valid(void)
     s.normal_service = true;
     s.session_gen = 1;
     s.pcscf_gen = 1;
-    s.ipv4[0] = 10;
-    s.ipv4[3] = 2;
+    s.ip = (struct ue_ip_addr){4, {10, 0, 0, 2}};
     return s;
 }
 
 /* The known P-CSCFs A, B, C (the first `known` of them). */
-static const uint8_t k_list[3][4] = { {10, 60, 0, 1}, {10, 60, 0, 7},
-                                      {10, 60, 0, 8} };
+static const struct ue_ip_addr k_list[3] = { {4, {10, 60, 0, 1}}, {4, {10, 60, 0, 7}},
+                                             {4, {10, 60, 0, 8}} };
 
 /* The failed REGISTER went to P-CSCF number `nth` (1: A) of `known`. */
 static void sent_to(struct ims_level_failure *f, unsigned nth, unsigned known)
 {
     f->known = known;
-    memcpy(f->list, k_list, (size_t)known * 4);
+    memcpy(f->list, k_list, known * sizeof(k_list[0]));
     f->has_pcscf = true;
-    memcpy(f->pcscf, k_list[nth - 1], 4);
+    f->pcscf = k_list[nth - 1];
 }
 
 /* Timer F of a REGISTER to P-CSCF `nth` of `known` (the third argument,
@@ -183,7 +182,7 @@ static void test_n3_waits_when_pdu_not_valid(void)
         case 3: end.procedure = true; break;
         case 4: end.session_gen++; break;
         case 5: end.pcscf_gen++; break;
-        case 6: end.ipv4[3]++; break;
+        case 6: end.ip.b[3]++; break;
         }
         ims_levels_on_failure(&lv, &a, &s, 0);
         ims_levels_on_failure(&lv, &b, &end, 100);

@@ -895,7 +895,7 @@ static void test_ims_view_names_and_times(void)
     memset(&ii, 0, sizeof(ii));
     ri.registered = true;
     ri.pcscf_in_use = true;
-    memcpy(ri.pcscf_used, (uint8_t[]){10, 45, 0, 1}, 4);
+    ri.pcscf_used = (struct ue_ip_addr){4, {10, 45, 0, 1}};
     snprintf(ri.impu, sizeof(ri.impu), "sip:u@ims.test");
     ri.expires_at_ms = now + 3599500;
     ri.levels.level = IMS_LEVEL_N2;
@@ -926,7 +926,7 @@ static void test_ims_view_names_and_times(void)
     ii.rx_flushed_esp = 6;
     ii.tx_refused_crypto = 7;
     state_bridge_ims_view(&ri, &ii, now, &st, &ips);
-    CHECK(st.registered && st.pcscf_in_use && st.pcscf[3] == 1);
+    CHECK(st.registered && st.pcscf_in_use && st.pcscf.b[3] == 1);
     CHECK_STR(st.impu, "sip:u@ims.test");
     CHECK(st.has_expiry && st.expires_in_s == 3599);
     CHECK_STR(st.level, "N2");

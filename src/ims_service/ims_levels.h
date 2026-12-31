@@ -75,7 +75,7 @@ struct ims_level_facts {
     bool procedure;         /* an IMS 5GSM procedure runs */
     uint32_t session_gen;   /* the IMS PDU session's generation */
     uint32_t pcscf_gen;     /* its P-CSCF list's generation */
-    uint8_t ipv4[4];        /* its address */
+    struct ue_ip_addr ip;   /* its address */
 };
 
 /* A REGISTER attempt the registration counted as failed (or its binding
@@ -86,10 +86,10 @@ struct ims_level_failure {
     bool on_register;       /* the REGISTER itself (not another request) */
     /* The P-CSCF the failed REGISTER went to (has_pcscf false: none). */
     bool has_pcscf;
-    uint8_t pcscf[4];
+    struct ue_ip_addr pcscf;
     /* The known P-CSCFs, the list's order. */
     unsigned known;
-    uint8_t list[IMS_REG_MAX_PCSCF][4];
+    struct ue_ip_addr list[IMS_REG_MAX_PCSCF];
     /* Every known P-CSCF is barred by a Retry-After. */
     bool all_barred;
     uint64_t next_at_ms;    /* the registration's next attempt, 0: none */
@@ -103,7 +103,7 @@ struct ims_levels {
     /* The P-CSCFs a REGISTER really went to and failed on in the cycle: a
      * cycle is full only when every known one is among them (one merely
      * still marked unavailable does not complete it). */
-    uint8_t tried[IMS_REG_MAX_PCSCF][4];
+    struct ue_ip_addr tried[IMS_REG_MAX_PCSCF];
     unsigned n_tried;
     /* Before the first recycle, the N4 back-off runs from the first failure
      * of the failures in a row. */
@@ -114,7 +114,7 @@ struct ims_levels {
     /* What the session was when the cycle began. */
     bool cycle_open;
     uint32_t cycle_session_gen, cycle_pcscf_gen;
-    uint8_t cycle_ipv4[4];
+    struct ue_ip_addr cycle_ip;
     /* An event (a cycle's end, a fact) came since the last request was
      * answered: the recycle may be asked again. A refused one is never
      * asked again on its own. */

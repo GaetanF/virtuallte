@@ -1015,16 +1015,16 @@ static void test_disabled_ims_no_register_during_backoff(void)
         /* Released and established again between two pushes. */
         memset(&f, 0, sizeof(f));
         f.active = true;
-        memcpy(f.ipv4, peer.ue_ip, 4);
+        f.ip = ue_ip_v4(peer.ue_ip);
         f.n_pcscf = 1;
-        memcpy(f.pcscf[0], peer.pcscf_ip, 4);
+        f.pcscf[0] = ue_ip_v4(peer.pcscf_ip);
         f.pcscf_gen = 1;
         f.ims_session_gen = 1;
         ims_service_set_pdu(svc, &f);
         ms_sleep(300);
         assert(peer_count(&peer, "REGISTER") == 1);
         /* A list without the P-CSCF in use (restoration). */
-        f.pcscf[0][3]++;
+        f.pcscf[0].b[3]++;
         f.pcscf_gen = 2;
         ims_service_set_pdu(svc, &f);
         ms_sleep(300);
@@ -2194,7 +2194,7 @@ static bool used_pcscf(struct ims_service *svc, const uint8_t ip[4])
 {
     struct ims_service_reg_info i = info(svc);
 
-    return i.pcscf_in_use && !memcmp(i.pcscf_used, ip, 4);
+    return i.pcscf_in_use && (i.pcscf_used.family == 4 && !memcmp(i.pcscf_used.b, ip, 4));
 }
 
 /*
@@ -2420,7 +2420,8 @@ static void test_pcscf_list_change_keeping_current_does_nothing(void)
     peer_activate_list(&peer, k_ba, 2, 2);          /* B first now */
     ms_sleep(500);
     i = info(svc);
-    assert(i.pcscf_gen == 2 && i.n_pcscf == 2 && !memcmp(i.pcscf, k_ba, 8));
+    assert(i.pcscf_gen == 2 && i.n_pcscf == 2 && !memcmp(i.pcscf[0].b, k_ba[0], 4) &&
+           !memcmp(i.pcscf[1].b, k_ba[1], 4));
     assert(used_pcscf(svc, k_pa) && i.registered && i.generation == gen0);
     peer_activate_list(&peer, k_ab, 2, 3);          /* the same, newer */
     ms_sleep(300);
@@ -2459,9 +2460,9 @@ static void test_coalesced_pdu_release_drops_binding(void)
      * generation, the access facts with it too. */
     memset(&f, 0, sizeof(f));
     f.active = true;
-    memcpy(f.ipv4, peer.ue_ip, 4);
+    f.ip = ue_ip_v4(peer.ue_ip);
     f.n_pcscf = 2;
-    memcpy(f.pcscf, k_ab, sizeof(k_ab));
+    peer_ip_list(f.pcscf, k_ab, 2);
     f.pcscf_gen = 1;
     f.ims_session_gen = 1;
     memset(&a, 0, sizeof(a));
@@ -2500,7 +2501,7 @@ static int registered_via_pb(void *ud)
 {
     struct ims_service_reg_info i = info(ud);
 
-    return i.registered && i.pcscf_in_use && !memcmp(i.pcscf_used, k_pb, 4);
+    return i.registered && i.pcscf_in_use && (i.pcscf_used.family == 4 && !memcmp(i.pcscf_used.b, k_pb, 4));
 }
 
 /*
@@ -3013,9 +3014,9 @@ static void test_c4_reset_after_first_refresh_on_the_wire(void)
     ims_service_set_pdu_active(svc, false, NULL, false, NULL);
     memset(&f, 0, sizeof(f));
     f.active = true;
-    memcpy(f.ipv4, peer.ue_ip, 4);
+    f.ip = ue_ip_v4(peer.ue_ip);
     f.n_pcscf = 2;
-    memcpy(f.pcscf, k_ab, sizeof(k_ab));
+    peer_ip_list(f.pcscf, k_ab, 2);
     f.pcscf_gen = 1;
     f.ims_session_gen = 1;
     ims_service_set_pdu(svc, &f);
@@ -3162,9 +3163,9 @@ static void test_retry_after_bar_survives_recycle(void)
     ims_service_set_pdu_active(svc, false, NULL, false, NULL);
     memset(&f, 0, sizeof(f));
     f.active = true;
-    memcpy(f.ipv4, peer.ue_ip, 4);
+    f.ip = ue_ip_v4(peer.ue_ip);
     f.n_pcscf = 2;
-    memcpy(f.pcscf, k_ab, sizeof(k_ab));
+    peer_ip_list(f.pcscf, k_ab, 2);
     f.pcscf_gen = 1;
     f.ims_session_gen = 1;
     ims_service_set_pdu(svc, &f);

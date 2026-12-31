@@ -22,6 +22,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common/ue_ip_addr.h"
+
 struct ims_sip_engine;
 struct ims_sip_msg;
 struct ims_sip_uas;
@@ -235,11 +237,12 @@ void ims_sip_engine_test_set_timers(const struct ims_sip_test_timers *t);
 #endif
 
 /* (Re)bind the transport. Changing an address replaces the transport so the
- * Via sent-by follows the new PDU address. */
+ * Via sent-by follows the new PDU address. 0, or -1 with the transport as it
+ * was when the two addresses are not both IPv4. */
 int ims_sip_engine_set_addresses(struct ims_sip_engine *eng,
-                                 const uint8_t local_ipv4[4],
+                                 const struct ue_ip_addr *local,
                                  uint16_t local_port,
-                                 const uint8_t peer_ipv4[4],
+                                 const struct ue_ip_addr *peer,
                                  uint16_t peer_port);
 bool ims_sip_engine_ready(const struct ims_sip_engine *eng);
 

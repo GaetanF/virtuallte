@@ -184,7 +184,7 @@ struct ims_reg_response {
  * (annex U.2.2.1C).
  */
 struct ims_reg_pcscf {
-    uint8_t ip[4];
+    struct ue_ip_addr ip;
     /* Marked unavailable until then (0, or past: not marked), as long as
      * the text says for the failure that marked it. */
     uint64_t unavailable_until_ms;
@@ -199,7 +199,7 @@ struct ims_reg_pcscf {
 
 /* A Retry-After's bar kept for an address across IMS sessions. */
 struct ims_reg_bar {
-    uint8_t ip[4];
+    struct ue_ip_addr ip;
     uint64_t until_ms;
 };
 
@@ -302,7 +302,7 @@ struct ims_registration {
     struct ims_reg_identity id;
     enum ims_reg_state state;
 
-    uint8_t local_ip[4];
+    struct ue_ip_addr local_ip;
     uint16_t local_port;
     char contact[320];
 
@@ -487,7 +487,7 @@ struct ims_registration {
     unsigned n_pcscf;
     uint32_t pcscf_gen;
     bool pcscf_in_use;
-    uint8_t pcscf_ip[4];
+    struct ue_ip_addr pcscf_ip;
     /* The end of a 4xx, 5xx (not 503) or 6xx Retry-After's period: the
      * count of failures goes back to 0 if no initial registration starts
      * before it (TS 24.229 §5.1.1.2.1). 0: none. */
@@ -607,11 +607,11 @@ void ims_reg_test_set_mark_extra(uint32_t ms);
  * known.
  */
 void ims_reg_set_pcscf_list(struct ims_registration *reg,
-                            const uint8_t (*list)[4], unsigned n,
+                            const struct ue_ip_addr *list, unsigned n,
                             uint32_t gen);
 /* The P-CSCF the current attempt or binding uses: false when none was
  * chosen yet (no list). */
-bool ims_reg_pcscf(const struct ims_registration *reg, uint8_t out[4]);
+bool ims_reg_pcscf(const struct ims_registration *reg, struct ue_ip_addr *out);
 /* That P-CSCF is in the current list. */
 bool ims_reg_pcscf_listed(const struct ims_registration *reg);
 
@@ -625,7 +625,7 @@ bool ims_reg_all_barred(const struct ims_registration *reg, uint64_t now_ms);
  * marks and the list order give (ims_reg_pcscf()). While the user plane
  * is unavailable the attempt is held for it (NONE). */
 enum ims_reg_event ims_reg_start(struct ims_registration *reg,
-                                 const uint8_t local_ip[4],
+                                 const struct ue_ip_addr *local_ip,
                                  uint16_t local_port,
                                  uint64_t now_ms);
 /*
@@ -636,7 +636,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
  * the attempt on the retry deadline).
  */
 enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
-                                   const uint8_t local_ip[4],
+                                   const struct ue_ip_addr *local_ip,
                                    uint16_t local_port, uint64_t now_ms);
 /*
  * The IMS PDU session is gone: the registration and the P-CSCF list go, no

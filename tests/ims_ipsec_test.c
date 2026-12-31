@@ -375,6 +375,8 @@ static const uint8_t IK2[16] = { 0x21, 0xa8, 0xc1, 0xf9, 0x29, 0x70, 0x2a, 0xdb,
                                  0x3a, 0x05, 0x02, 0xdc, 0x0b, 0x0e, 0x96, 0x08 };
 static const uint8_t UE_IP[4] = { 10, 60, 0, 2 };
 static const uint8_t PC_IP[4] = { 10, 60, 0, 1 };
+static const struct ue_ip_addr UE_ADDR = {4, {10, 60, 0, 2}};
+static const struct ue_ip_addr PC_ADDR = {4, {10, 60, 0, 1}};
 
 enum { GCM, CBC };
 
@@ -2411,7 +2413,7 @@ static void test_export_wireshark_suites(void)
         { IMS_ESP_SUITE_HMAC_SHA1_AES_CBC, "hmac-sha-1-96", "aes-cbc",
           "AES-CBC [RFC3602]", "HMAC-SHA-1-96 [RFC2404]" },
     };
-    static const uint8_t far[4] = { 255, 255, 255, 255 };
+    static const struct ue_ip_addr far = {4, {255, 255, 255, 255}};
 
     for (size_t t = 0; t < sizeof(k) / sizeof(k[0]); t++) {
         struct ims_ipsec *ip = new_ipsec(UE_IMS_IPSEC_POLICY_LAB_COMPAT);
@@ -2441,7 +2443,7 @@ static void test_export_wireshark_suites(void)
         hexs(keys.ck_esp, 16, ck);
         hexs(keys.ik_esp, keys.ik_len, ik);
 
-        assert(ims_ipsec_export_wireshark(ip, UE_IP, PC_IP, buf, sizeof(buf), &len) == 4);
+        assert(ims_ipsec_export_wireshark(ip, &UE_ADDR, &PC_ADDR, buf, sizeof(buf), &len) == 4);
         assert(len == strlen(buf));
         assert(lines_of(buf, line) == 4);
         for (int j = 0; j < 4; j++) {
@@ -2466,7 +2468,7 @@ static void test_export_wireshark_suites(void)
         if (k[t].esp == IMS_ESP_SUITE_HMAC_SHA1_AES_CBC)
             assert(keys.ik_len == 20 && !strcmp(ik + 32, "00000000"));
         /* The longest lines: the widest addresses. */
-        assert(ims_ipsec_export_wireshark(ip, far, far, buf, sizeof(buf), &len) == 4);
+        assert(ims_ipsec_export_wireshark(ip, &far, &far, buf, sizeof(buf), &len) == 4);
         assert(lines_of(buf, line) == 4);
         for (int j = 0; j < 4; j++)
             assert(strlen(line[j]) + 1 <= IMS_IPSEC_EXPORT_LINE_MAX);
@@ -2485,7 +2487,7 @@ static void test_export_wireshark_every_set(void)
     char buf[4096], *line[8], ck1[33], ck2[33];
     size_t len = 9;
 
-    assert(ims_ipsec_export_wireshark(ip, UE_IP, PC_IP, buf, sizeof(buf), &len) == 0);
+    assert(ims_ipsec_export_wireshark(ip, &UE_ADDR, &PC_ADDR, buf, sizeof(buf), &len) == 0);
     assert(len == 0 && buf[0] == '\0');
     register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
     offer(ip);
@@ -2514,13 +2516,13 @@ static void test_export_wireshark_no_room_wiped(void)
 
     register_set(ip, GCM, 1, CK1, IK1, 600, NOW0);
     memset(buf, 'x', sizeof(buf));
-    assert(ims_ipsec_export_wireshark(ip, UE_IP, PC_IP, buf, sizeof(buf), &len) == -1);
+    assert(ims_ipsec_export_wireshark(ip, &UE_ADDR, &PC_ADDR, buf, sizeof(buf), &len) == -1);
     assert(len == 0);
     for (size_t i = 0; i < sizeof(buf); i++)
         assert(buf[i] == 0);
-    assert(ims_ipsec_export_wireshark(NULL, UE_IP, PC_IP, buf, sizeof(buf), &len) == -1);
-    assert(ims_ipsec_export_wireshark(ip, UE_IP, PC_IP, NULL, sizeof(buf), &len) == -1);
-    assert(ims_ipsec_export_wireshark(ip, UE_IP, PC_IP, buf, 0, &len) == -1);
+    assert(ims_ipsec_export_wireshark(NULL, &UE_ADDR, &PC_ADDR, buf, sizeof(buf), &len) == -1);
+    assert(ims_ipsec_export_wireshark(ip, &UE_ADDR, &PC_ADDR, NULL, sizeof(buf), &len) == -1);
+    assert(ims_ipsec_export_wireshark(ip, &UE_ADDR, &PC_ADDR, buf, 0, &len) == -1);
     ims_ipsec_destroy(ip);
     printf("test_export_wireshark_no_room_wiped: ok\n");
 }

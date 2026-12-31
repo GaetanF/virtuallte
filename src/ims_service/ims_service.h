@@ -105,9 +105,9 @@ void ims_service_set_wanted(struct ims_service *svc, bool wanted,
  */
 struct ims_pdu_facts {
     bool active;
-    uint8_t ipv4[4];
+    struct ue_ip_addr ip;
     unsigned n_pcscf;               /* 0: none given (no registration) */
-    uint8_t pcscf[IMS_PCSCF_MAX][4];
+    struct ue_ip_addr pcscf[IMS_PCSCF_MAX];
     uint32_t pcscf_gen;
     /* The engine's count of IMS sessions ended (as ims_access_facts): a
      * session released and established again between two pushes moves it
@@ -138,10 +138,10 @@ struct ims_service_reg_info {
     /* The P-CSCF list as the worker last applied it (the network's order),
      * its generation, and the P-CSCF in use (pcscf_in_use false: none). */
     unsigned n_pcscf;
-    uint8_t pcscf[IMS_PCSCF_MAX][4];
+    struct ue_ip_addr pcscf[IMS_PCSCF_MAX];
     uint32_t pcscf_gen;
     bool pcscf_in_use;
-    uint8_t pcscf_used[4];
+    struct ue_ip_addr pcscf_used;
     /* The recovery level and its counters (ims_levels.h), and the next
      * attempt: the registration's next REGISTER or the recycle's time, on
      * ims_service_now_ms()'s clock (0: none planned). */

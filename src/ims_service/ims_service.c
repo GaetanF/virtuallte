@@ -134,7 +134,7 @@ static void level_facts(const struct ims_service *svc,
     f->procedure = svc->seen_access.ims_procedure;
     f->session_gen = svc->bound.ims_session_gen;
     f->pcscf_gen = svc->bound.pcscf_gen;
-    memcpy(f->ipv4, svc->bound.ipv4, 4);
+    f->ip = svc->bound.ip;
 }
 
 /* What the registration looked like before a step, to tell the levels what
@@ -181,11 +181,11 @@ static void levels_follow(struct ims_service *svc, const struct reg_mark *m,
      * next attempt starts). A failed security agreement is not the
      * P-CSCF's: none, so that no P-CSCF counts as tried and the
      * failure stays at N1. */
-    f.has_pcscf = !reg->loss.sec_agree && ims_reg_pcscf(reg, f.pcscf);
+    f.has_pcscf = !reg->loss.sec_agree && ims_reg_pcscf(reg, &f.pcscf);
     f.all_barred = ims_reg_all_barred(reg, now);
     f.known = reg->n_pcscf < IMS_REG_MAX_PCSCF ? reg->n_pcscf : IMS_REG_MAX_PCSCF;
     for (unsigned i = 0; i < f.known; i++)
-        memcpy(f.list[i], reg->pcscf[i].ip, 4);
+        f.list[i] = reg->pcscf[i].ip;
     /* Nor is it a failed REGISTER for the recycle (N4): only the failure
      * in a row counts (c1, N1). With no P-CSCF tried, it never ends a
      * cycle (N3). */
@@ -363,7 +363,7 @@ void ims_svc_register_again(struct ims_service *svc, const char *why)
     LOG_INF(IMS, "IMS SIP: initial registration (%s)", why);
     if (svc->reg.state == IMS_REG_REGISTERING || svc->reg.state == IMS_REG_REFRESHING)
         ims_sip_engine_abandon(svc->engine, on_register_response);
-    if (ims_reg_restart(&svc->reg, svc->bound.ipv4, IMS_SIP_LOCAL_PORT, now_ms()) ==
+    if (ims_reg_restart(&svc->reg, &svc->bound.ip, IMS_SIP_LOCAL_PORT, now_ms()) ==
         IMS_REG_EV_SEND)
         send_register(svc);
 }
@@ -1229,12 +1229,13 @@ static int give_up_messages(struct ims_service *svc, const char *why)
  */
 static int bind_transport(struct ims_service *svc)
 {
-    uint8_t pcscf[4];
+    struct ue_ip_addr pcscf;
+    char l[UE_IP_STRLEN], p[UE_IP_STRLEN];
 
-    if (!ims_reg_pcscf(&svc->reg, pcscf))
+    if (!ims_reg_pcscf(&svc->reg, &pcscf))
         return -1;
-    if (svc->tp_bound && !memcmp(svc->tp_local, svc->bound.ipv4, 4) &&
-        !memcmp(svc->tp_pcscf, pcscf, 4))
+    if (svc->tp_bound && ue_ip_eq(&svc->tp_local, &svc->bound.ip) &&
+        ue_ip_eq(&svc->tp_pcscf, &pcscf))
         return 0;
     /* Rebinding abandons outstanding transactions (see set_addresses). The
      * registration leaves the address or the P-CSCF its security
@@ -1244,19 +1245,18 @@ static int bind_transport(struct ims_service *svc)
     (void)give_up_messages(svc, "SIP transport rebound");
     svc->loss_pending = false;
     svc->tp_bound = false;
-    if (ims_sip_engine_set_addresses(svc->engine, svc->bound.ipv4,
-                                     IMS_SIP_LOCAL_PORT, pcscf,
+    if (ims_sip_engine_set_addresses(svc->engine, &svc->bound.ip,
+                                     IMS_SIP_LOCAL_PORT, &pcscf,
                                      IMS_SIP_REMOTE_PORT) != 0) {
         LOG_ERR(IMS, "IMS SIP transport bind failed");
         return -1;
     }
     svc->tp_bound = true;
-    memcpy(svc->tp_local, svc->bound.ipv4, 4);
-    memcpy(svc->tp_pcscf, pcscf, 4);
-    LOG_INF(IMS, "IMS SIP transport bound to %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u",
-            svc->bound.ipv4[0], svc->bound.ipv4[1], svc->bound.ipv4[2],
-            svc->bound.ipv4[3], IMS_SIP_LOCAL_PORT, pcscf[0], pcscf[1],
-            pcscf[2], pcscf[3], IMS_SIP_REMOTE_PORT);
+    svc->tp_local = svc->bound.ip;
+    svc->tp_pcscf = pcscf;
+    LOG_INF(IMS, "IMS SIP transport bound to %s:%u -> %s:%u",
+            ue_ip_uri(&svc->tp_local, l, sizeof(l)), IMS_SIP_LOCAL_PORT,
+            ue_ip_uri(&svc->tp_pcscf, p, sizeof(p)), IMS_SIP_REMOTE_PORT);
     return 0;
 }
 
@@ -1271,16 +1271,17 @@ static int bind_transport(struct ims_service *svc)
  */
 static void register_elsewhere(struct ims_service *svc)
 {
-    uint8_t old[4];
+    struct ue_ip_addr old;
+    char t[UE_IP_STRLEN];
 
-    if (!ims_reg_pcscf(&svc->reg, old) || ims_reg_pcscf_listed(&svc->reg))
+    if (!ims_reg_pcscf(&svc->reg, &old) || ims_reg_pcscf_listed(&svc->reg))
         return;
-    LOG_INF(IMS, "IMS P-CSCF %u.%u.%u.%u no longer listed: initial "
-            "registration via another one", old[0], old[1], old[2], old[3]);
+    LOG_INF(IMS, "IMS P-CSCF %s no longer listed: initial "
+            "registration via another one", ue_ip_str(&old, t, sizeof(t)));
     if (svc->reg.state == IMS_REG_REGISTERING ||
         svc->reg.state == IMS_REG_REFRESHING)
         ims_sip_engine_abandon(svc->engine, on_register_response);
-    if (ims_reg_restart(&svc->reg, svc->bound.ipv4, IMS_SIP_LOCAL_PORT,
+    if (ims_reg_restart(&svc->reg, &svc->bound.ip, IMS_SIP_LOCAL_PORT,
                       now_ms()) == IMS_REG_EV_SEND)
         send_register(svc);
 }
@@ -1372,9 +1373,9 @@ static void apply_pdu_state(struct ims_service *svc,
         memcmp(pdu->pcscf, svc->bound.pcscf, sizeof(pdu->pcscf)) != 0)
         LOG_INF(IMS, "IMS P-CSCF list: %u address(es), generation %u",
                 pdu->n_pcscf, (unsigned)pdu->pcscf_gen);
-    ims_reg_set_pcscf_list(&svc->reg, (const uint8_t (*)[4])pdu->pcscf,
+    ims_reg_set_pcscf_list(&svc->reg, pdu->pcscf,
                            pdu->n_pcscf, pdu->pcscf_gen);
-    if (was_usable && !memcmp(svc->bound.ipv4, pdu->ipv4, 4)) {
+    if (was_usable && ue_ip_eq(&svc->bound.ip, &pdu->ip)) {
         /* The same address, a new list: nothing changes while it still
          * holds the P-CSCF in use; else the P-CSCF restoration's initial
          * registration. A new list is a new context for the
@@ -1393,7 +1394,7 @@ static void apply_pdu_state(struct ims_service *svc,
      * media), which is gone. They end before the rebinding, locally:
      * nothing is sent for them from the new address. A P-CSCF change
      * alone is not this event. */
-    if (was_usable && memcmp(svc->bound.ipv4, pdu->ipv4, 4) != 0)
+    if (was_usable && !ue_ip_eq(&svc->bound.ip, &pdu->ip))
         ims_voice_end(svc, IMS_CALL_END_NEW_IP);
     svc->pcscf_change_pending = false;
     svc->bound = *pdu;
@@ -1402,7 +1403,7 @@ static void apply_pdu_state(struct ims_service *svc,
      * lost contacts too. */
     ims_levels_on_new_session(&svc->levels, now_ms());
     ims_regsub_on_new_context(&svc->sub, now_ms());
-    ev = ims_reg_restart(&svc->reg, pdu->ipv4, IMS_SIP_LOCAL_PORT, now_ms());
+    ev = ims_reg_restart(&svc->reg, &pdu->ip, IMS_SIP_LOCAL_PORT, now_ms());
     /* Bound even while the attempt waits for the access. */
     (void)bind_transport(svc);
     if (ev == IMS_REG_EV_SEND)
@@ -1462,7 +1463,7 @@ static void reg_events_locked(struct ims_service *svc)
 {
     const struct ims_service_reg_info *i = &svc->info;
     bool pcscf_same = svc->ev_reg.pcscf_in_use == i->pcscf_in_use &&
-                      (!i->pcscf_in_use || !memcmp(svc->ev_reg.pcscf, i->pcscf_used, 4));
+                      (!i->pcscf_in_use || ue_ip_eq(&svc->ev_reg.pcscf, &i->pcscf_used));
 
     if (svc->ev_reg.registered == svc->registered && pcscf_same &&
         svc->ev_reg.level == i->levels.level && svc->ev_reg.akav1 == i->akav1_answers &&
@@ -1472,7 +1473,7 @@ static void reg_events_locked(struct ims_service *svc)
         return;
     svc->ev_reg.registered = svc->registered;
     svc->ev_reg.pcscf_in_use = i->pcscf_in_use;
-    memcpy(svc->ev_reg.pcscf, i->pcscf_used, 4);
+    svc->ev_reg.pcscf = i->pcscf_used;
     svc->ev_reg.level = i->levels.level;
     svc->ev_reg.akav1 = i->akav1_answers;
     svc->ev_reg.learn_failures = i->learn_failures;
@@ -1512,9 +1513,9 @@ static void publish_registered(struct ims_service *svc)
     svc->info.access_outages = svc->access_outages;
     svc->info.n_pcscf = svc->reg.n_pcscf;
     for (unsigned i = 0; i < svc->reg.n_pcscf && i < IMS_PCSCF_MAX; i++)
-        memcpy(svc->info.pcscf[i], svc->reg.pcscf[i].ip, 4);
+        svc->info.pcscf[i] = svc->reg.pcscf[i].ip;
     svc->info.pcscf_gen = svc->reg.pcscf_gen;
-    svc->info.pcscf_in_use = ims_reg_pcscf(&svc->reg, svc->info.pcscf_used);
+    svc->info.pcscf_in_use = ims_reg_pcscf(&svc->reg, &svc->info.pcscf_used);
     ims_levels_info(&svc->levels, &svc->info.levels);
     svc->info.next_attempt_ms = next_attempt;
     svc->info.wanted = svc->seen_wanted;
@@ -1928,9 +1929,9 @@ static void wanted_on(struct ims_service *svc)
     }
     LOG_INF(IMS, "IMS enabled again: initial registration");
     ims_regsub_on_new_context(&svc->sub, now_ms());
-    ims_reg_set_pcscf_list(&svc->reg, (const uint8_t (*)[4])svc->bound.pcscf,
+    ims_reg_set_pcscf_list(&svc->reg, svc->bound.pcscf,
                            svc->bound.n_pcscf, svc->bound.pcscf_gen);
-    ev = ims_reg_restart(&svc->reg, svc->bound.ipv4, IMS_SIP_LOCAL_PORT,
+    ev = ims_reg_restart(&svc->reg, &svc->bound.ip, IMS_SIP_LOCAL_PORT,
                          now_ms());
     (void)bind_transport(svc);
     if (ev == IMS_REG_EV_SEND)
@@ -2544,17 +2545,17 @@ void ims_service_set_pdu_active(struct ims_service *svc,
         return;
     memset(&f, 0, sizeof(f));
     f.active = active;
-    if (active && ipv4)
-        memcpy(f.ipv4, ipv4, 4);
+    if (active)
+        f.ip = ue_ip_v4(ipv4 ? ipv4 : (const uint8_t[4]){0});
     if (active && has_pcscf && pcscf_ipv4) {
         f.n_pcscf = 1;
-        memcpy(f.pcscf[0], pcscf_ipv4, 4);
+        f.pcscf[0] = ue_ip_v4(pcscf_ipv4);
     }
     pthread_mutex_lock(&svc->lock);
     f.pcscf_gen = svc->pdu.pcscf_gen;
     f.ims_session_gen = svc->pdu.ims_session_gen;
     if (f.n_pcscf && (svc->pdu.n_pcscf != 1 ||
-                      memcmp(svc->pdu.pcscf[0], f.pcscf[0], 4) != 0))
+                      !ue_ip_eq(&svc->pdu.pcscf[0], &f.pcscf[0])))
         f.pcscf_gen++;
     pthread_mutex_unlock(&svc->lock);
     ims_service_set_pdu(svc, &f);
@@ -2580,9 +2581,9 @@ void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
     next.pcscf_gen = f->pcscf_gen;
     next.ims_session_gen = f->ims_session_gen;
     if (active) {
-        memcpy(next.ipv4, f->ipv4, 4);
+        next.ip = f->ip;
         next.n_pcscf = f->n_pcscf < IMS_PCSCF_MAX ? f->n_pcscf : IMS_PCSCF_MAX;
-        memcpy(next.pcscf, f->pcscf, (size_t)next.n_pcscf * 4);
+        memcpy(next.pcscf, f->pcscf, next.n_pcscf * sizeof(next.pcscf[0]));
     }
 
     pthread_mutex_lock(&svc->lock);
@@ -2934,7 +2935,8 @@ int ims_service_receive_ip(struct ims_service *svc, int psi,
         if (ims_ip_parse_ipv4(packet, packet_len, &proto, &pl, &pl_len) != 0)
             return -1;
         pthread_mutex_lock(&svc->lock);
-        ours = svc->pdu.active && !memcmp(packet + 16, svc->pdu.ipv4, 4);
+        ours = svc->pdu.active && svc->pdu.ip.family == 4 &&
+               !memcmp(packet + 16, svc->pdu.ip.b, 4);
         pthread_mutex_unlock(&svc->lock);
         if (!ours)
             return -1;

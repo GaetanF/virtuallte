@@ -781,10 +781,9 @@ static void set_ims_pdu_state(bool active)
     b->engine.ctx.ims_has_pcscf = active;
     if (active) {
         memcpy(b->engine.ctx.ims_ip.ipv4_addr, ue_ip, 4);
-        memcpy(b->engine.ctx.ims_pcscf_ipv4, pcscf_ip, 4);
         /* The list too: the engine's next pass publishes it, and a session
          * without one would end the registration. */
-        memcpy(b->engine.ctx.ims_pcscf_list[0], pcscf_ip, 4);
+        b->engine.ctx.ims_pcscf_list[0] = ue_ip_v4(pcscf_ip);
         b->engine.ctx.ims_pcscf_n = 1;
     }
     pthread_mutex_unlock(&b->engine_lock);

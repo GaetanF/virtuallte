@@ -980,6 +980,13 @@ PEER_FN void peer_activate(struct sip_peer *p)
     ims_service_set_pdu_active(p->svc, true, p->ue_ip, true, p->pcscf_ip);
 }
 
+/* `n` IPv4 addresses as the IMS service takes them. */
+PEER_FN void peer_ip_list(struct ue_ip_addr *out, const uint8_t (*list)[4], unsigned n)
+{
+    for (unsigned i = 0; i < n; i++)
+        out[i] = ue_ip_v4(list[i]);
+}
+
 /* The IMS PDU session up with `n` P-CSCFs (the network's order) of
  * generation `gen`. */
 PEER_FN void peer_activate_list(struct sip_peer *p, const uint8_t (*list)[4],
@@ -989,9 +996,9 @@ PEER_FN void peer_activate_list(struct sip_peer *p, const uint8_t (*list)[4],
 
     memset(&f, 0, sizeof(f));
     f.active = true;
-    memcpy(f.ipv4, p->ue_ip, 4);
+    f.ip = ue_ip_v4(p->ue_ip);
     f.n_pcscf = n;
-    memcpy(f.pcscf, list, (size_t)n * 4);
+    peer_ip_list(f.pcscf, list, n);
     f.pcscf_gen = gen;
     ims_service_set_pdu(p->svc, &f);
 }

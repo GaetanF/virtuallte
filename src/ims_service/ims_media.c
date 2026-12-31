@@ -22,7 +22,7 @@ struct ims_mtp {
     void (*rtp_cb)(void *, void *, pj_ssize_t);
     void (*rtcp_cb)(void *, void *, pj_ssize_t);
     void (*rtp_cb2)(pjmedia_tp_cb_param *);
-    uint8_t rem_ip[4];
+    struct ue_ip_addr rem_ip;
     uint16_t rem_port;
     uint16_t rem_rtcp_port;
 };
@@ -109,7 +109,7 @@ static pj_status_t mtp_send(struct ims_mtp *t, const void *pkt, pj_size_t size,
 
     if (!t->attached || !m->cfg.tx)
         return PJ_EINVALIDOP;
-    n = ims_ip_build_udp_ipv4(ip, sizeof(ip), m->cfg.local_ip, t->rem_ip,
+    n = ims_ip_build_udp_ipv4(ip, sizeof(ip), m->cfg.local_ip.b, t->rem_ip.b,
                               (uint16_t)(m->cfg.local_port + (rtcp ? 1 : 0)),
                               rtcp ? t->rem_rtcp_port : t->rem_port,
                               (const uint8_t *)pkt, size);
@@ -134,11 +134,11 @@ static pj_status_t mtp_get_info(pjmedia_transport *tp,
     pj_sockaddr_init(pj_AF_INET(), &info->sock_info.rtp_addr_name, NULL,
                      m->cfg.local_port);
     memcpy(pj_sockaddr_get_addr(&info->sock_info.rtp_addr_name),
-           m->cfg.local_ip, 4);
+           m->cfg.local_ip.b, 4);
     pj_sockaddr_init(pj_AF_INET(), &info->sock_info.rtcp_addr_name, NULL,
                      (pj_uint16_t)(m->cfg.local_port + 1));
     memcpy(pj_sockaddr_get_addr(&info->sock_info.rtcp_addr_name),
-           m->cfg.local_ip, 4);
+           m->cfg.local_ip.b, 4);
     return PJ_SUCCESS;
 }
 
@@ -153,7 +153,7 @@ static pj_status_t mtp_attach2(pjmedia_transport *tp,
     t->rtp_cb = p->rtp_cb;
     t->rtcp_cb = p->rtcp_cb;
     t->rtp_cb2 = p->rtp_cb2;
-    memcpy(t->rem_ip, pj_sockaddr_get_addr(&p->rem_addr), 4);
+    t->rem_ip = ue_ip_v4(pj_sockaddr_get_addr(&p->rem_addr));
     t->rem_port = pj_sockaddr_get_port(&p->rem_addr);
     t->rem_rtcp_port = pj_sockaddr_has_addr(&p->rem_rtcp)
                            ? pj_sockaddr_get_port(&p->rem_rtcp)
@@ -272,6 +272,7 @@ static void on_stream_dtmf(pjmedia_stream *stream, void *ud, int digit)
 int ims_media_start(struct ims_media *m, const pjmedia_sdp_session *local,
                     const pjmedia_sdp_session *remote)
 {
+    char rem[UE_IP_STRLEN];
     pjmedia_stream_info si;
     pj_status_t st;
 
@@ -326,10 +327,9 @@ int ims_media_start(struct ims_media *m, const pjmedia_sdp_session *local,
         goto fail;
     }
     m->pt = si.tx_pt;
-    LOG_INF(IMS, "IMS media started %.*s pt=%d -> %u.%u.%u.%u:%u",
+    LOG_INF(IMS, "IMS media started %.*s pt=%d -> %s:%u",
             (int)si.fmt.encoding_name.slen, si.fmt.encoding_name.ptr, m->pt,
-            m->tp.rem_ip[0], m->tp.rem_ip[1], m->tp.rem_ip[2], m->tp.rem_ip[3],
-            m->tp.rem_port);
+            ue_ip_uri(&m->tp.rem_ip, rem, sizeof(rem)), m->tp.rem_port);
     return 0;
 
 fail:

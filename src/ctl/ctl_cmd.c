@@ -92,7 +92,7 @@ static struct {
     struct ims_ref {
         bool known;
         bool registered, pcscf_in_use;
-        uint8_t pcscf[4];
+        struct ue_ip_addr pcscf;
         char level[8];
         unsigned akav1, learn_io;
         bool ipsec_known;
@@ -531,6 +531,14 @@ static void jw_ip(struct jw *w, const char *k, const uint8_t a[4])
     jw_fmt(w, "\"%u.%u.%u.%u\"", a[0], a[1], a[2], a[3]);
 }
 
+static void jw_addr(struct jw *w, const char *k, const struct ue_ip_addr *a)
+{
+    char t[UE_IP_STRLEN];
+
+    jw_key(w, k);
+    jw_fmt(w, "\"%s\"", ue_ip_str(a, t, sizeof(t)));
+}
+
 static void write_calls(struct jw *w)
 {
     struct at_call calls[IMS_CALL_MAX];
@@ -947,14 +955,14 @@ static void ims_events(bool publish)
     }
     reg_changed = !r->known || r->registered != st.registered ||
                   r->pcscf_in_use != st.pcscf_in_use ||
-                  (st.pcscf_in_use && memcmp(r->pcscf, st.pcscf, 4)) ||
+                  (st.pcscf_in_use && !ue_ip_eq(&r->pcscf, &st.pcscf)) ||
                   strncmp(r->level, st.level, sizeof(r->level));
     if (publish && reg_changed) {
         publish_ims_begin(&w, buf, sizeof(buf), "ims_registration");
         jw_kbool(&w, "registered", st.registered);
         jw_kfield(&w, "recovery_level", st.level);
         if (st.pcscf_in_use)
-            jw_ip(&w, "pcscf", st.pcscf);
+            jw_addr(&w, "pcscf", &st.pcscf);
         publish_ims_end(&w);
     }
     /* Counters: an event per change seen, with the count (several AKAv1
@@ -983,7 +991,7 @@ static void ims_events(bool publish)
     r->known = true;
     r->registered = st.registered;
     r->pcscf_in_use = st.pcscf_in_use;
-    memcpy(r->pcscf, st.pcscf, 4);
+    r->pcscf = st.pcscf;
     memcpy(r->level, st.level, sizeof(r->level));
     r->akav1 = st.akav1_answers;
     r->learn_io = st.learn_io_failures;
@@ -2154,7 +2162,7 @@ static void ims_status_reply(struct ctl_client *c, const char *id,
     jw_kbool(&w, "registered", call_op(g.ops->ims_registered));
     /* ...and what only this verb says. */
     if (st->pcscf_in_use)
-        jw_ip(&w, "pcscf", st->pcscf);
+        jw_addr(&w, "pcscf", &st->pcscf);
     jw_kfield_opt(&w, "impu", st->impu);
     if (st->has_expiry)
         jw_ku64(&w, "registration_expires_in_s", st->expires_in_s);

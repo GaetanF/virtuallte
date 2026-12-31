@@ -59,8 +59,8 @@ struct ims_sip_engine {
     pjsip_ext_resolver resolver;
     struct ims_tp *tp;
 
-    uint8_t local_ip[4];
-    uint8_t peer_ip[4];
+    struct ue_ip_addr local_ip;
+    struct ue_ip_addr peer_ip;
     uint16_t local_port;
     uint16_t peer_port;
 

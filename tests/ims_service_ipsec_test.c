@@ -6424,7 +6424,7 @@ static void test_ims_status_fields(void)
 
     WAIT_REG(svc, ri.registered && ri.expires_at_ms > 0);
     r = reginfo(svc);
-    assert(r.pcscf_in_use && !memcmp(r.pcscf_used, peer.pcscf_ip, 4));
+    assert(r.pcscf_in_use && (r.pcscf_used.family == 4 && !memcmp(r.pcscf_used.b, peer.pcscf_ip, 4)));
     assert(!strncmp(r.impu, "sip:", 4) && strchr(r.impu, '@') && !strchr(r.impu, '<'));
     /* The peer grants what was asked (IMS_REG_DEFAULT_EXPIRES). */
     assert(r.expires_at_ms > now &&

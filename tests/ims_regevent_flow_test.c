@@ -548,9 +548,9 @@ static void test_subscribe_held_lifted_by_new_context(void)
 
             memset(&f, 0, sizeof(f));
             f.active = true;
-            memcpy(f.ipv4, peer.ue_ip, 4);
+            f.ip = ue_ip_v4(peer.ue_ip);
             f.n_pcscf = 1;
-            memcpy(f.pcscf[0], peer.pcscf_ip, 4);
+            f.pcscf[0] = ue_ip_v4(peer.pcscf_ip);
             f.pcscf_gen = 1;
             f.ims_session_gen = 1;
             ims_service_set_pdu(svc, &f);
@@ -612,9 +612,9 @@ static void test_subscribe_no_retry_loop(void)
 
             memset(&f, 0, sizeof(f));
             f.active = true;
-            memcpy(f.ipv4, peer.ue_ip, 4);
+            f.ip = ue_ip_v4(peer.ue_ip);
             f.n_pcscf = 1;
-            memcpy(f.pcscf[0], peer.pcscf_ip, 4);
+            f.pcscf[0] = ue_ip_v4(peer.pcscf_ip);
             f.pcscf_gen = 1;
             f.ims_session_gen = 1;
             ims_service_set_pdu(svc, &f);

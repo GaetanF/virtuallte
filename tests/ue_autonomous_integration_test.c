@@ -3202,7 +3202,12 @@ static bool pcscf_gen_applied(const struct loopback *lb)
 static bool same_list(const struct ims_service_reg_info *i,
                       const uint8_t (*list)[4], unsigned n)
 {
-    return i->n_pcscf == n && !memcmp(i->pcscf, list, (size_t)n * 4);
+    if (i->n_pcscf != n)
+        return false;
+    for (unsigned k = 0; k < n; k++)
+        if (i->pcscf[k].family != 4 || memcmp(i->pcscf[k].b, list[k], 4))
+            return false;
+    return true;
 }
 
 /*
@@ -3241,10 +3246,10 @@ static void test_pcscf_list_pushed_with_generation(void)
     assert(state_bridge_get_snapshot(&snap) == 0);
     printf("  list of %u, generation %u (engine %u), in use %u.%u.%u.%u\n",
            i.n_pcscf, (unsigned)i.pcscf_gen, (unsigned)snap.ims_pcscf_gen,
-           i.pcscf_used[0], i.pcscf_used[1], i.pcscf_used[2], i.pcscf_used[3]);
+           i.pcscf_used.b[0], i.pcscf_used.b[1], i.pcscf_used.b[2], i.pcscf_used.b[3]);
     assert(same_list(&i, list3, 3));
     assert(i.pcscf_gen == snap.ims_pcscf_gen && i.pcscf_gen > 0);
-    assert(i.pcscf_in_use && !memcmp(i.pcscf_used, list3[0], 4));
+    assert(i.pcscf_in_use && (i.pcscf_used.family == 4 && !memcmp(i.pcscf_used.b, list3[0], 4)));
     assert(peer_count(&peer, "REGISTER") == 1 &&
            peer_count_to(&peer, "REGISTER", list3[0]) == 1);
     gen0 = i.pcscf_gen;
@@ -5966,7 +5971,7 @@ static void test_pcscf_change_through_the_bridge_registers_initially(void)
            strcmp(t0.call_id, t1.call_id) != 0 && t1.answer == 200);
     (void)loopback_pump(&lb, 500, NULL);
     i = ims_info();
-    assert(i.pcscf_in_use && !memcmp(i.pcscf_used, k_sc_pcscf_b, 4));
+    assert(i.pcscf_in_use && (i.pcscf_used.family == 4 && !memcmp(i.pcscf_used.b, k_sc_pcscf_b, 4)));
     /* To A: its REGISTER and SUBSCRIBE, nothing since. */
     assert(peer_count_to(&peer, NULL, k_sc_pcscf_a) == 2);
     assert(state_bridge_get_snapshot(&after) == 0);

@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common/ue_ip_addr.h"
+
 #define IMS_CALL_MAX         4
 #define IMS_CALL_NUMBER_MAX  64
 #define IMS_CALL_RTP_BASE    40000u    /* RTP of slot i: BASE + 2i, RTCP +1 */
@@ -153,7 +155,7 @@ struct ims_call_identity {
     const char *realm;
     const char *const *routes;
     size_t n_routes;
-    uint8_t local_ip[4];
+    struct ue_ip_addr local_ip;
     uint32_t binding;          /* the registration's binding, never 0 */
 };
 
