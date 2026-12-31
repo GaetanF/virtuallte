@@ -3356,7 +3356,7 @@ static void test_pcscf_restart_recovers_at_n2_without_recycle(void)
     struct ims_service_reg_info i;
     struct peer_txn t0, tr, tb;
     struct peer_msg m;
-    char contact[256], uri[200], extra[1024];
+    char contact[256], uri[200], extra[2048];
     long long gap;
 
     peer_activate_list(&peer, k_ab, 2, 1);
