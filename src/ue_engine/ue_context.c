@@ -55,8 +55,10 @@ int ue_context_init_from_config(struct ue_context *ctx,
                       ue_plmn_is_set(&ctx->home_plmn)
                           ? (uint8_t)strlen(ctx->home_plmn.mnc) : 0);
     ue_sm_set_profile(&ctx->sm, cfg->network.dnn, "ipv4v6");
-    /* The IMS session: DNN "ims", IPv4, the configured slice. */
+    /* The IMS session: DNN "ims", both address families, the configured
+     * slice. */
     ue_sm_init_kind(&ctx->sm_ims, UE_SESS_IMS, "ims");
+    ue_sm_set_profile(&ctx->sm_ims, "ims", "ipv4v6");
     ctx->sm_ims.s_nssai_sst = cfg->network.slice_sst;
     /* The profiles start as the contexts do: the host's wants its session
      * (autonomous data), the IMS one is asked for by IMS. */

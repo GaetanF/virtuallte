@@ -26763,7 +26763,7 @@ static void test_ims_retry_events(void)
         assert(ue_engine_set_ims_enabled(&r.e, true) == 0);
         r.e.ctx.prof[1].impl.cycle_exhausted = true;
         before = r.ul_nas;
-        assert(ue_engine_set_ims_context(&r.e, true, "ims", 0, "ipv4") == 0);
+        assert(ue_engine_set_ims_context(&r.e, true, "ims", 0, "ipv4v6") == 0);
         (void)rig_settle(&r);
         assert(r.ul_nas == before && !r.e.ctx.sm_ims.connect_requested);
 
@@ -26774,7 +26774,7 @@ static void test_ims_retry_events(void)
     assert(r.e.ctx.prof[1].impl.cycle_exhausted);
 
         if (ev == 0) {          /* the APN context's PDU type changed */
-            assert(ue_engine_set_ims_context(&r.e, true, NULL, 0, "ipv4v6") == 0);
+            assert(ue_engine_set_ims_context(&r.e, true, NULL, 0, "ipv4") == 0);
         } else if (ev == 1) {   /* its slice changed */
             assert(ue_engine_set_ims_context(&r.e, true, NULL, 2, NULL) == 0);
         } else {                /* IMS off, then on */

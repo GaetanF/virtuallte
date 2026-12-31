@@ -412,8 +412,8 @@ static void bridge_execute_commands(struct state_bridge *b)
 
 /*
  * The IMS profile's two inputs, read where they are decided: IMS enabled (the
- * configuration) and an IMS APN context configured (apn_context.c; the IMS
- * session is IPv4, the IMS service takes no other type). The
+ * configuration) and an IMS APN context configured (apn_context.c). The IMS
+ * service takes either address family: the network selects. The
  * engine derives the wish from them and its tick establishes the session;
  * nothing here requests it. engine_lock held, or the bridge not yet running.
  */
@@ -423,7 +423,7 @@ static void bridge_sync_ims_wish(struct state_bridge *b)
 
     (void)ue_engine_set_ims_enabled(&b->engine, b->apn_contexts.ims_enabled);
     (void)ue_engine_set_ims_context(&b->engine, c != NULL, c ? c->apn : NULL,
-                                    0, c ? "ipv4" : NULL);
+                                    0, c ? "ipv4v6" : NULL);
 }
 
 static int bridge_submit(struct state_bridge *b, struct bridge_command *cmd)
@@ -1268,7 +1268,7 @@ int state_bridge_init_with_config(struct state_bridge **out_bridge,
      */
     if (cfg->ims.enabled)
         apn_context_upsert(&bridge->apn_contexts, "ims",
-                           APN_CONTEXT_IP_TYPE_IPV4,
+                           APN_CONTEXT_IP_TYPE_IPV4V6,
                            APN_CONTEXT_SOURCE_INTERNAL,
                            NULL);
 
