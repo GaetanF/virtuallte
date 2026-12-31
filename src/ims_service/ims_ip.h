@@ -4,12 +4,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common/ue_ip_addr.h"
+
 /* IP protocol numbers (IANA). */
 #define IMS_IP_PROTO_UDP 17
 #define IMS_IP_PROTO_ESP 50
 
 struct ims_udp_packet {
-    uint8_t src_ip[4];
+    struct ue_ip_addr src, dst;
+    uint8_t src_ip[4];          /* the same, all zero for IPv6 */
     uint8_t dst_ip[4];
     uint16_t src_port;
     uint16_t dst_port;
@@ -55,5 +58,24 @@ int ims_ip_build_udp_ipv4(uint8_t *out,
                           uint16_t dst_port,
                           const uint8_t *payload,
                           size_t payload_len);
+
+/*
+ * Either family, by the addresses or the packet's version. An IPv6 packet is
+ * its fixed header (RFC 8200) and one payload: an extension header, a
+ * fragment's included, is refused (-EINVAL).
+ */
+
+/* As ims_ip_parse_ipv4(). */
+int ims_ip_parse(const uint8_t *pkt, size_t len, uint8_t *proto,
+                 const uint8_t **payload, size_t *payload_len);
+/* One whole UDP datagram, no fragment. Over IPv6 the checksum is mandatory:
+ * one absent (0) or wrong is refused. */
+int ims_ip_parse_udp(const uint8_t *pkt, size_t len, struct ims_udp_packet *out);
+/* 0 with *out_len set; -EINVAL when the addresses are not of one family,
+ * -EMSGSIZE when it does not fit. */
+int ims_ip_build_udp_to(const struct ue_ip_addr *src, uint16_t sport,
+                        const struct ue_ip_addr *dst, uint16_t dport,
+                        const uint8_t *payload, size_t len,
+                        uint8_t *out, size_t cap, size_t *out_len);
 
 #endif

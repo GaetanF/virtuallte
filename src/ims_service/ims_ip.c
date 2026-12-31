@@ -87,6 +87,8 @@ int ims_ip_parse_udp_ipv4(const uint8_t *packet,
     memset(out, 0, sizeof(*out));
     memcpy(out->src_ip, packet + 12, 4);
     memcpy(out->dst_ip, packet + 16, 4);
+    out->src = ue_ip_v4(out->src_ip);
+    out->dst = ue_ip_v4(out->dst_ip);
     out->src_port = rd16(udp);
     out->dst_port = rd16(udp + 2);
     out->payload = udp + 8;
@@ -188,4 +190,110 @@ int ims_ip_build_udp_ipv4(uint8_t *out,
                               payload_len, out, out_len, &n);
 
     return rc < 0 ? rc : (int)n;
+}
+
+/* ---- either family ---- */
+
+#define IPV6_HDR 40
+
+/* The headers that may come before the payload's (RFC 8200 §4), and "no
+ * next header": nothing the IMS PDU carries. */
+static bool ipv6_extension(uint8_t next)
+{
+    return next == 0 || next == 43 || next == 44 || next == 51 || next == 59 ||
+           next == 60 || next == 135 || next == 139 || next == 140;
+}
+
+int ims_ip_parse(const uint8_t *pkt, size_t len, uint8_t *proto,
+                 const uint8_t **payload, size_t *payload_len)
+{
+    if (!pkt || !proto || !payload || !payload_len || len == 0)
+        return -EINVAL;
+    if ((pkt[0] >> 4) != 6)
+        return ims_ip_parse_ipv4(pkt, len, proto, payload, payload_len);
+    if (len < IPV6_HDR || rd16(pkt + 4) > len - IPV6_HDR || ipv6_extension(pkt[6]))
+        return -EINVAL;
+    *proto = pkt[6];
+    *payload = pkt + IPV6_HDR;
+    *payload_len = rd16(pkt + 4);
+    return 0;
+}
+
+static uint16_t udp_checksum_ipv6(const uint8_t addrs[32], const uint8_t *udp,
+                                  size_t udp_len)
+{
+    uint32_t sum = checksum_add(0, addrs, 32);
+
+    sum += (uint32_t)udp_len + IMS_IP_PROTO_UDP;
+    return checksum_finish(checksum_add(sum, udp, udp_len));
+}
+
+int ims_ip_parse_udp(const uint8_t *pkt, size_t len, struct ims_udp_packet *out)
+{
+    const uint8_t *udp;
+    size_t n, udp_len;
+    uint8_t proto;
+    int rc;
+
+    if (!out)
+        return -EINVAL;
+    rc = ims_ip_parse(pkt, len, &proto, &udp, &n);
+    if (rc != 0)
+        return rc;
+    if (proto != IMS_IP_PROTO_UDP)
+        return -EPROTONOSUPPORT;
+    if ((pkt[0] >> 4) == 4)
+        return ims_ip_parse_udp_ipv4(pkt, len, out);
+    if (n < 8)
+        return -EINVAL;
+    udp_len = rd16(udp + 4);
+    if (udp_len < 8 || udp_len > n || rd16(udp + 6) == 0 ||
+        udp_checksum_ipv6(pkt + 8, udp, udp_len) != 0)
+        return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    out->src = ue_ip_v6(pkt + 8);
+    out->dst = ue_ip_v6(pkt + 24);
+    out->src_port = rd16(udp);
+    out->dst_port = rd16(udp + 2);
+    out->payload = udp + 8;
+    out->payload_len = udp_len - 8;
+    return 0;
+}
+
+int ims_ip_build_udp_to(const struct ue_ip_addr *src, uint16_t sport,
+                        const struct ue_ip_addr *dst, uint16_t dport,
+                        const uint8_t *payload, size_t len,
+                        uint8_t *out, size_t cap, size_t *out_len)
+{
+    size_t udp_len = 8 + len;
+    uint8_t *udp;
+    uint16_t csum;
+
+    if (!src || !dst || src->family != dst->family)
+        return -EINVAL;
+    if (src->family == 4)
+        return ims_ip_build_udp(sport, dport, src->b, dst->b, payload, len,
+                                out, cap, out_len);
+    if (src->family != 6 || !out || !out_len || (!payload && len > 0))
+        return -EINVAL;
+    if (len > 0xffffu - 8 || cap < IPV6_HDR + udp_len)
+        return -EMSGSIZE;
+    udp = out + IPV6_HDR;
+    if (len > 0)
+        memmove(udp + 8, payload, len);
+    wr16(udp, sport);
+    wr16(udp + 2, dport);
+    wr16(udp + 4, (uint16_t)udp_len);
+    wr16(udp + 6, 0);
+    memset(out, 0, 8);
+    out[0] = 0x60;
+    wr16(out + 4, (uint16_t)udp_len);
+    out[6] = IMS_IP_PROTO_UDP;
+    out[7] = 64;
+    memcpy(out + 8, src->b, 16);
+    memcpy(out + 24, dst->b, 16);
+    csum = udp_checksum_ipv6(out + 8, udp, udp_len);
+    wr16(udp + 6, csum ? csum : 0xffffu);
+    *out_len = IPV6_HDR + udp_len;
+    return 0;
 }
