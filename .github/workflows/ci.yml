@@ -2,7 +2,10 @@ name: CI
 
 on:
   push:
+    branches: ['**']
   pull_request:
+  # release.yml runs this workflow on a tag, before it drafts the release.
+  workflow_call:
 
 jobs:
   tests:
@@ -56,7 +59,10 @@ jobs:
         run: test -f third_party/pjproject/lib/pkgconfig/libpjproject.pc || tools/build-pjproject.sh
 
       - name: Build package
-        run: dpkg-buildpackage -us -uc -b
+        # nocheck: the "Tests" job of ci.yml runs `make check`. Under the LTO
+        # of Ubuntu's build flags, the checks that look for the test seams in
+        # the test binaries cannot see their symbols.
+        run: DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -us -uc -b
 
       - name: Collect package artifacts
         run: |
