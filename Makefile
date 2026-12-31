@@ -82,7 +82,7 @@ IMS_V6_TESTS := ims_sip_flow_v6_test ims_call_flow_v6_test ims_call_end_v6_test 
 IMS_DUAL_TESTS := ims_call_end_dual_test ims_sip_recovery_dual_test
 TESTS += $(IMS_V6_TESTS) $(IMS_DUAL_TESTS) ims_dual_stack_test
 TESTS += esp_test_peer_test ims_service_ipsec_test ims_ipsec_enable_test
-TESTS += ipv4_frag_test ue_up_frag_test
+TESTS += ipv4_frag_test ipv6_frag_test ue_up_frag_test
 TESTS += ue_ip_addr_test ue_slaac_test ue_up_ipv6_test
 
 # --- PJSIP detection -------------------------------------------------------
@@ -521,6 +521,9 @@ tests/apn_context_test: tests/apn_context_test.c src/apn_context/apn_context.c s
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ue_ran_transport_test: tests/ue_ran_transport_test.c tests/loopback_gnb.h src/ue_engine/ue_ran_transport.c src/ue_engine/ue_ran_resolver.c src/ue_engine/ue_rls.c src/common/log.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+tests/ipv6_frag_test: tests/ipv6_frag_test.c tests/ue_up_rig.h src/ue_engine/ipv6_frag.c src/ue_engine/ue_rls.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 tests/ipv4_frag_test: tests/ipv4_frag_test.c tests/ue_up_rig.h src/ue_engine/ipv4_frag.c src/ims_service/ims_ip.c src/ue_engine/ue_rls.c

@@ -3,7 +3,7 @@
 
 /*
  * The user plane (ue_up) on the real RLS transport against a fake gNB on
- * loopback, for the tests of the IPv4 fragments: rig_dl() sends one IPv4
+ * loopback, for the tests of the IP fragments: rig_dl() sends one IP
  * packet as an RLS DATA PDU of a PDU session, the RLS receive thread hands
  * it to ue_up, which calls the session's callback; what the UE sends on the
  * uplink is recorded. A thread answers the heartbeats. Test code only.
@@ -167,6 +167,27 @@ UP_RIG_FN size_t up_rig_frag(const uint8_t *pkt, uint16_t id, size_t off, size_t
     out[10] = (uint8_t)(c >> 8);
     out[11] = (uint8_t)c;
     return len;
+}
+
+/* The same of the IPv6 packet pkt, whose payload directly follows its header. */
+UP_RIG_FN size_t up_rig_frag6(const uint8_t *pkt, uint32_t id, size_t off, size_t n,
+                              uint8_t *out)
+{
+    size_t pay = (size_t)(pkt[4] << 8 | pkt[5]), f = off | (off + n < pay);
+
+    assert(off % 8 == 0 && off + n <= pay);
+    memcpy(out, pkt, 40);
+    out[4] = (uint8_t)((n + 8) >> 8);
+    out[5] = (uint8_t)(n + 8);
+    out[6] = 44;
+    out[40] = pkt[6];
+    out[41] = 0;
+    out[42] = (uint8_t)(f >> 8);
+    out[43] = (uint8_t)f;
+    for (int i = 0; i < 4; i++)
+        out[44 + i] = (uint8_t)(id >> (24 - 8 * i));
+    memcpy(out + 48, pkt + 40 + off, n);
+    return 48 + n;
 }
 
 #endif
