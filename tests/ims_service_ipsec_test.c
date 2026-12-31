@@ -34,6 +34,7 @@
 #include "ims_usim_fake.h"
 #include "aka_test_vectors.h"
 #include "ue_up_rig.h"
+#include "nd_test_peer.h"
 
 #include "../src/common/log.h"
 #include "../src/ims_service/ims_ip.h"
@@ -43,6 +44,7 @@
 #include "../src/ims_service/ims_sip_engine.h"
 #include "../src/runtime/ue_instance_config.h"
 #include "../src/ue_engine/ipv4_frag.h"
+#include "../src/ue_engine/ipv6_frag.h"
 
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 #define SLOW_SANITIZER 1
@@ -80,6 +82,17 @@ static void permissive_usim(struct ims_service *svc)
     fake_init_permissive(f);
     ops = fake_ops(f);
     ims_service_set_usim(svc, &ops);
+}
+
+/* The IP header's length and protocol of a packet of either family. */
+static size_t ip_hdr(const uint8_t *pkt)
+{
+    return (pkt[0] >> 4) == 6 ? 40 : 20;
+}
+
+static uint8_t ip_proto(const uint8_t *pkt)
+{
+    return pkt[(pkt[0] >> 4) == 6 ? 6 : 9];
 }
 
 static void ms_sleep(unsigned ms)
@@ -597,16 +610,19 @@ static void fresh_offer(const struct peer_msg *a, const struct peer_msg *b)
     assert(u.port_us == v.port_us);
 }
 
-/* stderr captured while a test runs (its WARN lines). */
-static const char CAPTURE_PATH[] = "tests/.ims_service_ipsec_test.log";
+/* stderr captured while a test runs (its WARN lines). A file per process: the
+ * builds of this test run at once. */
+static char g_capture_path[64];
 
 static int capture_begin(void)
 {
     int saved, fd;
 
+    snprintf(g_capture_path, sizeof(g_capture_path), "tests/.ims_service_ipsec_test.%ld.log",
+             (long)getpid());
     fflush(stderr);
     saved = dup(STDERR_FILENO);
-    fd = open(CAPTURE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    fd = open(g_capture_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     assert(saved >= 0 && fd >= 0);
     assert(dup2(fd, STDERR_FILENO) == STDERR_FILENO);
     close(fd);
@@ -622,7 +638,7 @@ static char *capture_end(int saved)
     fflush(stderr);
     assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
     close(saved);
-    f = fopen(CAPTURE_PATH, "rb");
+    f = fopen(g_capture_path, "rb");
     assert(f);
     assert(fseek(f, 0, SEEK_END) == 0);
     n = ftell(f);
@@ -631,7 +647,7 @@ static char *capture_end(int saved)
     assert(buf && fread(buf, 1, (size_t)n, f) == (size_t)n);
     buf[n] = '\0';
     fclose(f);
-    unlink(CAPTURE_PATH);
+    unlink(g_capture_path);
     fputs(buf, stderr);
     return buf;
 }
@@ -1162,7 +1178,7 @@ static void test_icv_error_on_protected_register_fails_with_reason(void)
     pthread_mutex_lock(&peer.lock);
     peer.corrupt_next_esp = true;
     pthread_mutex_unlock(&peer.lock);
-    respond_on(&peer, &sm7, 200, "OK", "Contact: <sip:x@10.45.0.2>;expires=600\r\n",
+    respond_on(&peer, &sm7, 200, "OK", "Contact: <sip:x@10.60.0.2>;expires=600\r\n",
                sm7.esp_set);
     WAIT_INFO(svc, i.status.totals.icv_fail >= 1);
     assert(!ims_service_registered(svc));
@@ -1459,29 +1475,29 @@ static int tx_count(const uint8_t *packet, size_t len, void *ud)
 
 static size_t udp_of(const char *sip, uint8_t *pkt, size_t cap)
 {
-    static const uint8_t src[4] = { 10, 45, 0, 2 }, dst[4] = { 10, 45, 0, 1 };
-    size_t n = 0;
+    static const uint8_t src[4] = { 10, 60, 0, 2 }, dst[4] = { 10, 60, 0, 1 };
+    int n = ims_ip_build_udp_ipv4(pkt, cap, src, dst, 5062, 5060, (const uint8_t *)sip,
+                                  strlen(sip));
 
-    assert(ims_ip_build_udp(5062, 5060, src, dst, (const uint8_t *)sip, strlen(sip), pkt,
-                            cap, &n) == 0);
-    return n;
+    assert(n > 0);
+    return (size_t)n;
 }
 
 static const char k_reg[] =
-    "REGISTER sip:ims.test SIP/2.0\r\nVia: SIP/2.0/UDP 10.45.0.2:5062;branch=z9hG4bKx\r\n"
+    "REGISTER sip:ims.test SIP/2.0\r\nVia: SIP/2.0/UDP 10.60.0.2:5062;branch=z9hG4bKx\r\n"
     "From: <sip:u@ims.test>;tag=1\r\nTo: <sip:u@ims.test>\r\nCall-ID: a\r\n"
     "CSeq: 2 REGISTER\r\nContent-Length: 0\r\n\r\n";
 static const char k_msg[] =
-    "MESSAGE sip:x@ims.test SIP/2.0\r\nVia: SIP/2.0/UDP 10.45.0.2:5062;branch=z9hG4bKy\r\n"
+    "MESSAGE sip:x@ims.test SIP/2.0\r\nVia: SIP/2.0/UDP 10.60.0.2:5062;branch=z9hG4bKy\r\n"
     "From: <sip:u@ims.test>;tag=1\r\nTo: <sip:x@ims.test>\r\nCall-ID: b\r\n"
     "CSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
 static const char k_rsp[] =
-    "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKz\r\n"
+    "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKz\r\n"
     "From: <sip:x@ims.test>;tag=1\r\nTo: <sip:u@ims.test>;tag=2\r\nCall-ID: c\r\n"
     "CSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
 
 static const char k_bye_out[] =
-    "BYE sip:x@10.45.0.1:5060 SIP/2.0\r\nVia: SIP/2.0/UDP 10.45.0.2:5062;branch=z9hG4bKw\r\n"
+    "BYE sip:x@10.60.0.1:5060 SIP/2.0\r\nVia: SIP/2.0/UDP 10.60.0.2:5062;branch=z9hG4bKw\r\n"
     "From: <sip:u@ims.test>;tag=1\r\nTo: <sip:x@ims.test>;tag=2\r\nCall-ID: d\r\n"
     "CSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n";
 
@@ -1640,15 +1656,15 @@ static void test_required_plain_200_to_bootstrap_fails(void)
 
 static const char k_message[] =
     "MESSAGE sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org SIP/2.0\r\n"
-    "Via: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKpeermsg1\r\n"
+    "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKpeermsg1\r\n"
     "From: <sip:+33600000002@ims.test>;tag=m1\r\n"
     "To: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>\r\n"
     "Call-ID: peer-msg-1\r\nCSeq: 1 MESSAGE\r\nMax-Forwards: 70\r\n"
     "Content-Type: text/plain\r\nContent-Length: 2\r\n\r\nhi";
 
 static const char k_bye[] =
-    "BYE sip:208010123456789@10.45.0.2:5062 SIP/2.0\r\n"
-    "Via: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKpeerbye1\r\n"
+    "BYE sip:208010123456789@10.60.0.2:5062 SIP/2.0\r\n"
+    "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKpeerbye1\r\n"
     "From: <sip:+33600000002@ims.test>;tag=b1\r\n"
     "To: <sip:208010123456789@ims.test>;tag=b2\r\n"
     "Call-ID: peer-bye-1\r\nCSeq: 1 BYE\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n";
@@ -1722,6 +1738,13 @@ static void test_esp_dl_decapsulated_to_engine(void)
 /* fragmented on the way, through the RLS transport and the user plane       */
 /* ------------------------------------------------------------------------ */
 
+/* The fragment [off, off + n) of the payload of pkt, of its family. */
+static size_t frag_of(const uint8_t *pkt, uint16_t id, size_t off, size_t n, uint8_t *out)
+{
+    return (pkt[0] >> 4) == 6 ? up_rig_frag6(pkt, id, off, n, out)
+                              : up_rig_frag(pkt, id, off, n, out);
+}
+
 /* The peer's datagrams reach the service through a fake gNB, RLS and ue_up,
  * cut in fragments of at most first bytes of payload when larger. */
 struct frag_path {
@@ -1743,14 +1766,14 @@ static int frag_path_dl(int psi, const uint8_t *data, size_t len, void *ud)
 static void frag_path_send(struct frag_path *f, const uint8_t *pkt, size_t len)
 {
     static _Thread_local uint8_t frag[4096];
-    size_t pay = len - 20, k = (pay + f->first - 1) / f->first;
+    size_t pay = len - ip_hdr(pkt), k = (pay + f->first - 1) / f->first;
     uint16_t id = f->id++;
 
     for (size_t i = 0; i < k; i++) {
         size_t off = (f->last_first ? k - 1 - i : i) * f->first;
         size_t n = pay - off < f->first ? pay - off : f->first;
 
-        up_rig_dl(&f->rig, 2, frag, up_rig_frag(pkt, id, off, n, frag));
+        up_rig_dl(&f->rig, 2, frag, frag_of(pkt, id, off, n, frag));
     }
 }
 
@@ -1758,7 +1781,7 @@ static void frag_path_deliver(void *ud, const uint8_t *pkt, size_t len)
 {
     struct frag_path *f = ud;
 
-    if (len - 20 <= f->first) {
+    if (len - ip_hdr(pkt) <= f->first) {
         up_rig_dl(&f->rig, 2, pkt, len);
         return;
     }
@@ -1781,8 +1804,27 @@ static void frag_path_start(struct frag_path *f, struct ims_service *svc,
     f->cut = 0;
     up_rig_start(&f->rig);
     memcpy(ip.ipv4_addr, peer->ue_ip, 4);
+#ifdef PEER_V6
+    ip.pdu_type = 3;
+    memcpy(ip.ipv6_iid, v6_of(peer->ue_ip).b + 8, 8);
+#endif
     ue_up_set_internal_downlink_callback(&f->rig.up, frag_path_dl, f);
     assert(ue_up_bind_session_ex(&f->rig.up, 2, "ims", "ipv4", &ip, false) == 0);
+#ifdef PEER_V6
+    {
+        uint64_t end = test_now_ms() + 2000;
+        uint8_t ra[88];
+        uint16_t got = 0;
+
+        up_rig_dl(&f->rig, 2, ra, nd_router_advert(ra, v6_of(peer->ue_ip).b, ND_FOREVER,
+                                                   ND_FOREVER));
+        while (!got && test_now_ms() < end) {
+            ms_sleep(1);
+            got = ue_up_take_ipv6_changes(&f->rig.up);
+        }
+        assert(got == 1u << 2);
+    }
+#endif
     peer->deliver_ud = f;
     peer->deliver = frag_path_deliver;
 }
@@ -1793,15 +1835,15 @@ static void big_request(char *out, size_t len, const char *method, unsigned k)
 {
     bool invite = !strcmp(method, "INVITE");
     static const char sdp[] =
-        "v=0\r\no=- 1 1 IN IP4 10.45.0.1\r\ns=-\r\nc=IN IP4 10.45.0.1\r\nt=0 0\r\n"
+        "v=0\r\no=- 1 1 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
         "m=audio 49170 RTP/AVP 8 0 101\r\na=rtpmap:101 telephone-event/8000\r\n";
     const char *body = invite ? sdp : "hi";
     int n = snprintf(out, len + 1,
         "%s sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org SIP/2.0\r\n"
-        "Via: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKbig%u\r\n"
+        "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKbig%u\r\n"
         "From: <sip:+33600000002@ims.test>;tag=big%u\r\n"
         "To: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>\r\n"
-        "Contact: <sip:+33600000002@10.45.0.1:5060>\r\n"
+        "Contact: <sip:+33600000002@10.60.0.1:5060>\r\n"
         "Call-ID: big-%u\r\nCSeq: 1 %s\r\nMax-Forwards: 70\r\n"
         "Content-Type: %s\r\nContent-Length: %zu\r\nX-Pad: ",
         method, k, k, k, method, invite ? "application/sdp" : "text/plain", strlen(body));
@@ -1812,8 +1854,10 @@ static void big_request(char *out, size_t len, const char *method, unsigned k)
     snprintf(out + len - end, end + 1, "\r\n\r\n%s", body);
 }
 
-/* 2314 bytes of SIP: a 2376-byte ESP packet (AES-GCM), the lab's. */
+/* 2314 bytes of SIP: a 2376-byte ESP packet over IPv4 (AES-GCM), the
+ * lab's. */
 #define LAB_SIP 2314u
+#define LAB_ESP 2356u
 
 /*
  * An INVITE whose ESP packet, 2376 bytes, comes in fragments of 1756 and 640
@@ -1840,7 +1884,9 @@ static void test_esp_fragmented_invite(void)
     a = ipinfo(svc);
     big_request(req, LAB_SIP, "INVITE", 1);
     peer_inject(&peer, req);
-    assert(f.cut == 1 && f.last_len == 2376);
+    /* Over IPv6 the addresses the peer writes are longer. */
+    assert(f.cut == 1);
+    assert((f.last[0] >> 4) == 6 ? f.last_len > 40 + LAB_ESP : f.last_len == 20 + LAB_ESP);
     assert(peer_wait(&peer, "SIP/2.0 180", 2000, &m) == 0 && m.esp_set == 0);
     WAIT_INFO(svc, i.rx_esp_opened == a.rx_esp_opened + 1);
 
@@ -1879,7 +1925,7 @@ static void test_esp_fragmented_invite(void)
     {
         uint8_t frag[4096];
 
-        up_rig_dl(&f.rig, 2, frag, up_rig_frag(f.last, 0x7777, 0, 1736, frag));
+        up_rig_dl(&f.rig, 2, frag, frag_of(f.last, 0x7777, 0, 1736, frag));
     }
     assert(peer_wait(&peer, "SIP/2.0 200", 300, &m) != 0);
     assert(ipinfo(svc).rx_esp_opened == a.rx_esp_opened &&
@@ -1900,11 +1946,16 @@ static void test_esp_fragmented_invite(void)
     printf("test_esp_fragmented_invite: ok\n");
 }
 
+/* Defined with the calls below. */
+static int rtp_sink(void *ud, const struct ims_udp_packet *udp);
+static const char k_peer_sdp[];
+
 static int frag_path_ul(const uint8_t *pkt, size_t len, void *ud)
 {
     return ue_up_send_internal_uplink(&((struct frag_path *)ud)->rig.up, 0, pkt, len);
 }
 
+#ifndef PEER_V6     /* IPv6 has no such MTU: test_esp_fragmented_call */
 /*
  * The uplink too: on a session of MTU 300 the UE's ESP packets leave in
  * fragments, cut after ESP (RFC 4303 §3.3.4): what the P-CSCF's stack puts
@@ -1969,6 +2020,111 @@ static void test_esp_fragmented_uplink(void)
     finish(svc, &esp);
     printf("test_esp_fragmented_uplink: ok\n");
 }
+#endif
+
+/*
+ * A call of the UE whose INVITE, made long by the network's Service-Route, is
+ * over the MTU, 1280 bytes: it leaves in fragments cut after ESP, the P-CSCF
+ * opens what it puts together, and its 200, in fragments too, is answered.
+ */
+static void test_esp_fragmented_call(void)
+{
+    static struct sip_peer peer;
+    static struct esp_peer esp;
+    static struct frag_path f;
+    static char sdp[2300];
+    struct ims_service *svc;
+    struct ipv4_reasm *r4 = ipv4_reasm_new();
+    struct ipv6_reasm *r6 = ipv6_reasm_new();
+    struct ue_ip_addr src;
+    uint64_t end;
+    unsigned at = 0, cut = 0, whole = 0;
+    size_t n = 0;
+    uint32_t id = 0;
+    struct peer_msg m;
+
+    g_voice = true;
+    svc = make(&peer, &esp, UE_IMS_IPSEC_REQUIRED, k_accept, 2);
+    g_voice = false;
+    for (unsigned i = 0; i < 12; i++)
+        n += (size_t)snprintf(peer.service_route + n, sizeof(peer.service_route) - n,
+                              "%s<sip:orig-hop-%02u@scscf.ims.mnc001.mcc208.3gppnetwork.org"
+                              ":6060;lr>", i ? ", " : "", i);
+    assert(n < sizeof(peer.service_route));
+    install(svc, &peer, 0, true);
+    peer_activate(&peer);
+    assert(wait_until(is_registered, svc, 3000) == 0);
+    while (peer_wait(&peer, NULL, 200, &m) == 0)
+        ;
+    peer.raw_hook = rtp_sink;
+    frag_path_start(&f, svc, &peer);
+    f.first = 1232;
+    pthread_mutex_lock(&f.rig.up.lock);
+    f.rig.up.sessions[2].mtu = 1280;
+    pthread_mutex_unlock(&f.rig.up.lock);
+    ims_service_set_tx_callback(svc, frag_path_ul, &f);
+    assert(ims_service_call_dial(svc, "+33611223344", &id) == 0 && id != 0);
+
+    /* Whole datagrams to the peer until the INVITE, then until the ACK. */
+    for (int step = 0; step < 2; step++) {
+        bool got = false;
+
+        end = test_now_ms() + 3000;
+        while (!got && test_now_ms() < end) {
+            static uint8_t pkt[4096];
+            const uint8_t *out = pkt;
+
+            n = 0;
+            pthread_mutex_lock(&f.rig.lock);
+            if (at < f.rig.uls) {
+                n = f.rig.ul[at].len;
+                memcpy(pkt, f.rig.ul[at++].data, n);
+            }
+            pthread_mutex_unlock(&f.rig.lock);
+            if (n == 0) {
+                got = peer_wait(&peer, step ? "ACK " : "INVITE ", 2, &m) == 0;
+                continue;
+            }
+            assert(n <= 1280);
+            if (ipv4_is_fragment(pkt, n) || ipv6_is_fragment(pkt, n)) {
+                bool v6 = ipv6_is_fragment(pkt, n);
+
+                assert(pkt[v6 ? 40 : 9] == IMS_IP_PROTO_ESP);
+                cut++;
+                if (v6 ? ipv6_reasm_input(r6, 2, pkt, n, 1, &out, &n) != IPV6_REASM_COMPLETE
+                       : ipv4_reasm_input(r4, 2, pkt, n, 1, &out, &n) != IPV4_REASM_COMPLETE)
+                    continue;
+                whole++;
+            }
+            src = (out[0] >> 4) == 6 ? ue_ip_v6(out + 8) : ue_ip_v4(out + 12);
+#ifdef PEER_V6
+            assert(src.family == 6);
+#else
+            assert(src.family == 4);
+#endif
+            assert(peer_tx(out, n, &peer) == 0);
+        }
+        assert(got && m.esp_set == 0);
+        if (step == 0) {
+            assert(cut >= 2 && whole >= 1 && !strncmp(m.text, "INVITE ", 7));
+            n = (size_t)snprintf(sdp, sizeof(sdp), "%s", k_peer_sdp);
+            while (n < 1500)
+                n += (size_t)snprintf(sdp + n, sizeof(sdp) - n, "a=x-pad:%040zu\r\n", n);
+            peer_respond(&peer, &m, 200, "OK", "Contact: <sip:remote@10.60.0.1:5060>\r\n",
+                         "application/sdp", (const uint8_t *)sdp, n);
+            assert(f.cut == 1);
+        }
+    }
+    assert(peer_esp_plain_requests(&peer) == 0);
+    WAIT_INFO(svc, i.rx_esp_dropped == 0 && i.tx_refused_unprotected == 0);
+    ims_service_set_tx_callback(svc, peer_tx, &peer);
+    peer.deliver = NULL;
+    up_rig_stop(&f.rig);
+    ipv4_reasm_free(r4);
+    ipv6_reasm_free(r6);
+    finish(svc, &esp);
+    printf("test_esp_fragmented_call: ok\n");
+}
 
 /* A fragmented request without IPsec: plain SIP over UDP. */
 static void test_plain_fragmented_sip(void)
@@ -2007,7 +2163,7 @@ static void test_disabled_esp_dropped_counted(void)
         struct ims_service *svc = make(&peer, NULL,
                                        k ? UE_IMS_IPSEC_REQUIRED : UE_IMS_IPSEC_DISABLED,
                                        k_accept, 2);
-        uint8_t body[40] = { 0 }, pkt[80];
+        uint8_t body[40] = { 0 }, pkt[100];
         size_t n = 0;
         uint64_t end;
 
@@ -2062,7 +2218,7 @@ static void test_esp_unknown_spi_dropped(void)
     static struct sip_peer peer;
     static struct esp_peer esp;
     struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
-    uint8_t body[64] = { 0, 0, 0x12, 0x34, 0, 0, 0, 1 }, pkt[100];
+    uint8_t body[64] = { 0, 0, 0x12, 0x34, 0, 0, 0, 1 }, pkt[120];
     size_t n = 0;
     uint64_t end;
 
@@ -2154,7 +2310,7 @@ static void test_response_on_its_requests_set(void)
     struct seam s;
     static const char mt2[] =
         "MESSAGE sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org SIP/2.0\r\n"
-        "Via: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKpeermsg2\r\n"
+        "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKpeermsg2\r\n"
         "From: <sip:+33600000002@ims.test>;tag=m2\r\n"
         "To: <sip:208010123456789@ims.mnc001.mcc208.3gppnetwork.org>\r\n"
         "Call-ID: peer-msg-2\r\nCSeq: 1 MESSAGE\r\nMax-Forwards: 70\r\n"
@@ -2303,7 +2459,7 @@ static void test_pcscf_change_wipes_sets(void)
     static struct sip_peer peer;
     static struct esp_peer esp;
     struct ims_service *svc = start_on_set(&peer, &esp, k_accept, 2);
-    static const uint8_t other[4] = { 10, 45, 0, 9 };
+    static const uint8_t other[4] = { 10, 60, 0, 9 };
     uint64_t end;
 
     assert(ipinfo(svc).status.n_sets == 1);
@@ -2807,14 +2963,17 @@ static void egress_err_fn(struct ims_ipsec *ip, void *ud)
                                       &used, ims_service_now_ms());
     } else {
         /* A live cur, a datagram bigger than any SIP one. */
-        static const uint8_t src[4] = { 10, 45, 0, 2 }, dst[4] = { 10, 45, 0, 1 };
+        static const uint8_t src[4] = { 10, 60, 0, 2 }, dst[4] = { 10, 60, 0, 1 };
+        int k;
 
         ims_ipsec_get_status(ip, &st);
         meta.tag = role_id(&st, IMS_IPSEC_ROLE_CUR);
         assert(meta.tag != 0);
         memset(body, 'x', sizeof(body));
-        assert(ims_ip_build_udp(5062, 5060, src, dst, body, sizeof(body), pkt,
-                                sizeof(pkt), &n) == 0);
+        k = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), src, dst, 5062, 5060, body,
+                                  sizeof(body));
+        assert(k > 0);
+        n = (size_t)k;
     }
     e->rc = ims_svc_ipsec_tx(e->svc, pkt, n, &meta, tx_count, NULL);
 }
@@ -3039,7 +3198,7 @@ static void test_registered_only_after_protected_200(void)
     struct peer_msg sm1, sm7, m;
     struct ims_ipsec_status st;
     static const char ok_hdrs[] =
-        "Contact: <sip:208010123456789@10.45.0.2>;expires=600\r\n"
+        "Contact: <sip:208010123456789@10.60.0.2>;expires=600\r\n"
         "P-Associated-URI: <sip:+33600000001@ims.test>\r\n";
 
     peer_activate(&peer);
@@ -3096,7 +3255,7 @@ static int rtp_sink(void *ud, const struct ims_udp_packet *udp)
 }
 
 static const char k_peer_sdp[] =
-    "v=0\r\no=- 1 1 IN IP4 10.45.0.1\r\ns=-\r\nc=IN IP4 10.45.0.1\r\nt=0 0\r\n"
+    "v=0\r\no=- 1 1 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
     "m=audio 50000 RTP/AVP 8 101\r\na=rtpmap:8 PCMA/8000\r\n"
     "a=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\n"
     "a=sendrecv\r\n";
@@ -3161,7 +3320,7 @@ static void test_call_on_sa(void)
     assert(strstr(v, port));
     hdr_of(&inv, "Via", v, sizeof(v));
     assert(strstr(v, port));
-    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.60.0.1:5060>\r\n",
                  "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
     assert(peer_wait(&peer, "ACK ", 3000, &ack) == 0 && ack.esp_set == sm7.esp_set &&
            ack.dst_port == P_PORT_PS);
@@ -3987,7 +4146,7 @@ static void test_refresh_200_extends_lifetime_drops_offer(void)
         { .method = "REGISTER", .act = PEER_ACT_SILENT },
     };
     static const char ok_hdrs[] =
-        "Contact: <sip:208010123456789@10.45.0.2>;expires=600\r\n"
+        "Contact: <sip:208010123456789@10.60.0.2>;expires=600\r\n"
         "P-Associated-URI: <sip:+33600000001@ims.test>\r\n";
     struct peer_msg sm1, sm7, ref;
     struct ims_service *svc = sec_registered_full(&peer, &esp, rules, 2, &sm1, &sm7);
@@ -4132,7 +4291,7 @@ static const struct peer_rule k_reauth_held[] = {
 };
 
 static const char k_ok_600[] =
-    "Contact: <sip:208010123456789@10.45.0.2>;expires=600\r\n"
+    "Contact: <sip:208010123456789@10.60.0.2>;expires=600\r\n"
     "P-Associated-URI: <sip:+33600000001@ims.test>\r\n";
 
 /*
@@ -4776,7 +4935,7 @@ static void test_reaka_ringing_invite_keeps_old_set(void)
     WAIT_INFO(svc, role_of(&i.status, IMS_IPSEC_ROLE_CUR, &old) != 0);
     assert(ims_service_call_dial(svc, "+33611223344", &id) == 0 && id != 0);
     assert(peer_wait(&peer, "INVITE ", 3000, &inv) == 0 && inv.esp_set == sm7.esp_set);
-    peer_respond(&peer, &inv, 180, "Ringing", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+    peer_respond(&peer, &inv, 180, "Ringing", "Contact: <sip:remote@10.60.0.1:5060>\r\n",
                  NULL, NULL, 0);
     rearm(&peer, 0x11, SQN, false, SRV2, &v);
     assert(peer_wait(&peer, "REGISTER", 4000, &ref) == 0 && ref.esp_set == sm7.esp_set);
@@ -4791,7 +4950,7 @@ static void test_reaka_ringing_invite_keeps_old_set(void)
     ms_sleep(200);
     assert(status_role(svc, IMS_IPSEC_ROLE_OLD, NULL) == old.id);
     assert(call_state(svc, id) == IMS_CALL_ALERTING);
-    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.60.0.1:5060>\r\n",
                  "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
     assert(peer_wait(&peer, "ACK ", 3000, &m) == 0);
     WAIT_INFO(svc, i.status.n_sets == 1 && role_of(&i.status, IMS_IPSEC_ROLE_OLD, NULL) == 0);
@@ -5042,7 +5201,7 @@ static void test_protected_call_through_pcscf_list_change(void)
     a_set = status_role(svc, IMS_IPSEC_ROLE_CUR, NULL);
     assert(ims_service_call_dial(svc, "+33611223344", &id) == 0 && id != 0);
     assert(peer_wait(&peer, "INVITE ", 3000, &inv) == 0 && inv.esp_set == sm7.esp_set);
-    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.60.0.1:5060>\r\n",
                  "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
     assert(peer_wait(&peer, "ACK ", 3000, &m) == 0 && m.esp_set == sm7.esp_set);
     peer_activate_list(&peer, pb, 1, 2);
@@ -5587,7 +5746,7 @@ static void test_call_ends_on_sa_gone(void)
     assert(wait_until(is_registered, svc, 2000) == 0);
     assert(ims_service_call_dial(svc, "+33611223344", &id) == 0 && id != 0);
     assert(peer_wait(&peer, "INVITE ", 3000, &inv) == 0 && inv.esp_set == sm7.esp_set);
-    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.60.0.1:5060>\r\n",
                  "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
     assert(peer_wait(&peer, "ACK ", 3000, &ack) == 0 && ack.esp_set == sm7.esp_set);
     assert(call_reaches(svc, id, IMS_CALL_ACTIVE, 1000));
@@ -5644,7 +5803,7 @@ static void pcall_start(struct pcall *c, struct sip_peer *peer, struct esp_peer 
     assert(c->cur != 0);
     assert(ims_service_call_dial(c->svc, "+33611223344", &c->id) == 0 && c->id != 0);
     assert(peer_wait(peer, "INVITE ", 3000, &inv) == 0 && inv.esp_set == c->sm7.esp_set);
-    peer_respond(peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+    peer_respond(peer, &inv, 200, "OK", "Contact: <sip:remote@10.60.0.1:5060>\r\n",
                  "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
     assert(peer_wait(peer, "ACK ", 3000, &ack) == 0 && ack.esp_set == c->sm7.esp_set);
     assert(call_reaches(c->svc, c->id, IMS_CALL_ACTIVE, 1000));
@@ -5876,7 +6035,7 @@ static void test_call_ends_flow_failed_on_rereg_timer_f_protected(void)
     assert(wait_until(is_registered, svc, 2000) == 0);
     assert(ims_service_call_dial(svc, "+33611223344", &id) == 0 && id != 0);
     assert(peer_wait(&peer, "INVITE ", 3000, &inv) == 0 && inv.esp_set == sm7.esp_set);
-    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.45.0.1:5060>\r\n",
+    peer_respond(&peer, &inv, 200, "OK", "Contact: <sip:remote@10.60.0.1:5060>\r\n",
                  "application/sdp", (const uint8_t *)k_peer_sdp, strlen(k_peer_sdp));
     assert(peer_wait(&peer, "ACK ", 3000, &ack) == 0 && ack.esp_set == sm7.esp_set);
     assert(call_reaches(svc, id, IMS_CALL_ACTIVE, 1000));
@@ -5920,7 +6079,7 @@ static uint64_t esp_counted(const struct ims_service_ipsec_info *i)
 static size_t stray_sip(const struct sip_peer *peer, uint8_t *pkt, size_t cap)
 {
     static const char sip[] = "OPTIONS sip:u@ims.test SIP/2.0\r\n"
-                              "Via: SIP/2.0/UDP 10.45.0.1:5060;branch=z9hG4bKfl\r\n"
+                              "Via: SIP/2.0/UDP 10.60.0.1:5060;branch=z9hG4bKfl\r\n"
                               "Call-ID: fl\r\nCSeq: 1 OPTIONS\r\n"
                               "Content-Length: 0\r\n\r\n";
     int n = ims_ip_build_udp_ipv4(pkt, cap, peer->pcscf_ip, peer->ue_ip, 5060,
@@ -6025,7 +6184,7 @@ struct queued_gone {
 static void queued_gone_fn(struct ims_ipsec *ip, void *ud)
 {
     struct queued_gone *q = ud;
-    static const char sip[] = "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.45.0.2:5062;"
+    static const char sip[] = "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.60.0.2:5062;"
                               "branch=z9hG4bKq\r\nFrom: <sip:u@ims.test>;tag=1\r\n"
                               "To: <sip:x@ims.test>;tag=2\r\nCall-ID: q\r\n"
                               "CSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
@@ -6111,7 +6270,7 @@ struct dl_inject {
 static void *dl_inject_thread(void *ud)
 {
     struct dl_inject *d = ud;
-    static const char sip[] = "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.45.0.2:5062;"
+    static const char sip[] = "SIP/2.0 200 OK\r\nVia: SIP/2.0/UDP 10.60.0.2:5062;"
                               "branch=z9hG4bKdl\r\nFrom: <sip:u@ims.test>;tag=1\r\n"
                               "To: <sip:x@ims.test>;tag=2\r\nCall-ID: dl\r\n"
                               "CSeq: 1 MESSAGE\r\nContent-Length: 0\r\n\r\n";
@@ -6727,7 +6886,7 @@ static const char *pcap_find(const struct pcap_rec *r, int n, const char *start,
                              uint16_t *sp, uint16_t *dp)
 {
     for (int i = 0; i < n; i++) {
-        size_t hl = (size_t)(r[i].b[0] & 0x0f) * 4;
+        size_t hl = ip_hdr(r[i].b);
         const char *pl = (const char *)r[i].b + hl + 8;
 
         if (r[i].len > hl + 8 + strlen(start) && !strncmp(pl, start, strlen(start))) {
@@ -6819,7 +6978,7 @@ static void test_inner_pcap_off_by_default(void)
 static void assert_all_plain_udp(const struct pcap_rec *r, int n)
 {
     for (int i = 0; i < n; i++)
-        assert(r[i].len > 28 && (r[i].b[0] >> 4) == 4 && r[i].b[9] == 17);
+        assert(r[i].len > ip_hdr(r[i].b) + 8 && ip_proto(r[i].b) == 17);
 }
 
 /*
@@ -6988,12 +7147,10 @@ static struct { unsigned esp, udp_sip; } g_wire;
 
 static int wire_tap(const uint8_t *packet, size_t len, void *ud)
 {
-    if (len > 20 && (packet[0] >> 4) == 4) {
-        if (packet[9] == 50)
-            g_wire.esp++;
-        else if (packet[9] == 17)
-            g_wire.udp_sip++;
-    }
+    if (ip_proto(packet) == 50)
+        g_wire.esp++;
+    else if (ip_proto(packet) == 17)
+        g_wire.udp_sip++;
     return peer_tx(packet, len, ud);
 }
 
@@ -7077,6 +7234,8 @@ static int export_lines(const char *buf, size_t len, const char *line[8], size_t
  */
 static void test_export_lines_match_sa(void)
 {
+    const char *fam = "IPv4";
+    struct ue_ip_addr a, b;
     static struct sip_peer peer;
     static struct esp_peer esp;
     static const enum ims_esp_slot slots[4] = { IMS_ESP_OUT_UC_PS, IMS_ESP_OUT_US_PC,
@@ -7086,7 +7245,7 @@ static void test_export_lines_match_sa(void)
     struct ims_service_ipsec_info i = ipinfo(svc);
     const struct ims_esp_keys *ek = NULL;
     const struct ims_ipsec_set_status *st = &i.status.sets[0];
-    char buf[4096], f[10][96], ue[16], pc[16], want[96], hex[64];
+    char buf[4096], f[10][96], ue[UE_IP_STRLEN], pc[UE_IP_STRLEN], want[96], hex[64];
     const char *line[8];
     size_t ll[8], len = 0;
     uint32_t spis[4];
@@ -7099,10 +7258,16 @@ static void test_export_lines_match_sa(void)
     spis[1] = st->spi_pc;   /* OUT_US_PC */
     spis[2] = st->spi_us;   /* IN_PC_US: the UE's server SPI */
     spis[3] = st->spi_uc;   /* IN_PS_UC */
-    snprintf(ue, sizeof(ue), "%u.%u.%u.%u", peer.ue_ip[0], peer.ue_ip[1], peer.ue_ip[2],
-             peer.ue_ip[3]);
-    snprintf(pc, sizeof(pc), "%u.%u.%u.%u", peer.pcscf_ip[0], peer.pcscf_ip[1],
-             peer.pcscf_ip[2], peer.pcscf_ip[3]);
+#ifdef PEER_V6
+    fam = "IPv6";
+    a = v6_of(peer.ue_ip);
+    b = v6_of(peer.pcscf_ip);
+#else
+    a = ue_ip_v4(peer.ue_ip);
+    b = ue_ip_v4(peer.pcscf_ip);
+#endif
+    (void)ue_ip_str(&a, ue, sizeof(ue));
+    (void)ue_ip_str(&b, pc, sizeof(pc));
 
     assert(ims_service_ipsec_export(svc, buf, sizeof(buf), &len) == 0);
     assert(len > 0 && len < sizeof(buf) && buf[len] == '\0' && strlen(buf) == len);
@@ -7113,7 +7278,7 @@ static void test_export_lines_match_sa(void)
 
         assert(ll[k] < IMS_IPSEC_EXPORT_LINE_MAX);
         assert(uat_fields(line[k], ll[k], f) == 10);
-        assert(!strcmp(f[0], "IPv4"));
+        assert(!strcmp(f[0], fam));
         assert(!strcmp(f[1], out ? ue : pc) && !strcmp(f[2], out ? pc : ue));
         snprintf(want, sizeof(want), "0x%08x", (unsigned)spis[k]);
         assert(!strcmp(f[3], want));
@@ -7527,7 +7692,10 @@ int main(int argc, char **argv)
     RUN(test_required_plain_inbound_message_dropped_in_offered);
     RUN(test_esp_dl_decapsulated_to_engine);
     RUN(test_esp_fragmented_invite);
+#ifndef PEER_V6
     RUN(test_esp_fragmented_uplink);
+#endif
+    RUN(test_esp_fragmented_call);
     RUN(test_plain_fragmented_sip);
     RUN(test_disabled_esp_dropped_counted);
     RUN(test_disabled_never_creates_ipsec_object);

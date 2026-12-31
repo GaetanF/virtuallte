@@ -191,7 +191,7 @@ struct sip_peer {
     struct peer_sent sent[PEER_SENT];
     int sent_next;
     /* What ACCEPT gives on a REGISTER's 200. */
-    char service_route[256];
+    char service_route[1024];
     char pau[256];
     /* The binding the last accepted REGISTER stored. */
     bool bound;
@@ -817,7 +817,7 @@ PEER_FN int peer_tx(const uint8_t *packet, size_t len, void *ud)
     in.esp_set = -1;
     pthread_mutex_lock(&p->lock);
     esp_mode = p->esp != NULL;
-    if (esp_mode && len >= 20 && (packet[0] >> 4) == 4 && packet[9] == 50) {
+    if (esp_mode && len >= 40 && packet[(packet[0] >> 4) == 6 ? 6 : 9] == 50) {
         static _Thread_local uint8_t inner[PEER_MAX_MSG + 64];
         size_t n;
         int rc;

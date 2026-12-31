@@ -80,8 +80,9 @@ TESTS += ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_fl
 IMS_V6_TESTS := ims_sip_flow_v6_test ims_call_flow_v6_test ims_call_end_v6_test ims_sip_recovery_v6_test
 # And with the first P-CSCF on IPv6, the others on IPv4.
 IMS_DUAL_TESTS := ims_call_end_dual_test ims_sip_recovery_dual_test
+IPSEC_FAMILY_TESTS := ims_service_ipsec_v6_test ims_service_ipsec_dual_test
 TESTS += $(IMS_V6_TESTS) $(IMS_DUAL_TESTS) ims_dual_stack_test
-TESTS += esp_test_peer_test ims_service_ipsec_test ims_ipsec_enable_test
+TESTS += esp_test_peer_test ims_service_ipsec_test $(IPSEC_FAMILY_TESTS) ims_ipsec_enable_test
 TESTS += ipv4_frag_test ipv6_frag_test ue_up_frag_test
 TESTS += ue_ip_addr_test ue_slaac_test ue_up_ipv6_test
 
@@ -157,7 +158,7 @@ endif
 # PJSIP at both compile and link time.
 PJSIP_TESTS := ims_shutdown_test ims_clock_step_test ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_flow_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_call_end_test ims_media_test ims_aka_conformance_test \
 	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test usim_state_bridge_test \
-	       esp_test_peer_test ims_service_ipsec_test ims_ipsec_enable_test $(IMS_V6_TESTS) $(IMS_DUAL_TESTS) ims_dual_stack_test
+	       esp_test_peer_test ims_service_ipsec_test $(IPSEC_FAMILY_TESTS) ims_ipsec_enable_test $(IMS_V6_TESTS) $(IMS_DUAL_TESTS) ims_dual_stack_test
 
 UNAME_S := $(shell uname -s)
 
@@ -731,8 +732,13 @@ tests/ims_sip_tools_test: tests/ims_sip_tools_test.c tests/sip_test_peer.h $(IMS
 
 # The service with ipsec = required and the IPsec test seams
 # (IMS_IPSEC_TESTING), which only this test build carries.
-tests/ims_service_ipsec_test: tests/ims_service_ipsec_test.c tests/ue_up_rig.h tests/loopback_gnb.h $(UE_UP_SRC) tests/esp_test_peer.h tests/sip_test_peer.h tests/ims_usim_fake.h tests/aka_test_vectors.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
+IMS_SERVICE_IPSEC_DEPS = tests/ims_service_ipsec_test.c tests/ue_up_rig.h tests/nd_test_peer.h tests/loopback_gnb.h $(UE_UP_SRC) tests/esp_test_peer.h tests/sip_test_peer.h tests/ims_usim_fake.h tests/aka_test_vectors.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c
+tests/ims_service_ipsec_test: $(IMS_SERVICE_IPSEC_DEPS)
 	$(CC) $(CPPFLAGS) -DIMS_IPSEC_TESTING $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+tests/ims_service_ipsec_v6_test: $(IMS_SERVICE_IPSEC_DEPS) tests/sip_peer_v6.h
+	$(CC) $(CPPFLAGS) -DIMS_IPSEC_TESTING -DPEER_V6 $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+tests/ims_service_ipsec_dual_test: $(IMS_SERVICE_IPSEC_DEPS) tests/sip_peer_v6.h
+	$(CC) $(CPPFLAGS) -DIMS_IPSEC_TESTING -DPEER_V6 -DPEER_DUAL $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
 
 # ipsec = required in a production build of the service (no IPsec test
 # seam, checked by tests/no_ipsec_seam_in_production_test.sh) on the real

@@ -2584,26 +2584,32 @@ void ims_service_set_pdu_active(struct ims_service *svc,
     ims_service_set_pdu(svc, &f);
 }
 
-/* A queued datagram is ESP (IPv4 protocol 50) or SIP: nothing else is
- * queued (ims_service_receive_ip). */
+/* The protocol an IP packet's header gives, before any check of the packet;
+ * -1 when it has none. */
+static int ip_proto(const uint8_t *packet, size_t len)
+{
+    if (len >= 20 && (packet[0] >> 4) == 4)
+        return packet[9];
+    if (len >= 40 && (packet[0] >> 4) == 6)
+        return packet[6];
+    return -1;
+}
+
+/* A queued datagram is ESP or SIP: nothing else is queued
+ * (ims_service_receive_ip). */
 static bool ip_item_is_esp(const struct ims_ip_item *it)
 {
-    return it->packet_len >= 20 && (it->packet[0] >> 4) == 4 &&
-           it->packet[9] == IMS_IP_PROTO_ESP;
+    return ip_proto(it->packet, it->packet_len) == IMS_IP_PROTO_ESP;
 }
 
 /* Why the IMS cannot use this P-CSCF on the session, NULL when it can. */
-static const char *pcscf_unusable(const struct ims_service *svc,
-                                  const struct ue_ip_pair *ip,
+static const char *pcscf_unusable(const struct ue_ip_pair *ip,
                                   const struct ue_ip_addr *pcscf)
 {
-    if (!ue_ip_is_set(ue_ip_of(ip, pcscf->family)))
-        return pcscf->family == 6 ? "the session has no IPv6 address"
-                                  : "the session has no IPv4 address";
-    /* Never reached in plaintext instead. */
-    if (pcscf->family == 6 && svc->ips.required)
-        return "IPsec is not available over IPv6";
-    return NULL;
+    if (ue_ip_is_set(ue_ip_of(ip, pcscf->family)))
+        return NULL;
+    return pcscf->family == 6 ? "the session has no IPv6 address"
+                              : "the session has no IPv4 address";
 }
 
 void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
@@ -2621,7 +2627,7 @@ void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
     if (active) {
         next.ip = f->ip;
         for (unsigned i = 0; i < f->n_pcscf && i < IMS_PCSCF_MAX; i++)
-            if (!pcscf_unusable(svc, &f->ip, &f->pcscf[i]))
+            if (!pcscf_unusable(&f->ip, &f->pcscf[i]))
                 next.pcscf[next.n_pcscf++] = f->pcscf[i];
     }
 
@@ -2659,7 +2665,7 @@ void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
     LOG_INF(IMS, "IMS PDU state active=%s P-CSCF %u (generation %u)",
             active ? "yes" : "no", next.n_pcscf, (unsigned)next.pcscf_gen);
     for (unsigned i = 0; active && i < f->n_pcscf && i < IMS_PCSCF_MAX; i++) {
-        const char *why = pcscf_unusable(svc, &f->ip, &f->pcscf[i]);
+        const char *why = pcscf_unusable(&f->ip, &f->pcscf[i]);
         char t[UE_IP_STRLEN];
 
         if (why)
@@ -2915,7 +2921,7 @@ int ims_service_poll_sms_result(struct ims_service *svc, uint32_t reference,
 }
 
 /* Warn about a datagram the receive path cannot carry: larger than
- * IMS_IP_PACKET_MAX, or an IPv4 fragment (the user plane reassembles them
+ * IMS_IP_PACKET_MAX, or a fragment (the user plane reassembles them
  * first). Size and IP header fields only, never payload. One line per second at most; the packets
  * dropped in between are counted in the next line. */
 static void ims_rx_drop_warn(struct ims_service *svc, const uint8_t *packet,
@@ -2933,6 +2939,8 @@ static void ims_rx_drop_warn(struct ims_service *svc, const uint8_t *packet,
                  (packet[6] & 0x40) ? "DF, " : "",
                  (unsigned)((((packet[6] & 0x1f) << 8) | packet[7]) * 8),
                  (unsigned)packet[9]);
+    else if ((packet[0] >> 4) == 6 && packet_len >= 40)
+        snprintf(detail, sizeof(detail), ", next header %u", (unsigned)packet[6]);
     pthread_mutex_lock(&svc->lock);
     if (svc->rx_drop_log_ms != 0 && now - svc->rx_drop_log_ms < IMS_RX_DROP_LOG_MS) {
         svc->rx_drop_suppressed++;
@@ -2956,6 +2964,7 @@ int ims_service_receive_ip(struct ims_service *svc, int psi,
                            const uint8_t *packet, size_t packet_len)
 {
     struct ims_udp_packet udp;
+    int proto;
 
     (void)psi;
     if (!svc || !packet || packet_len == 0 || !svc->enabled)
@@ -2964,33 +2973,35 @@ int ims_service_receive_ip(struct ims_service *svc, int psi,
         ims_rx_drop_warn(svc, packet, packet_len, "oversize");
         return -1;
     }
+    proto = ip_proto(packet, packet_len);
     /* The user plane reassembles (ue_up), so a fragment is not expected
      * here; one of a UDP datagram is not a SIP message (one of an ESP
      * packet is refused by its parse below). */
-    if (packet_len >= 20 && (packet[0] >> 4) == 4 && packet[9] == 17 &&
-        ((packet[6] & 0x3f) | packet[7]) != 0) {
+    if ((packet[0] >> 4) == 6 ? proto == IMS_IP_PROTO_FRAGMENT
+                              : proto == 17 && ((packet[6] & 0x3f) | packet[7]) != 0) {
         ims_rx_drop_warn(svc, packet, packet_len, "fragmented");
         return -1;
     }
-    if (packet_len >= 20 && (packet[0] >> 4) == 4 && packet[9] == IMS_IP_PROTO_ESP) {
-        /* ESP for the IMS address (the SA sets are the worker's): queued
-         * whole, opened there. */
+    if (proto == IMS_IP_PROTO_ESP) {
+        /* ESP for the IMS address of its family (the SA sets are the
+         * worker's): queued whole, opened there. */
         const uint8_t *pl;
+        struct ue_ip_addr dst;
         size_t pl_len;
-        uint8_t proto;
+        uint8_t p;
         bool ours;
 
-        if (ims_ip_parse_ipv4(packet, packet_len, &proto, &pl, &pl_len) != 0)
+        if (ims_ip_parse(packet, packet_len, &p, &pl, &pl_len) != 0)
             return -1;
+        dst = (packet[0] >> 4) == 6 ? ue_ip_v6(packet + 24) : ue_ip_v4(packet + 16);
         pthread_mutex_lock(&svc->lock);
-        ours = svc->pdu.active && ue_ip_is_set(&svc->pdu.ip.v4) &&
-               !memcmp(packet + 16, svc->pdu.ip.v4.b, 4);
+        ours = svc->pdu.active && ue_ip_eq(ue_ip_of(&svc->pdu.ip, dst.family), &dst);
         pthread_mutex_unlock(&svc->lock);
         if (!ours)
             return -1;
     } else {
         /* Only SIP is queued for the worker here; anything else on the IMS
-         * PDU is not ours (ESP over IPv6, an IPv6 fragment included). */
+         * PDU is not ours. */
         if (ims_ip_parse_udp(packet, packet_len, &udp) != 0)
             return -1;
         if (ims_call_is_media_port(udp.dst_port))

@@ -209,6 +209,29 @@ V6_FN int v6_build_udp(uint8_t *out, size_t cap, const uint8_t src[4],
     return rc < 0 ? rc : (int)n;
 }
 
+/* As ims_ip_build_ipv4(), one header before `payload`: a packet not UDP. */
+V6_FN int v6_build_ip(uint8_t proto, const uint8_t src[4], const uint8_t dst[4],
+                      const uint8_t *payload, size_t len, uint8_t *out, size_t cap,
+                      size_t *n)
+{
+    struct ue_ip_addr s = v6_pcscf(src), d = v6_of(dst);
+
+    if (s.family == 4)
+        return ims_ip_build_ipv4(proto, src, dst, payload, len, out, cap, n);
+    assert(len + 40 <= cap);
+    memset(out, 0, 8);
+    out[0] = 0x60;
+    out[4] = (uint8_t)(len >> 8);
+    out[5] = (uint8_t)len;
+    out[6] = proto;
+    out[7] = 64;
+    memcpy(out + 8, s.b, 16);
+    memcpy(out + 24, d.b, 16);
+    memcpy(out + 40, payload, len);
+    *n = len + 40;
+    return 0;
+}
+
 V6_FN int v6_parse_udp(const uint8_t *pkt, size_t len, struct ims_udp_packet *u)
 {
     static _Thread_local char text[V6_BUF];
@@ -275,6 +298,7 @@ V6_FN void v6_reg_info(struct ims_service *svc, struct ims_service_reg_info *i)
     i->pcscf_used = v6_down(i->pcscf_used);
 }
 
+#define ims_ip_build_ipv4(...) v6_build_ip(__VA_ARGS__)
 #define ims_ip_build_udp_ipv4(...) v6_build_udp(__VA_ARGS__)
 #define ims_ip_parse_udp_ipv4(...) v6_parse_udp(__VA_ARGS__)
 #define ims_service_set_pdu(...) v6_set_pdu(__VA_ARGS__)

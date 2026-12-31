@@ -8,6 +8,7 @@
 
 /* IP protocol numbers (IANA). */
 #define IMS_IP_PROTO_UDP 17
+#define IMS_IP_PROTO_FRAGMENT 44
 #define IMS_IP_PROTO_ESP 50
 
 struct ims_udp_packet {

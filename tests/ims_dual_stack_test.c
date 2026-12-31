@@ -4,8 +4,9 @@
  *    local address being the session's of the P-CSCF's family;
  *  - one of a family the session has no address of is left out, until it has;
  *  - the address that is not in use may come, change or go: nothing moves;
- *  - with ipsec = required an IPv6 P-CSCF is left out, never used in plaintext;
- *  - what is not a whole UDP datagram over IPv6 is not taken.
+ *  - with ipsec = required too (ims_service_ipsec_test runs on both families);
+ *  - what is neither a whole UDP datagram nor ESP for the session's address is
+ *    not taken.
  */
 
 #include "sip_test_peer.h"
@@ -234,28 +235,29 @@ static void test_cycle_without_the_unusable(void)
     printf("test_cycle_without_the_unusable: ok\n");
 }
 
-/* Never in plaintext: nothing for the IPv6 P-CSCF, alone or not. */
-static void test_ipsec_required_leaves_ipv6_out(void)
+/* The IPv6 P-CSCF keeps its place, and is not registered with unprotected. */
+static void test_ipsec_required_uses_ipv6(void)
 {
     static struct sip_peer peer;
-    const uint8_t *const a[] = { k_pa }, *const ab[] = { k_pa, k_pb };
+    const uint8_t *const ab[] = { k_pa, k_pb };
     struct ims_service *svc = start(&peer, UE_IMS_IPSEC_REQUIRED);
 
-    push(svc, V6, k_ue, a, 1);
-    nap(500);
     push(svc, BOTH, k_ue, ab, 2);
-    for (int k = 0; k < 200 && peer_count_to(&peer, "REGISTER", k_pb) == 0; k++)
+    for (int k = 0; k < 200 && peer_count_to(&peer, "REGISTER", k_pa) == 0; k++)
         nap(10);
-    assert(peer_count_to(&peer, "REGISTER", k_pb) > 0);
-    assert(peer_count_to(&peer, "REGISTER", k_pa) == 0);
+    assert(peer_count_to(&peer, "REGISTER", k_pa) > 0);
+    assert(peer_count_to(&peer, "REGISTER", k_pb) == 0);
+    /* The peer's 200 without security associations is not a registration. */
+    nap(200);
+    assert(!ims_service_registered(svc));
     finish(svc);
-    printf("test_ipsec_required_leaves_ipv6_out: ok\n");
+    printf("test_ipsec_required_uses_ipv6: ok\n");
 }
 
 static void test_ipv6_packets_not_taken(void)
 {
     static struct sip_peer peer;
-    static const uint8_t next[] = { 0, 43, 44, 50, 51, 58, 60 };
+    static const uint8_t next[] = { 0, 43, 44, 51, 58, 60 };
     const uint8_t *const a[] = { k_pa };
     struct ims_service *svc = start(&peer, UE_IMS_IPSEC_DISABLED);
     struct ue_ip_addr s = v6_of(k_pa), d = v6_of(k_ue);
@@ -270,6 +272,13 @@ static void test_ipv6_packets_not_taken(void)
         p[6] = next[i];
         assert(ims_service_receive_ip(svc, 2, p, n) == -1);
     }
+    /* ESP is queued for the session's address, whole, and only so. */
+    p[6] = 50;
+    assert(ims_service_receive_ip(svc, 2, p, n) == 0);
+    assert(ims_service_receive_ip(svc, 2, p, n - 1) == -1);
+    p[39] ^= 1;
+    assert(ims_service_receive_ip(svc, 2, p, n) == -1);
+    p[39] ^= 1;
     p[6] = 17;
     p[n - 1] ^= 1;                  /* the checksum no longer matches */
     assert(ims_service_receive_ip(svc, 2, p, n) == -1);
@@ -286,7 +295,7 @@ int main(void)
     test_used_address_changes();
     test_waits_for_the_prefix();
     test_cycle_without_the_unusable();
-    test_ipsec_required_leaves_ipv6_out();
+    test_ipsec_required_uses_ipv6();
     test_ipv6_packets_not_taken();
     printf("ims_dual_stack_test: OK\n");
     return 0;

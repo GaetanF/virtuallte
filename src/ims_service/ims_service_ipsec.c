@@ -41,8 +41,8 @@
 #include "ims_service_internal.h"
 #include "ims_sip_engine.h"
 
-/* An ESP packet carries a SIP datagram plus at most this much (IPv4 and
- * ESP headers, IV, padding, trailer, ICV). */
+/* An ESP packet carries a SIP datagram plus at most this much (IP and ESP
+ * headers, IV, padding, trailer, ICV). */
 #define ESP_OVERHEAD_MAX 128u
 
 /* ------------------------------------------------------------------------ */
