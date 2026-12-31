@@ -1219,6 +1219,18 @@ static void test_subscribe_snapshot_then_events(void)
     ctl_cmd_sms_stored(3);
     assert(count_events(0) == 3);
     EXPECT_EQ(nth_event(0, 2), "{\"event\":\"sms\",\"seq\":3,\"data\":{\"index\":3}}");
+
+    /* The session's IPv6 address, when its prefix is known. */
+    m.snap.ip.pdu_type = 3;
+    m.snap.ip.has_ipv6 = true;
+    memcpy(m.snap.ip.ipv6_addr, (uint8_t[16]){0x20, 1, 0x0d, 0xb8, [15] = 2}, 16);
+    memcpy(m.snap.ip.ipv6_gw, (uint8_t[16]){0xfe, 0x80, [15] = 1}, 16);
+    memcpy(m.snap.ip.dns6, (uint8_t[16]){0x20, 1, 0x0d, 0xb8, [15] = 0x53}, 16);
+    m.state_gen++;
+    ctl_cmd_tick();
+    EXPECT_HAS(nth_event(0, 3), "\"dnn\":\"internet\",\"type\":\"ipv4v6\",\"ipv4\":");
+    EXPECT_HAS(nth_event(0, 3), "\"ipv6\":\"2001:db8::2\",\"ipv6_prefix_len\":64,"
+               "\"gateway6\":\"fe80::1\",\"dns6\":[\"2001:db8::53\"],\"mtu\":1400");
 }
 
 /* The USIM state: `usim_state` in the sim section of status, and a "usim"

@@ -87,7 +87,7 @@ A field is absent when it does not apply.
 | `sim` | `ready`, `imsi`, `iccid`, `usim_state` |
 | `radio` | `on` |
 | `registration` | `state` (`not_searching`, `searching`, `registered`, `roaming`, `denied`), `mm_state`, `plmn`, `operator`, `guti`, `reject_cause` |
-| `data` | `state` (`inactive`, `activating`, `active`, `deactivating`), `dnn`, `ipv4`, `gateway`, `dns`, `mtu`, `attempt`, `reject_cause`, `host_bound` |
+| `data` | `state` (`inactive`, `activating`, `active`, `deactivating`), `dnn`, `type` (`ipv4`, `ipv6`, `ipv4v6`), `ipv4`, `gateway`, `dns`, `ipv6`, `ipv6_prefix_len`, `gateway6`, `dns6`, `mtu`, `attempt`, `reject_cause`, `host_bound` |
 | `ims` | `enabled`, `pdu_active`, `registered` |
 | `voice` | `enabled`, `calls` (`id`, `state`, `direction`, `number`, `end_cause`, `end_reason`) |
 | `sms` | `enabled`, `sca`, `used`, `capacity` |

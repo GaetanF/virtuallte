@@ -760,6 +760,10 @@ static void write_status(struct jw *w, unsigned mask)
         jw_kstr(w, "state", data_name(v->data_state));
         jw_kfield_opt(w, "dnn", v->data_apn);
         if (md.have_snap) {
+            static const char *const types[] = { NULL, "ipv4", "ipv6", "ipv4v6" };
+
+            if (s->ip.pdu_type >= 1 && s->ip.pdu_type <= 3)
+                jw_kstr(w, "type", types[s->ip.pdu_type]);
             if (ip_set(s->ip.ipv4_addr))
                 jw_ip(w, "ipv4", s->ip.ipv4_addr);
             if (ip_set(s->ip.ipv4_gw))
@@ -771,6 +775,20 @@ static void write_status(struct jw *w, unsigned mask)
                 if (ip_set(s->ip.dns2))
                     jw_ip(w, NULL, s->ip.dns2);
                 jw_arr_end(w);
+            }
+            if (s->ip.has_ipv6) {
+                struct ue_ip_addr a = ue_ip_v6(s->ip.ipv6_addr);
+                struct ue_ip_addr gw = ue_ip_v6(s->ip.ipv6_gw);
+                struct ue_ip_addr dns = ue_ip_v6(s->ip.dns6);
+
+                jw_addr(w, "ipv6", &a);
+                jw_kuint(w, "ipv6_prefix_len", 64);
+                jw_addr(w, "gateway6", &gw);
+                if (memcmp(s->ip.dns6, (uint8_t[16]){0}, 16)) {
+                    jw_arr(w, "dns6");
+                    jw_addr(w, NULL, &dns);
+                    jw_arr_end(w);
+                }
             }
             if (s->ip.mtu)
                 jw_kuint(w, "mtu", s->ip.mtu);
