@@ -134,9 +134,9 @@ static bool options_ok(const uint8_t *o, size_t len)
     return true;
 }
 
-/* m: a Router Advertisement checked as a message, n bytes. */
-static void on_advert(struct ue_slaac *s, const uint8_t *m, size_t n,
-                      uint64_t now_ms, bool *changed)
+/* m: a Router Advertisement of src checked as a message, n bytes. */
+static void on_advert(struct ue_slaac *s, const uint8_t src[16],
+                      const uint8_t *m, size_t n, uint64_t now_ms, bool *changed)
 {
     const uint8_t *best = NULL;
     uint32_t mtu = 0;
@@ -174,8 +174,10 @@ static void on_advert(struct ue_slaac *s, const uint8_t *m, size_t n,
 
         memcpy(addr, best + 16, 8);
         memcpy(addr + 8, s->lla + 8, 8);
-        *changed |= !s->has_addr || memcmp(addr, s->addr, 16) != 0;
+        *changed |= !s->has_addr || memcmp(addr, s->addr, 16) != 0 ||
+                    memcmp(src, s->router, 16) != 0;
         memcpy(s->addr, addr, 16);
+        memcpy(s->router, src, 16);
         s->has_addr = true;
         s->valid_until_ms = until(valid, now_ms);
         /* Asked again when it stops being preferred, the address still
@@ -231,7 +233,7 @@ bool ue_slaac_input(struct ue_slaac *s, const uint8_t *pkt, size_t len,
     if (m[0] == ND_RA) {
         if (n >= 16 && is_link_local(src) && options_ok(m + 16, n - 16) &&
             (!memcmp(dst, k_all_nodes, 16) || !memcmp(dst, s->lla, 16)))
-            on_advert(s, m, n, now_ms, changed);
+            on_advert(s, pkt + 8, m, n, now_ms, changed);
     } else if (m[0] == ND_NS && out && out_len) {
         if (n >= 24 && options_ok(m + 24, n - 24))
             *out_len = on_solicit(s, src, m, out);

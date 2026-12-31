@@ -33,6 +33,7 @@ struct ue_slaac {
 
     bool has_addr;
     uint8_t addr[16];           /* the prefix and the interface identifier */
+    uint8_t router[16];         /* link-local, who advertised it */
     uint64_t valid_until_ms;    /* UINT64_MAX: for ever */
 
     /* From the last advertisement: 0, all zero: not given. */
@@ -57,7 +58,8 @@ uint64_t ue_slaac_deadline(const struct ue_slaac *s, bool can_send);
  * A packet received on the session. True when it is a Neighbor Discovery
  * message (valid or not): nothing for the layers above. *out_len: the length
  * of the Neighbor Advertisement put in out, 0 for none (out NULL: none is
- * built). *changed is set when the address, the MTU or the DNS server moved,
+ * built). *changed is set when the address, the router, the MTU or the DNS server
+ * moved,
  * else left as it is.
  */
 bool ue_slaac_input(struct ue_slaac *s, const uint8_t *pkt, size_t len,

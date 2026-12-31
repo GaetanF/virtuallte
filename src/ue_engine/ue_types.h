@@ -179,8 +179,9 @@ struct ue_engine_runtime_ip {
                                  * 3 IPv4v6; 0 before its Accept */
     uint8_t ipv6_iid[8];        /* the interface identifier it gave */
     bool has_ipv6;              /* a prefix was advertised: ipv6_addr, a /64,
-                                 * and ipv6_mtu are set */
+                                 * ipv6_gw and ipv6_mtu are set */
     uint8_t ipv6_addr[16];
+    uint8_t ipv6_gw[16];        /* the router's link-local address */
     uint32_t ipv6_mtu;
     uint8_t dns6[16];           /* all zero: none */
     bool dns6_nas;              /* given in NAS: the advertised one is not

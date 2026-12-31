@@ -310,6 +310,55 @@ static void test_ip_configuration_indication_fields(void)
     assert(!mbim_indications_emit_ip_configuration(reject_enqueue, &c, 5, &st));
 }
 
+/* IPv6 alone and beside IPv4 (MBIM 1.0 10.5.21): each family its flags, its
+ * elements and its MTU; nothing of a family the session does not have. */
+static void test_ip_configuration_ipv6(void)
+{
+    static const uint8_t addr[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0x45, 0, 1, [15] = 2 };
+    static const uint8_t gw[16] = { 0xfe, 0x80, [15] = 1 };
+    static const uint8_t dns[16] = { 0x20, 0x01, 0x48, 0x60, [15] = 0x88 };
+
+    for (uint8_t type = 2; type <= 3; type++) {
+        const uint32_t v4 = type == 3 ? 16 : 0;
+        struct modem_state st;
+        struct capture c = {0};
+        const uint8_t *p;
+
+        memset(&st, 0, sizeof(st));
+        st.ip.pdu_type = type;
+        st.ip.mtu = 1500;
+        memcpy(st.ip.ipv4_addr, (uint8_t[]){ 10, 45, 0, 7 }, 4);
+        /* The prefix is not known yet: no IPv6. */
+        assert(mbim_indications_emit_ip_configuration(capture_enqueue, &c, 5, &st));
+        p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_IP_CONFIGURATION, 60 + v4);
+        assert(le32(p + 8) == 0 && le32(p + 20) == 0 && le32(p + 56) == 0);
+
+        st.ip.has_ipv6 = true;
+        st.ip.ipv6_mtu = 1400;
+        memcpy(st.ip.ipv6_addr, addr, 16);
+        memcpy(st.ip.ipv6_gw, gw, 16);
+        memcpy(st.ip.ipv6_dns, dns, 16);
+        c.count = 0;
+        assert(mbim_indications_emit_ip_configuration(capture_enqueue, &c, 5, &st));
+        p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_IP_CONFIGURATION,
+                              60 + v4 + 52);
+        assert(le32(p + 4) == (type == 3 ? 0x0b : 0) && le32(p + 8) == 0x0f);
+        assert(le32(p + 12) == (type == 3) && le32(p + 52) == (type == 3 ? 1500 : 0));
+        assert(le32(p + 20) == 1 && le32(p + 24) == 60 + v4);
+        assert(le32(p + 60 + v4) == 64 && !memcmp(p + 64 + v4, addr, 16));
+        assert(le32(p + 32) == 80 + v4 && !memcmp(p + 80 + v4, gw, 16));
+        assert(le32(p + 44) == 1 && le32(p + 48) == 96 + v4);
+        assert(!memcmp(p + 96 + v4, dns, 16) && le32(p + 56) == 1400);
+
+        memset(st.ip.ipv6_dns, 0, 16);
+        c.count = 0;
+        assert(mbim_indications_emit_ip_configuration(capture_enqueue, &c, 5, &st));
+        p = assert_indication(&c, UUID_BASIC_CONNECT, MBIM_CID_IP_CONFIGURATION,
+                              60 + v4 + 36);
+        assert(le32(p + 8) == 0x0b && le32(p + 44) == 0 && le32(p + 48) == 0);
+    }
+}
+
 static void test_radio_state(void)
 {
     struct capture c = {0};
@@ -394,6 +443,7 @@ int main(void)
     test_register_state_searching_carries_the_last_cause();
     test_connect_deactivated_indication_fields();
     test_ip_configuration_indication_fields();
+    test_ip_configuration_ipv6();
     test_radio_state();
     test_subscriber_ready_status();
     test_enqueue_failure_allows_retry();

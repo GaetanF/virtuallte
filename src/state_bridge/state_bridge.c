@@ -1693,10 +1693,12 @@ static void bridge_publish_baseline(struct state_bridge *b,
 static bool bridge_host_session_up(const struct state_bridge *b,
                                    const struct ue_engine_snapshot *s)
 {
+    bool told = b->pub.connect_active && s->host_session_gen == b->pub.session_gen;
+
     if (s->sm_state != UE_SM_ACTIVE || !s->host_up_available)
         return false;
-    return s->host_desired ||
-           (b->pub.connect_active && s->host_session_gen == b->pub.session_gen);
+    /* IPv6 only: no address to use before the prefix. */
+    return told || (s->host_desired && (s->ip.pdu_type != 2 || s->ip.has_ipv6));
 }
 
 static void bridge_queue_indications(struct state_bridge *b,
@@ -1872,19 +1874,16 @@ int state_bridge_poll(void)
     snprintf(g_modem_state.oper.name, sizeof(g_modem_state.oper.name), "%s", snap->operator_name);
     snprintf(g_modem_state.apn, sizeof(g_modem_state.apn), "%s", snap->active_dnn);
 
-    g_modem_state.ip.ipv4_addr[0] = snap->ip.ipv4_addr[0];
-    g_modem_state.ip.ipv4_addr[1] = snap->ip.ipv4_addr[1];
-    g_modem_state.ip.ipv4_addr[2] = snap->ip.ipv4_addr[2];
-    g_modem_state.ip.ipv4_addr[3] = snap->ip.ipv4_addr[3];
-    g_modem_state.ip.ipv4_gw[0] = snap->ip.ipv4_gw[0];
-    g_modem_state.ip.ipv4_gw[1] = snap->ip.ipv4_gw[1];
-    g_modem_state.ip.ipv4_gw[2] = snap->ip.ipv4_gw[2];
-    g_modem_state.ip.ipv4_gw[3] = snap->ip.ipv4_gw[3];
-    g_modem_state.ip.ipv4_dns1[0] = snap->ip.dns1[0];
-    g_modem_state.ip.ipv4_dns1[1] = snap->ip.dns1[1];
-    g_modem_state.ip.ipv4_dns1[2] = snap->ip.dns1[2];
-    g_modem_state.ip.ipv4_dns1[3] = snap->ip.dns1[3];
+    memcpy(g_modem_state.ip.ipv4_addr, snap->ip.ipv4_addr, 4);
+    memcpy(g_modem_state.ip.ipv4_gw, snap->ip.ipv4_gw, 4);
+    memcpy(g_modem_state.ip.ipv4_dns1, snap->ip.dns1, 4);
     g_modem_state.ip.mtu = snap->ip.mtu;
+    g_modem_state.ip.pdu_type = snap->ip.pdu_type;
+    g_modem_state.ip.has_ipv6 = snap->ip.has_ipv6;
+    memcpy(g_modem_state.ip.ipv6_addr, snap->ip.ipv6_addr, 16);
+    memcpy(g_modem_state.ip.ipv6_gw, snap->ip.ipv6_gw, 16);
+    memcpy(g_modem_state.ip.ipv6_dns, snap->ip.dns6, 16);
+    g_modem_state.ip.ipv6_mtu = snap->ip.ipv6_mtu;
 
     LOG_TRC(SBRG, "poll mm=%d sm=%d radio=%s registered=%s packet=%s",
             snap->mm_state, snap->sm_state,
@@ -1913,7 +1912,8 @@ int state_bridge_poll(void)
         memcmp(g_default_bridge->prev.ip.ipv4_gw, snap->ip.ipv4_gw, 4) ||
         memcmp(g_default_bridge->prev.ip.dns1, snap->ip.dns1, 4) ||
         memcmp(g_default_bridge->prev.ip.dns2, snap->ip.dns2, 4) ||
-        g_default_bridge->prev.ip.mtu != snap->ip.mtu)
+        g_default_bridge->prev.ip.mtu != snap->ip.mtu ||
+        g_default_bridge->prev.host_ip_gen != snap->host_ip_gen)
         atomic_fetch_add_explicit(&g_default_bridge->generation, 1,
                                   memory_order_relaxed);
 

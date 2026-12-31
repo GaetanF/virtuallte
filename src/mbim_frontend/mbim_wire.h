@@ -51,6 +51,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../modem_state/modem_state.h"
+
 #include "../common/log.h"
 
 /* ========================================================================== */
@@ -561,17 +563,17 @@ bool mbim_wire_build_register_state(uint8_t *buf, uint32_t cap,
 
 /*
  * MBIM_IP_CONFIGURATION_INFO (errata Table 10-105), the same bytes for the
- * query response and the unsolicited event: the session, the IPv4 address
- * with its prefix at offset 60, the 4-byte gateway at 68 and one DNS server
- * at 72 (all the elements the function obtained, and the full list of them),
- * the MTU, no IPv6. 76 bytes; false, with *len 0, if cap is smaller.
+ * query response and the unsolicited event: 60 bytes, then for each family
+ * the session has its address with the prefix length, its gateway and its DNS
+ * server. IPv4 comes first and takes 16 bytes, the DNS server's place kept
+ * when there is none; IPv6, once its prefix is known, 36 or 52. False, with
+ * *len 0, if cap is smaller.
  */
-#define MBIM_IP_CONFIGURATION_LEN 76
+#define MBIM_IP_CONFIGURATION_LEN 76        /* of an IPv4 session */
+#define MBIM_IP_CONFIGURATION_MAX 128
 bool mbim_wire_build_ip_configuration(uint8_t *buf, uint32_t cap,
                                       uint32_t session_id,
-                                      const uint8_t addr[4],
-                                      const uint8_t gw[4],
-                                      const uint8_t dns[4], uint32_t mtu,
+                                      const struct modem_ip_config *ip,
                                       uint32_t *len);
 
 /* One-line JSON of the SUBSCRIBER_READY_STATUS logical model. */

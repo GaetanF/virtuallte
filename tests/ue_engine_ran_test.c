@@ -22262,6 +22262,7 @@ static void test_ipv6_session_address(void)
         assert(rig_pump(&r, 3000, host_has_ipv6));
         assert(!memcmp(ip->ipv6_addr, p1, 8) && ip->ipv6_addr[15] == 0x2a);
         assert(r.e.ctx.host_ip_gen == gen + 1 && ip->ipv6_mtu == ip->mtu);
+        assert(!memcmp(ip->ipv6_gw, nd_router_lla, 16));
         assert(!memcmp(ue_engine_snapshot(&r.e)->ip.ipv6_addr, ip->ipv6_addr, 16));
 
         /* A DNS server given by a Modification Command: a change too. */

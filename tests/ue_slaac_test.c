@@ -173,6 +173,7 @@ static void test_mtu_and_dns(void)
     o[8] = 25; o[9] = 3; nd_wr32(o + 12, 600); memcpy(o + 16, dns, 16);
     r.n += 32;
     assert(feed(&s, &r, 20) && s.mtu == 1400 && !memcmp(s.dns, dns, 16));
+    assert(!memcmp(s.router, nd_router_lla, 16));
     /* Below the IPv6 minimum: not a link MTU. */
     nd_wr32(o + 4, 1279);
     assert(feed(&s, &r, 30) && s.mtu == 0);

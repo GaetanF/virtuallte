@@ -27,6 +27,12 @@ struct modem_ip_config {
     uint8_t ipv4_gw[4];
     uint8_t ipv4_dns1[4];
     uint32_t mtu;
+    uint8_t pdu_type;           /* 1 IPv4, 2 IPv6, 3 IPv4v6; 0: no session yet */
+    bool has_ipv6;              /* the prefix is known; the rest is set */
+    uint8_t ipv6_addr[16];      /* in a /64 */
+    uint8_t ipv6_gw[16];        /* the router's link-local address */
+    uint8_t ipv6_dns[16];       /* all zero: none */
+    uint32_t ipv6_mtu;
 };
 
 /* DNN of the internal IMS PDU session (never offered to the MBIM host). */

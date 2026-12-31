@@ -357,14 +357,11 @@ bool mbim_indications_emit_ip_configuration(mbim_indications_enqueue_fn enqueue,
                                             void *user, uint32_t session_id,
                                             const struct modem_state *state)
 {
-    uint8_t payload[MBIM_IP_CONFIGURATION_LEN];
+    uint8_t payload[MBIM_IP_CONFIGURATION_MAX];
     uint32_t len;
 
     if (!mbim_wire_build_ip_configuration(payload, sizeof(payload), session_id,
-                                          state->ip.ipv4_addr,
-                                          state->ip.ipv4_gw,
-                                          state->ip.ipv4_dns1, state->ip.mtu,
-                                          &len) ||
+                                          &state->ip, &len) ||
         !queue_indication_uuid_cid(enqueue, user, UUID_BASIC_CONNECT,
                                    MBIM_CID_IP_CONFIGURATION, payload, len))
         return false;

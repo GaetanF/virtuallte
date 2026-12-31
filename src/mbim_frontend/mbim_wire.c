@@ -264,40 +264,59 @@ static uint32_t put_utf16le_slot(uint8_t *dst, const char *src, uint32_t slot_ca
 
 bool mbim_wire_build_ip_configuration(uint8_t *buf, uint32_t cap,
                                       uint32_t session_id,
-                                      const uint8_t addr[4],
-                                      const uint8_t gw[4],
-                                      const uint8_t dns[4], uint32_t mtu,
+                                      const struct modem_ip_config *ip,
                                       uint32_t *len)
 {
+    static const uint8_t none[16];
     struct mbim_basic_connect_ip_configuration *ic =
         (struct mbim_basic_connect_ip_configuration *)buf;
-    const uint32_t addr_off = (uint32_t)sizeof(*ic);                 /* 60 */
-    const uint32_t gw_off = addr_off + (uint32_t)sizeof(struct mbimipv4element);
-    const uint32_t dns_off = gw_off + 4;                             /* 72 */
-    const bool has_dns = dns[0] | dns[1] | dns[2] | dns[3];
-    struct mbimipv4element *el;
+    const bool v4 = ip->pdu_type != 2, v6 = ip->has_ipv6;
+    const bool dns4 = memcmp(ip->ipv4_dns1, none, 4) != 0;
+    const bool dns6 = memcmp(ip->ipv6_dns, none, 16) != 0;
+    uint32_t at = (uint32_t)sizeof(*ic);
 
-    if (cap < MBIM_IP_CONFIGURATION_LEN) {
-        *len = 0;
+    *len = 0;
+    if (cap < at + (v4 ? 16u : 0) + (v6 ? (dns6 ? 52u : 36u) : 0))
         return false;
-    }
-    memset(buf, 0, MBIM_IP_CONFIGURATION_LEN);
-    el = (struct mbimipv4element *)(buf + addr_off);
+    memset(buf, 0, at + (v4 ? 16u : 0));
     put_le32(&ic->sessionid, session_id);
-    /* A DNS server of 0.0.0.0 is no server: bit 2 clear, no element. */
-    put_le32(&ic->ipv4configurationavailable, has_dns ? 0x0f : 0x0b);
-    put_le32(&ic->ipv6configurationavailable, 0);
-    put_le32(&ic->ipv4addresscount, 1);
-    put_le32(&ic->ipv4address, addr_off);
-    put_le32(&ic->ipv4gateway, gw_off);
-    put_le32(&ic->ipv4dnsservercount, has_dns ? 1 : 0);
-    put_le32(&ic->ipv4dnsserver, has_dns ? dns_off : 0);
-    put_le32(&ic->ipv4mtu, mtu);
-    put_le32(&el->onlinkprefixlength, 24);
-    memcpy(el->ipv4address, addr, 4);
-    memcpy(buf + gw_off, gw, 4);
-    memcpy(buf + dns_off, dns, 4);
-    *len = MBIM_IP_CONFIGURATION_LEN;
+    if (v4) {
+        struct mbimipv4element *el = (struct mbimipv4element *)(buf + at);
+
+        /* A DNS server of 0.0.0.0 is no server: bit 2 clear, no element. */
+        put_le32(&ic->ipv4configurationavailable, dns4 ? 0x0f : 0x0b);
+        put_le32(&ic->ipv4addresscount, 1);
+        put_le32(&ic->ipv4address, at);
+        put_le32(&el->onlinkprefixlength, 24);
+        memcpy(el->ipv4address, ip->ipv4_addr, 4);
+        put_le32(&ic->ipv4gateway, at + 8);
+        memcpy(buf + at + 8, ip->ipv4_gw, 4);
+        put_le32(&ic->ipv4dnsservercount, dns4 ? 1 : 0);
+        put_le32(&ic->ipv4dnsserver, dns4 ? at + 12 : 0);
+        memcpy(buf + at + 12, ip->ipv4_dns1, 4);
+        put_le32(&ic->ipv4mtu, ip->mtu);
+        at += 16;
+    }
+    if (v6) {
+        struct mbimipv6element *el = (struct mbimipv6element *)(buf + at);
+
+        put_le32(&ic->ipv6configurationavailable, dns6 ? 0x0f : 0x0b);
+        put_le32(&ic->ipv6addresscount, 1);
+        put_le32(&ic->ipv6address, at);
+        put_le32(&el->onlinkprefixlength, 64);
+        memcpy(el->ipv6address, ip->ipv6_addr, 16);
+        put_le32(&ic->ipv6gateway, at + 20);
+        memcpy(buf + at + 20, ip->ipv6_gw, 16);
+        put_le32(&ic->ipv6mtu, ip->ipv6_mtu);
+        at += 36;
+        if (dns6) {
+            put_le32(&ic->ipv6dnsservercount, 1);
+            put_le32(&ic->ipv6dnsserver, at);
+            memcpy(buf + at, ip->ipv6_dns, 16);
+            at += 16;
+        }
+    }
+    *len = at;
     return true;
 }
 

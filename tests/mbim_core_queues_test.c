@@ -2767,6 +2767,39 @@ static void test_ip_configuration_held_while_the_path_is_down(void)
            "is back ok\n");
 }
 
+/* An IPv6 session is told Activated when its prefix gives it an address; one
+ * with IPv4 too at once, and its IPv6 address when it comes. A session told
+ * stays told without its prefix. */
+static void test_activated_with_a_usable_address(void)
+{
+    struct modem_state saved = g_modem_state;
+
+    for (uint8_t type = 2; type <= 3; type++) {
+        struct ue_engine_snapshot off = synth_conn(false, true, 1, 0);
+        struct ue_engine_snapshot s = synth_conn(true, true, 2, 0);
+
+        s.ip.pdu_type = type;
+        state_bridge_test_reset_indications(&off);
+        state_bridge_test_queue_indications(&s);
+        assert(state_bridge_next_indication_arg(NULL) ==
+               (type == 3 ? MBIM_BRIDGE_IND_CONNECT_ACTIVATED : MBIM_BRIDGE_IND_NONE));
+        s.ip.has_ipv6 = true;
+        s.host_ip_gen++;
+        state_bridge_test_queue_indications(&s);
+        assert(state_bridge_next_indication_arg(NULL) ==
+               (type == 3 ? MBIM_BRIDGE_IND_IP_CONFIGURATION
+                          : MBIM_BRIDGE_IND_CONNECT_ACTIVATED));
+        assert(state_bridge_next_indication_arg(NULL) == MBIM_BRIDGE_IND_NONE);
+        s.ip.has_ipv6 = false;
+        s.host_ip_gen++;
+        state_bridge_test_queue_indications(&s);
+        assert(state_bridge_next_indication_arg(NULL) == MBIM_BRIDGE_IND_IP_CONFIGURATION);
+        assert(state_bridge_next_indication_arg(NULL) == MBIM_BRIDGE_IND_NONE);
+    }
+    g_modem_state = saved;
+    printf("  Activated told with a usable address, IPv6 when it comes ok\n");
+}
+
 /* A session that is gone by the time the indication is drained (the poll
  * queued it, the data state has moved since) is not announced. */
 static void test_ip_configuration_needs_an_active_data_state(void)
@@ -4122,6 +4155,7 @@ int main(void)
     test_connect_activated_once_per_generation();
     test_ip_configuration_indication();
     test_ip_configuration_held_while_the_path_is_down();
+    test_activated_with_a_usable_address();
     test_ip_configuration_needs_an_active_data_state();
     test_zero_dns_is_not_announced();
     test_connect_one_final_response_every_order();

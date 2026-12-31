@@ -1652,8 +1652,7 @@ bool mbim_handlers_handle_command(const uint8_t *cmd,
 
         (void)mbim_wire_build_ip_configuration(
             &resp[48], MBIM_INFOBUF_CAP, state->connect_session_id,
-            state->ip.ipv4_addr, state->ip.ipv4_gw, state->ip.ipv4_dns1,
-            state->ip.mtu, &info_len);
+            &state->ip, &info_len);
         put_le32(&resp[4], 48 + info_len);
         put_le32(&resp[44], info_len);
         *resp_len = 48 + info_len;
