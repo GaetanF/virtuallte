@@ -64,7 +64,7 @@
  * usage: fake_core [-a ADDR] [-p PORT] [-q] [--cmd-fifo PATH]
  *                  [--ims-expires S] [--stats-file PATH] [--initial-seq N]
  *                  [--subscriber IMSI:K:OPC]... [--ims-ipsec | --ims-plain-200]
- *                  [--pdu-type ipv4|ipv6|ipv4v6]
+ *                  [--pdu-type ipv4|ipv6|ipv4v6] [--no-ra]
  *                                                (default 127.0.0.1:4997)
  * Prints one line per UE milestone (unless -q); runs until SIGINT/SIGTERM.
  * --ims-expires S is the IMS registration lifetime granted, 1..600000
@@ -89,7 +89,9 @@
  * it, the default: a 200 to every REGISTER, plaintext.
  * --pdu-type is the PDU session type the subscription allows (default ipv4).
  * With one family, a request for both gets that one, a request for the other
- * a reject #50 or #51; with ipv4v6 the UE gets what it asks for.
+ * a reject #50 or #51; with ipv4v6 the UE gets what it asks for. The IMS
+ * session's P-CSCFs then come IPv6 first. --no-ra leaves the router
+ * solicitations without answer: no session gets an IPv6 address.
  */
 #include "../../src/common/log.h"
 #include "../../src/ims_service/ims_ip.h"
@@ -208,6 +210,7 @@ static bool g_silence;
 static bool g_forget_reject9;
 static bool g_new_ip;
 static uint8_t g_pdu_type = 1;      /* --pdu-type: 1 IPv4, 2 IPv6, 3 both */
+static bool g_no_ra;                /* --no-ra */
 static struct {
     bool armed;
     uint8_t cause;
@@ -590,13 +593,13 @@ static void accept_pdu_session(struct ue *u, uint8_t psi, uint8_t pti, uint8_t t
         m[n++] = 0x7b; m[n++] = 0;
         m[n++] = (uint8_t)(1 + (type != 2 ? 7 : 0) + (type != 1 ? 19 : 0));
         m[n++] = 0x80;
-        if (type != 2) {
-            m[n++] = 0x00; m[n++] = 0x0c; m[n++] = 4;
-            memcpy(m + n, pcscf_ip, 4); n += 4;
-        }
         if (type != 1) {
             m[n++] = 0x00; m[n++] = 0x01; m[n++] = 16;
             memcpy(m + n, pcscf_ip6, 16); n += 16;
+        }
+        if (type != 2) {
+            m[n++] = 0x00; m[n++] = 0x0c; m[n++] = 4;
+            memcpy(m + n, pcscf_ip, 4); n += 4;
         }
         memcpy(u->ims_ip, ip, 4);
     }
@@ -670,7 +673,7 @@ static bool router_rx(struct ue *u, uint32_t psi, const uint8_t *ip, size_t len)
 
     if (!nd_is_router_solicit(ip, len))
         return false;
-    if (prefix[0])
+    if (prefix[0] && !g_no_ra)
         (void)send_pdu(u, UE_RLS_PDU_TYPE_DATA, psi, ra,
                        nd_router_advert(ra, prefix, ND_FOREVER, ND_FOREVER));
     return true;
@@ -722,8 +725,7 @@ static void sip_rx(struct ue *u, uint32_t psi, const uint8_t *ip, size_t len)
     struct ims_udp_packet pkt;
     char rsp[4096];
     uint8_t out[4200];
-    size_t n;
-    int olen;
+    size_t n, olen = 0;
 
     if (g_ims_ipsec) {
         const uint8_t *k, *opc;
@@ -735,23 +737,22 @@ static void sip_rx(struct ue *u, uint32_t psi, const uint8_t *ip, size_t len)
         aka = (struct fc_sip_aka){ &g_hss, u->supi, k, opc };
         n = fc_sip_ipsec_rx(u->ims, &u->sip, &aka, g_ims_expires, ip, len, mono_ms(),
                             out, sizeof(out));
-        olen = (int)n;
+        olen = n;
     } else {
-        if (ims_ip_parse_udp_ipv4(ip, len, &pkt) != 0 || pkt.dst_port != 5060)
+        if (ims_ip_parse_udp(ip, len, &pkt) != 0 || pkt.dst_port != 5060)
             return;
         n = fc_sip_registrar_rx(&u->sip, g_ims_expires, u->idx,
                                 (const char *)pkt.payload, pkt.payload_len,
                                 mono_ms(), rsp, sizeof(rsp));
-        olen = n ? ims_ip_build_udp_ipv4(out, sizeof(out), pkt.dst_ip, pkt.src_ip,
-                                         5060, pkt.src_port, (const uint8_t *)rsp, n)
-                 : 0;
+        if (n && ims_ip_build_udp_to(&pkt.dst, 5060, &pkt.src, pkt.src_port,
+                                     (const uint8_t *)rsp, n, out, sizeof(out), &olen) != 0)
+            olen = 0;
     }
     if (u->sip.last_binding) {
         u->ims_registered = !u->sip.last_dereg;
         note(u, u->sip.last_dereg ? "IMS de-registered" : "IMS registered");
     }
-    if (olen > 0 &&
-        send_pdu(u, UE_RLS_PDU_TYPE_DATA, psi, out, (size_t)olen))
+    if (olen > 0 && send_pdu(u, UE_RLS_PDU_TYPE_DATA, psi, out, olen))
         fc_sip_reply_sent(&u->sip);
 }
 
@@ -1451,6 +1452,7 @@ int main(int argc, char **argv)
         { "ims-ipsec", no_argument, NULL, 'I' },
         { "ims-plain-200", no_argument, NULL, 'P' },
         { "pdu-type", required_argument, NULL, 't' },
+        { "no-ra", no_argument, NULL, 'R' },
         { NULL, 0, NULL, 0 },
     };
     const char *addr = "127.0.0.1", *fifo = NULL;
@@ -1498,6 +1500,8 @@ int main(int argc, char **argv)
             g_ims_ipsec = true;
         } else if (opt == 'P') {
             plain_200 = true;
+        } else if (opt == 'R') {
+            g_no_ra = true;
         } else if (opt == 't' && !strcmp(optarg, "ipv4")) {
             g_pdu_type = 1;
         } else if (opt == 't' && !strcmp(optarg, "ipv6")) {
@@ -1510,7 +1514,7 @@ int main(int argc, char **argv)
                     " [--ims-expires S] [--stats-file PATH]"
                     " [--initial-seq N] [--subscriber IMSI:K:OPC]..."
                     " [--ims-ipsec | --ims-plain-200]"
-                    " [--pdu-type ipv4|ipv6|ipv4v6]\n",
+                    " [--pdu-type ipv4|ipv6|ipv4v6] [--no-ra]\n",
                     argv[0]);
             return 2;
         }

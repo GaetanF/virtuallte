@@ -636,26 +636,24 @@ static bool verifies(const struct fc_sip_ipsec *x, int k, const char *req)
 /* The SIP text out to the UE, plaintext from 5060 (set -1) or on the set
  * from port_pc to port_us; the IPv4 packet's length, 0 if it cannot go. */
 static size_t emit(struct fc_sip_ipsec *x, struct fc_sip_stats *st, int set,
-                   const uint8_t ue_ip[4], const uint8_t pcscf_ip[4], uint16_t dport,
+                   const struct ue_ip_addr *ue_ip,
+                   const struct ue_ip_addr *pcscf_ip, uint16_t dport,
                    const char *text, size_t len, uint8_t *out, size_t cap)
 {
     uint8_t pkt[ESP_PEER_PKT];
-    size_t m = 0;
-    int n;
+    size_t m = 0, n;
 
-    if (set < 0) {
-        n = ims_ip_build_udp_ipv4(out, cap, pcscf_ip, ue_ip, 5060, dport,
-                                  (const uint8_t *)text, len);
-        return n > 0 ? (size_t)n : 0;
-    }
+    if (set < 0)
+        return ims_ip_build_udp_to(pcscf_ip, 5060, ue_ip, dport, (const uint8_t *)text,
+                                   len, out, cap, &n) == 0 ? n : 0;
     if (!x->esp.set[set].used)
         return 0;
-    n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), pcscf_ip, ue_ip,
-                              x->esp.set[set].out[ESP_PEER_PC_US].src_port,
-                              x->esp.set[set].out[ESP_PEER_PC_US].dst_port,
-                              (const uint8_t *)text, len);
+    if (ims_ip_build_udp_to(pcscf_ip, x->esp.set[set].out[ESP_PEER_PC_US].src_port,
+                            ue_ip, x->esp.set[set].out[ESP_PEER_PC_US].dst_port,
+                            (const uint8_t *)text, len, pkt, sizeof(pkt), &n) != 0)
+        return 0;
     esp_peer_use(&x->esp, set);
-    if (n <= 0 || esp_peer_seal(&x->esp, pkt, (size_t)n, out, cap, &m) != IMS_ESP_OK)
+    if (esp_peer_seal(&x->esp, pkt, n, out, cap, &m) != IMS_ESP_OK)
         return 0;
     st->last_esp = 1;
     return m;
@@ -682,7 +680,7 @@ size_t fc_sip_ipsec_rx(struct fc_sip_ipsec *x, struct fc_sip_stats *st,
     st->last_dereg = 0;
     st->last_code = 0;
     st->last_esp = 0;
-    if (ims_ip_parse_ipv4(ip, len, &proto, &pl, &pll) != 0)
+    if (ims_ip_parse(ip, len, &proto, &pl, &pll) != 0)
         return 0;
     if (proto == 50) {
         size_t m;
@@ -691,9 +689,9 @@ size_t fc_sip_ipsec_rx(struct fc_sip_ipsec *x, struct fc_sip_stats *st,
             return 0;
         st->esp_in++;
         set = x->esp.last_set;
-        if (ims_ip_parse_udp_ipv4(inner, m, &u) != 0)
+        if (ims_ip_parse_udp(inner, m, &u) != 0)
             return 0;
-    } else if (ims_ip_parse_udp_ipv4(ip, len, &u) != 0 || u.dst_port != 5060) {
+    } else if (ims_ip_parse_udp(ip, len, &u) != 0 || u.dst_port != 5060) {
         return 0;
     }
     if (u.payload_len >= sizeof(req))
@@ -710,7 +708,7 @@ size_t fc_sip_ipsec_rx(struct fc_sip_ipsec *x, struct fc_sip_stats *st,
     count_register(st, req, dereg, now_ms);
     if (retrans) {
         /* The answer it had, again (sealed anew on its set). */
-        n = emit(x, st, x->last_set, u.src_ip, u.dst_ip, x->last_dport, x->last_text,
+        n = emit(x, st, x->last_set, &u.src, &u.dst, x->last_dport, x->last_text,
                  x->last_len, out, cap);
         if (n) {
             st->last_code = x->last_code;
@@ -798,7 +796,7 @@ size_t fc_sip_ipsec_rx(struct fc_sip_ipsec *x, struct fc_sip_stats *st,
     x->last_dport = u.src_port;
     x->last_code = code;
     x->last_binding = binding;
-    n = emit(x, st, set, u.src_ip, u.dst_ip, u.src_port, text, n, out, cap);
+    n = emit(x, st, set, &u.src, &u.dst, u.src_port, text, n, out, cap);
     if (drop_all) {
         for (int k = 0; k < ESP_PEER_SETS; k++)
             drop_set(x, k);

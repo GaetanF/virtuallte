@@ -1,7 +1,10 @@
 #!/bin/sh
-# The host data session of a real daemon against a network (tools/bench/
-# fake_core) whose subscription allows IPv4, IPv6 or both: with no host to say
-# otherwise the daemon asks for both, and takes the type the network allows.
+# The host data session and the IMS session of a real daemon against a network
+# (tools/bench/fake_core) whose subscription allows IPv4, IPv6 or both: with no
+# host to say otherwise the daemon asks for both, and takes the type the
+# network allows. IMS registers with the first P-CSCF given: the IPv6 one where
+# there are two, unless the IPv6 address never comes ("nora": both types, no
+# Router Advertisement), when it falls to the IPv4 one after a bounded wait.
 # One daemon and one fake_core per type, on USIM states in a scratch tree as
 # in vlte_sti_instances_test.sh.
 # Linux only (the daemon does not build elsewhere).
@@ -35,7 +38,8 @@ mkdir -m 0700 "$TMP/usim" "$TMP/state"
 "$ADMIN" setup-host > "$TMP/admin.log" 2>&1 || fail "setup-host"
 
 n=1
-for type in ipv4 ipv6 ipv4v6; do
+for type in ipv4 ipv6 ipv4v6 nora; do
+    case $type in nora) allow="ipv4v6 --no-ra" ;; *) allow=$type ;; esac
     PORTS=$(python3 -I -c '
 import socket
 t = socket.socket(); t.bind(("127.0.0.1", 0))
@@ -59,7 +63,8 @@ dnn=internet
 gnb_address=127.0.0.1
 gnb_port=${PORTS#* }
 [ims]
-enabled=false
+enabled=true
+ipsec=disabled
 [voice]
 enabled=false
 [usb]
@@ -73,7 +78,7 @@ CONF_END
     mkdir -m 0700 "$TMP/state/$type"
     "$ADMIN" --config "$TMP/$type.conf" --instance "$type" provision --new-usim "$imsi" \
         confirm >> "$TMP/admin.log" 2>&1 || fail "provision $type"
-    "$FAKE_CORE" -p "${PORTS#* }" --pdu-type "$type" --subscriber "$imsi:$key:$key" \
+    "$FAKE_CORE" -p "${PORTS#* }" --pdu-type $allow --subscriber "$imsi:$key:$key" \
         > "$TMP/core-$type.log" 2>&1 &
     PIDS="$PIDS $!"
     "$DAEMON" --config "$TMP/$type.conf" --instance "$type" > "$TMP/$type.log" 2>&1 &
@@ -81,11 +86,11 @@ CONF_END
     n=$((n + 1))
 done
 
-# Each session as `vlte status` tells it, within 60 s for the three.
+# Each session as `vlte status` tells it, within 60 s for them all.
 python3 -I - "$VLTE_BIN" <<'PY_END' || fail "the sessions are not the ones expected"
 import json, subprocess, sys, time
 V4, V6 = {"ipv4"}, {"ipv6", "ipv6_prefix_len", "gateway6"}
-want = {"ipv4": V4, "ipv6": V6, "ipv4v6": V4 | V6}
+want = {"ipv4": V4, "ipv6": V6, "ipv4v6": V4 | V6, "nora": V4}
 on, last, end = set(), {}, time.monotonic() + 60
 
 def vlte(name, *args):
@@ -103,10 +108,18 @@ while want and time.monotonic() < end:
             continue
         last[name] = d = json.loads(r.stdout)["data"]
         if d["state"] == "active" and want[name] <= d.keys():
-            assert d["type"] == name and (V4 | V6) & d.keys() == want[name], d
-            if name != "ipv4":
+            assert d["type"] == ("ipv4v6" if name == "nora" else name) and (V4 | V6) & d.keys() == want[name], d
+            ims = vlte(name, "--json", "ims", "status")
+            ims = json.loads(ims.stdout) if ims.returncode == 0 else {}
+            if not ims.get("registered"):
+                last[name] = ims
+                time.sleep(0.1)
+                continue
+            assert ims["pcscf"] == ("10.46.255.1" if name in ("ipv4", "nora") else "2001:db8:ffff::1"), ims
+            if "ipv6" in d:
                 assert d["ipv6"].startswith("2001:db8:45:") and d["gateway6"].startswith("fe80:"), d
-            print(name, "->", {k: d[k] for k in sorted((V4 | V6) & d.keys())})
+            print(name, "->", {k: d[k] for k in sorted((V4 | V6) & d.keys())},
+                  "IMS registered with", ims["pcscf"])
             del want[name]
     time.sleep(0.1)
 if want:
