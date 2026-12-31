@@ -33,6 +33,7 @@ against the project's simulated network, or not at all:
 - **Idle mode**: a call or SMS that arrives while the UE is idle.
 - **IMS options**: AES-GCM for IPsec (`ipsec_policy = standard`),
   AKAv2-SHA-256, several P-CSCFs.
+- **IPv6**: data, SMS, calls and IPsec over IPv6 or IPv4v6.
 - **USIM migration** with the sequence number read from a live core
   ([upgrade.md](upgrade.md)).
 - **USB**: the Raw Gadget backend and the USB audio profile.
@@ -48,6 +49,9 @@ v3.4.0** (`github.com/aligungr/UERANSIM`), unpatched.
 - **After a restart of the AMF, the official gNB does not set its NG
   connection up again.** The UE still sees the cell, but its registrations
   get no answer (T3510 expires). Restart the gNB; the UE then registers.
+- **It refuses any PDU session that is not IPv4.** Set the DNNs to IPv4 in the
+  core, or use a gNB that accepts IPv6
+  ([IPv4 and IPv6](integration.md#ipv4-and-ipv6)).
 - It does not carry out the modification of a PDU session's radio resources:
   a dedicated QoS flow for voice (5QI 1) is not available through it. Calls
   use the default flow of the IMS session.
@@ -76,9 +80,9 @@ v3.4.0** (`github.com/aligungr/UERANSIM`), unpatched.
 
 - One SIP message is at most 4096 bytes, over UDP: no SIP over TCP
   ([ims.md](ims.md#known-limits)).
-- The MTU is 1500, fixed: the one the network announces is not read, and
-  there is no path MTU discovery. IPv6 fragments of the IMS session are not
-  reassembled.
+- The MTU is 1500. Only a smaller one announced by the IPv6 router is taken
+  into account, and there is no path MTU discovery.
+- The link to the gNB is IPv4.
 - G.711 is the only voice codec; no SRTP, no dedicated voice flow
   ([ims-voice.md](ims-voice.md#known-limits)).
 - SMS over IMS only, never over NAS.

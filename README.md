@@ -21,8 +21,9 @@ mode.
 - **New here?** Install the [packages](#installation), follow [Quick
   start](#quick-start), then the [integration guide](docs/integration.md) for
   UERANSIM, Open5GS, Kamailio and Cuttlefish.
-- **Upgrading from 0.3.0?** Manual steps are needed, or the instances no longer
-  register: [docs/upgrade.md](docs/upgrade.md).
+- **Upgrading?** Read [docs/upgrade.md](docs/upgrade.md) first: from 0.3.1, the
+  type of the DNNs in the core may have to change; from 0.3.0, manual steps are
+  needed.
 - **What works, what is not tested yet, and the known limits** are listed in
   [docs/compatibility.md](docs/compatibility.md).
 
@@ -31,7 +32,7 @@ mode.
 - **5G registration and sessions**: 5G-AKA, NAS security, registration
   updates, service requests and paging, PDU sessions with QoS rules, network
   back-off timers, recovery after a lost radio link.
-- **Mobile data** over MBIM.
+- **Mobile data** over MBIM, in IPv4, IPv6 or both.
 - **SMS over IMS**, sent and received, through MBIM, AT or the command line.
 - **Voice calls over IMS** (G.711), off by default, with the audio on a PCM
   socket or a USB sound card.
@@ -54,7 +55,8 @@ mode.
   - USB/IP: the host that uses the modem runs the standard Linux client
     (`usbip`, `vhci_hcd`). It is required for the USB sound card.
 - **A 5G network**: a gNB from the official UERANSIM v3.4.0 release, unmodified,
-  and a 5G core such as Open5GS.
+  and a 5G core such as Open5GS. That gNB carries IPv4 sessions only
+  ([IPv4 and IPv6](docs/integration.md#ipv4-and-ipv6)).
 - **For SMS and calls**, an IMS core reached through an `ims` DNN that announces
   a P-CSCF ([docs/ims.md](docs/ims.md#network-requirements)).
 

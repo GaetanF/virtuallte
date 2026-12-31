@@ -10,7 +10,7 @@ The socket is a UTF-8 `SOCK_STREAM`, with one message per line.
 
 ```console
 $ socat - UNIX-CONNECT:/run/virtuallte/ue1/control.sock
-{"event":"hello","proto":1,"instance":"ue1","pid":4242,"version":"0.3.1","config":"/etc/virtuallte/ue1.conf"}
+{"event":"hello","proto":1,"instance":"ue1","pid":4242,"version":"0.3.2","config":"/etc/virtuallte/ue1.conf"}
 1 radio on
 {"id":"1","ok":true,"result":{}}
 2 voice dial 123

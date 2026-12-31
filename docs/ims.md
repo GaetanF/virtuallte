@@ -14,8 +14,9 @@ This page covers setup and everyday use. See also:
 
 ## Network requirements
 
-- The subscriber has an `ims` DNN whose PDU session (IPv4) announces the address
-  of a **P-CSCF** (PCO).
+- The subscriber has an `ims` DNN whose PDU session announces the address of a
+  **P-CSCF** (PCO), in IPv4, IPv6 or both
+  ([IPv4 and IPv6](integration.md#ipv4-and-ipv6)).
 - The P-CSCF is reachable from that session over **UDP**, and the IMS core
   behind it knows the subscriber's private and public identities.
 - For SMS, the core routes SIP `MESSAGE` requests to an IP-SM-GW or an SMSC.
@@ -57,7 +58,8 @@ When a registration fails, the UE tries again by itself:
 - the delay grows from about 30 seconds to 30 minutes, with a random part so
   that several instances do not retry together. A `Retry-After` from the network
   is honoured;
-- if the network announced several P-CSCFs, the next one is tried;
+- if the network announced several P-CSCFs, IPv4 or IPv6, the next one is tried,
+  in the order of the network;
 - after repeated failures without an answer, the IMS session itself is released
   and set up again.
 

@@ -1,5 +1,26 @@
 # Upgrading
 
+## From 0.3.1 to 0.3.2
+
+**With the official UERANSIM gNB, first set the type of every DNN of the
+subscribers to IPv4 in the core, `ims` included.** Version 0.3.2 can use IPv6, so it
+requests IPv4 and IPv6 where 0.3.1 requested IPv4 only. A core that allows both
+grants both, and this gNB then refuses the session: no data, no IMS.
+
+In Open5GS, this is the *Type* of each session of the subscriber.
+
+Then install the packages and restart the instances:
+
+```sh
+sudo apt install ./virtuallte_0.3.2_*.deb ./virtuallte-tools_0.3.2_all.deb
+sudo systemctl restart 'virtuallte@*'
+```
+
+The configuration does not change. `[network] pdu_type`, if you have it, is ignored
+with a warning: remove it.
+
+From 0.3.0, follow the next section too, with the 0.3.2 packages.
+
 ## From 0.3.0 to 0.3.1
 
 **After the upgrade, an instance does not register until its configuration is

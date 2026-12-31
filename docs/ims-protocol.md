@@ -120,9 +120,11 @@ An incoming `MESSAGE` gets `200 OK`, then a separate `MESSAGE` with an RP-ACK, o
 an RP-ERROR with cause 22 when the store is full. A repeated message is
 acknowledged again but not delivered twice. RP-SMMA is not implemented.
 
-## IPv4 fragments
+## IP fragments
 
 Fragments of the IMS session are reassembled before UDP and ESP, and datagrams
-larger than the MTU (1500) are fragmented after ESP. At most 16 datagrams of
-8192 bytes are reassembled at a time, for 60 s each. The data session of the
-host is not concerned.
+larger than the MTU are fragmented after ESP. The MTU is 1500, or less in IPv6
+when the router announces it, but never under 1280. For each family, at most 16
+datagrams of 8192 bytes are reassembled at a time, for 60 s each. Overlapping
+IPv6 fragments discard the datagram (RFC 5722). The data session of the host is
+not concerned.

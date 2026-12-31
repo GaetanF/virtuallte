@@ -25,6 +25,12 @@ AT comes back when the radio is on again.
 - After `AT+CGATT=0` then `1`, a data session opened with AT comes back by itself.
   After an MBIM detach, the host must open it again.
 
+## `+CGDCONT`
+
+`AT+CGDCONT=1,"IPV4V6","internet"` sets the type (`IP`, `IPV6` or `IPV4V6`) and the
+DNN of the session that `+CGACT` opens. `AT+CGPADDR=1` then shows its address, or
+both.
+
 ## `+CGACT`
 
 `AT+CGACT=1[,<cid>]` opens the data session, attaching first if needed.

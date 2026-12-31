@@ -51,6 +51,25 @@ slice_sst=1
 
 Several instances can use one gNB.
 
+## IPv4 and IPv6
+
+The data and IMS sessions can each be IPv4, IPv6 or both. VirtualLTE has no
+setting for it:
+
+- the host chooses the type of the data session, with
+  [MBIM](mbim.md#ipv4-and-ipv6) or [`AT+CGDCONT`](at-commands.md#cgdcont). When it
+  does not choose, both families are requested;
+- the IMS session always requests both;
+- the network answers with the type it allows.
+
+**The official UERANSIM gNB refuses any session that is not IPv4.** If the core
+grants IPv4v6 or IPv6, the session never comes up. With that gNB, set the type of
+**each DNN of the subscriber to IPv4** in the core. IPv6 needs a gNB that accepts
+it: for UERANSIM, the change is proposed in
+[pull request #802](https://github.com/aligungr/UERANSIM/pull/802).
+
+The link between VirtualLTE and the gNB itself is IPv4.
+
 ## Open5GS
 
 Create one subscriber per instance, and copy its identity to `[sim]`:
@@ -68,8 +87,12 @@ Create one subscriber per instance, and copy its identity to `[sim]`:
   NEA2 for ciphering. The AMF must be allowed to select them.
 - **SUCI**: the UE uses the null scheme. No home network key is needed.
 - **Slice**: only an SST is sent, never an SD.
-- **IMS**: the subscriber also needs a DNN named `ims`, of type IPv4, whose SMF
-  announces the address of the P-CSCF. Without IMS, set `[ims] enabled=false`.
+- **Session type**: set each DNN of the subscriber to IPv4 with the official
+  UERANSIM gNB ([IPv4 and IPv6](#ipv4-and-ipv6)). For IPv6, the SMF and the UPF
+  also need an IPv6 subnet for the DNN.
+- **IMS**: the subscriber also needs a DNN named `ims`, whose SMF announces the
+  address of the P-CSCF, of the same family as the session. Without IMS, set
+  `[ims] enabled=false`.
 - **SQN**: if the subscriber has been used before by another UE, VirtualLTE
   must know it. See [Setting up a USIM](usim.md#setting-up-a-usim).
 
@@ -98,7 +121,7 @@ identities, and for SMS an IP-SM-GW or SMSC that accepts SIP `MESSAGE` with
   `MD5` challenge needs `[ims] aka_policy = lab-legacy`, which cannot be
   combined with IPsec.
 - **UDP only**: turn off the switch to TCP for large messages (`udp_mtu`,
-  `udp_mtu_try_proto`). VirtualLTE handles the IPv4 fragments that result.
+  `udp_mtu_try_proto`). VirtualLTE handles the IP fragments that result.
 - **Codecs**: calls use G.711 only, without `precondition`. A network that
   requires AMR refuses them.
 
@@ -193,7 +216,8 @@ sees.
 | The cell is there, registration gets no answer | The gNB lost its connection to the AMF: restart the gNB |
 | No Registration Request at all | `usim_state` in `vlte status`: [When the state is refused](usim.md#when-the-state-is-refused) |
 | Registration rejected | `reject_cause` in `vlte status`, the AMF log: PLMN, slice, subscriber |
-| Data works, no IMS session | The `ims` DNN of the subscriber, the P-CSCF address in the SMF |
+| Registered, but no session comes up | The type of the DNN in the core: IPv4 with the official gNB ([IPv4 and IPv6](#ipv4-and-ipv6)) |
+| Data works, no IMS session | The type of the `ims` DNN, that the subscriber has it, the P-CSCF address in the SMF |
 | IMS session up, not registered | `vlte ims status`; the P-CSCF is not reachable from the session, or the challenge is refused (`aka_policy`) |
 | IMS registered, calls and SMS refused | No usable identity in `P-Associated-URI` |
 | Calls connect without audio | The PCM socket and its group; RTP between the UE's IMS address and the media relay |

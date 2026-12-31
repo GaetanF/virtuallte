@@ -46,6 +46,17 @@ itself after registration. The session used for IMS is hidden from the host.
 Deactivating closes the data session only. The modem stays registered, and SMS
 and calls still work.
 
+### IPv4 and IPv6
+
+`CONNECT` asks for the IP type of the host: IPv4, IPv6 or both. With the type
+"default", both are requested. The network chooses, and the answer gives the type
+it selected. If the network does not allow the type of a host that asked for one
+family only, `CONNECT` fails.
+
+`IP_CONFIGURATION` gives the address, gateway, DNS and MTU of each family. The IPv6
+address is a /64. With both families, the session is announced at once and the IPv6
+address may follow a moment later.
+
 ### No automatic recovery for the MBIM host
 
 When a session opened by `CONNECT` ends, the host gets one `CONNECT` indication,

@@ -118,7 +118,7 @@ engine thread publishes its state (UE address, P-CSCF address from the network)
 to the IMS service.
 
 ```
-uplink:   vlte-ims (PJSIP custom transport ─ IPv4/UDP built by ims_ip.c)
+uplink:   vlte-ims (PJSIP custom transport ─ IP/UDP built by ims_ip.c)
               ─ user plane (IMS PSI) ─ RLS DATA ─ gNB
 downlink: gNB ─ vlte-rls-rx ─ user plane ─ IMS service queue ─ vlte-ims
 ```
