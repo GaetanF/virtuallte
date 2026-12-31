@@ -13,7 +13,9 @@ addition:
   copy built for another target is skipped with a message.
   `make PJPROJECT_PREFIX=<dir>` selects an installation explicitly, and stops
   the build if its target does not match.
-- **macOS**: Homebrew's pjproject is used, and only the USB/IP backend is built.
+  It must be built with IPv6 (`PJ_HAS_IPV6`), as `make pjproject` does;
+  Homebrew's is not.
+- **macOS**: only the USB/IP backend is built.
   Any OpenSSL 3.0 or later that `pkg-config libcrypto` finds works.
 
 ## Running the tests

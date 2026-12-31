@@ -192,7 +192,7 @@ sudo apt install debhelper
 dpkg-buildpackage -us -uc -b
 ```
 
-On macOS: `brew install pkg-config pjproject`, then `make`. More in
+On macOS: `brew install pkg-config openssl`, then `make pjproject` and `make`. More in
 [docs/development.md](docs/development.md).
 
 ## Documentation

@@ -225,8 +225,8 @@ RUN_IN = $(RUN_TESTS) --in "$${VLTE_TEST_RUNDIR:-$$($(RUN_TESTS) --init $(TEST_L
 
 # The pinned pjproject release (download, SHA-256 check, static build) into
 # third_party/pjproject, where the next make finds it. Explicit, never a
-# prerequisite of `all`: a plain make does not reach the network. For Linux
-# (macOS: brew install pjproject).
+# prerequisite of `all`: a plain make does not reach the network. Built with
+# IPv6, which distributions' and Homebrew's packages leave out.
 pjproject:
 	tools/build-pjproject.sh
 
@@ -237,8 +237,7 @@ ifeq ($(HAVE_PJSIP),0)
 require-pjsip:
 	@echo "make: *** pkg-config libpjproject not found." >&2
 	@echo "      The IMS SIP engine (src/ims_service/ims_sip_engine.c) requires PJSIP;" >&2
-	@echo "      Linux: run 'make pjproject' (pinned, checksum-verified), then make." >&2
-	@echo "      macOS: brew install pjproject." >&2
+	@echo "      run 'make pjproject' (pinned, checksum-verified), then make." >&2
 	@exit 1
 endif
 ifeq ($(HAVE_LIBCRYPTO),0)

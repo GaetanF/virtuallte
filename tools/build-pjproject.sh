@@ -65,6 +65,10 @@ rm -rf "$SRC"
 mkdir -p "$SRC"
 tar -xzf "$TARBALL" -C "$SRC" --strip-components=1
 
+# IPv6 is off in PJSIP unless asked for. In config_site.h, not in CFLAGS: the
+# header is installed, so what includes PJSIP is built with the same value.
+echo "#define PJ_HAS_IPV6 1" >> "$SRC/pjlib/include/pj/config_site.h"
+
 echo "==> configuring (prefix=$PREFIX)"
 (
     cd "$SRC"
