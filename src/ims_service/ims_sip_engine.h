@@ -5,7 +5,7 @@
  * SIP engine of the IMS service, built on PJSIP.
  *
  * It owns the PJSIP endpoint, the custom UDP transport layered over
- * ims_ip_build_udp_ipv4()/ims_ip_parse_udp_ipv4() (the internal IMS PDU
+ * ims_ip_build_udp_to()/ims_ip_parse_udp() (the internal IMS PDU
  * session, never a host socket), the resolver pinned to the P-CSCF and the
  * transaction plumbing. Callers above it deal in SIP semantics: they build
  * requests from plain strings and read responses through the message view
@@ -71,7 +71,7 @@ struct ims_sip_tx_meta {
 };
 
 /*
- * Wire-level datagram sink: a complete IPv4/UDP packet for the RLS tx path,
+ * Wire-level datagram sink: a complete IP/UDP packet for the RLS tx path,
  * and its meta (never NULL).
  * Returns 0 when the datagram left the UE, > 0 when it was accepted but not
  * sent (held for the connection the user plane is asking for: only a later
@@ -238,7 +238,7 @@ void ims_sip_engine_test_set_timers(const struct ims_sip_test_timers *t);
 
 /* (Re)bind the transport. Changing an address replaces the transport so the
  * Via sent-by follows the new PDU address. 0, or -1 with the transport as it
- * was when the two addresses are not both IPv4. */
+ * was when the two addresses are not of one family. */
 int ims_sip_engine_set_addresses(struct ims_sip_engine *eng,
                                  const struct ue_ip_addr *local,
                                  uint16_t local_port,
@@ -298,7 +298,7 @@ int ims_sip_engine_respond(struct ims_sip_engine *eng,
                            const struct ims_sip_header *headers,
                            size_t n_headers);
 
-/* Inject one plaintext IPv4/UDP datagram addressed to the SIP port (the
+/* Inject one plaintext IP/UDP datagram addressed to the SIP port (the
  * local port of ims_sip_engine_set_addresses(): never port_us). */
 int ims_sip_engine_rx(struct ims_sip_engine *eng,
                       const uint8_t *packet,
@@ -326,7 +326,7 @@ void ims_sip_engine_set_security(struct ims_sip_engine *eng, uint16_t port_us,
                                  const struct ims_sip_sec_ops *ops);
 
 /*
- * One decapsulated IPv4/UDP datagram that arrived on the set `tag`. The SA
+ * One decapsulated IP/UDP datagram that arrived on the set `tag`. The SA
  * already checked its ports, so none is checked here. 0 when handed to
  * PJSIP, -1 when it is not a datagram the engine takes.
  */

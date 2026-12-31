@@ -5,7 +5,7 @@
  * IMS voice media on PJMEDIA, over the internal IMS PDU session.
  *
  * One ims_media = one RTP session (one call): a custom pjmedia_transport that
- * builds/parses IPv4+UDP with ims_ip (never a host socket) and a
+ * builds/parses IP and UDP with ims_ip (never a host socket) and a
  * pjmedia_stream with G.711 (A-law preferred, then mu-law) and RFC 4733
  * telephone-event. The caller drives it from a single thread (the IMS worker):
  * a 20 ms tick pushes one uplink frame and pulls one downlink frame, received
@@ -35,7 +35,7 @@ int ims_media_endpt_create(pj_pool_factory *pf, pj_ioqueue_t *ioq,
                            struct ims_media_endpt **out);
 void ims_media_endpt_destroy(struct ims_media_endpt *me);
 
-/* Sends one complete IPv4 datagram on the IMS PDU session. */
+/* Sends one complete IP datagram on the IMS PDU session. */
 typedef int (*ims_media_tx_cb)(const uint8_t *packet, size_t len, void *ud);
 typedef void (*ims_media_dtmf_cb)(void *ud, char digit);
 

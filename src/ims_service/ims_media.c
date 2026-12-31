@@ -105,15 +105,15 @@ static pj_status_t mtp_send(struct ims_mtp *t, const void *pkt, pj_size_t size,
 {
     struct ims_media *m = t->owner;
     uint8_t ip[IMS_MEDIA_MAX_PKT];
-    int n;
+    size_t n;
 
     if (!t->attached || !m->cfg.tx)
         return PJ_EINVALIDOP;
-    n = ims_ip_build_udp_ipv4(ip, sizeof(ip), m->cfg.local_ip.b, t->rem_ip.b,
-                              (uint16_t)(m->cfg.local_port + (rtcp ? 1 : 0)),
-                              rtcp ? t->rem_rtcp_port : t->rem_port,
-                              (const uint8_t *)pkt, size);
-    if (n < 0 || m->cfg.tx(ip, (size_t)n, m->cfg.tx_ud) != 0) {
+    if (ims_ip_build_udp_to(&m->cfg.local_ip,
+                            (uint16_t)(m->cfg.local_port + (rtcp ? 1 : 0)),
+                            &t->rem_ip, rtcp ? t->rem_rtcp_port : t->rem_port,
+                            (const uint8_t *)pkt, size, ip, sizeof(ip), &n) != 0 ||
+        m->cfg.tx(ip, n, m->cfg.tx_ud) != 0) {
         m->stats.tx_errors++;
         return PJ_EINVAL;
     }
@@ -124,21 +124,27 @@ static pj_status_t mtp_send(struct ims_mtp *t, const void *pkt, pj_size_t size,
     return PJ_SUCCESS;
 }
 
+static int media_af(const struct ue_ip_addr *ip)
+{
+    return ip->family == 6 ? pj_AF_INET6() : pj_AF_INET();
+}
+
 static pj_status_t mtp_get_info(pjmedia_transport *tp,
                                 pjmedia_transport_info *info)
 {
     struct ims_mtp *t = (struct ims_mtp *)tp;
     struct ims_media *m = t->owner;
+    const struct ue_ip_addr *ip = &m->cfg.local_ip;
 
     pjmedia_transport_info_init(info);
-    pj_sockaddr_init(pj_AF_INET(), &info->sock_info.rtp_addr_name, NULL,
+    pj_sockaddr_init(media_af(ip), &info->sock_info.rtp_addr_name, NULL,
                      m->cfg.local_port);
-    memcpy(pj_sockaddr_get_addr(&info->sock_info.rtp_addr_name),
-           m->cfg.local_ip.b, 4);
-    pj_sockaddr_init(pj_AF_INET(), &info->sock_info.rtcp_addr_name, NULL,
+    memcpy(pj_sockaddr_get_addr(&info->sock_info.rtp_addr_name), ip->b,
+           ue_ip_len(ip));
+    pj_sockaddr_init(media_af(ip), &info->sock_info.rtcp_addr_name, NULL,
                      (pj_uint16_t)(m->cfg.local_port + 1));
-    memcpy(pj_sockaddr_get_addr(&info->sock_info.rtcp_addr_name),
-           m->cfg.local_ip.b, 4);
+    memcpy(pj_sockaddr_get_addr(&info->sock_info.rtcp_addr_name), ip->b,
+           ue_ip_len(ip));
     return PJ_SUCCESS;
 }
 
@@ -146,14 +152,17 @@ static pj_status_t mtp_attach2(pjmedia_transport *tp,
                                pjmedia_transport_attach_param *p)
 {
     struct ims_mtp *t = (struct ims_mtp *)tp;
+    const struct ue_ip_addr *ip = &t->owner->cfg.local_ip;
 
-    if (p->rem_addr.addr.sa_family != pj_AF_INET())
+    /* A call stays in its address's family. */
+    if (p->rem_addr.addr.sa_family != media_af(ip))
         return PJ_EAFNOTSUP;
     t->user_data = p->user_data;
     t->rtp_cb = p->rtp_cb;
     t->rtcp_cb = p->rtcp_cb;
     t->rtp_cb2 = p->rtp_cb2;
-    t->rem_ip = ue_ip_v4(pj_sockaddr_get_addr(&p->rem_addr));
+    t->rem_ip = ip->family == 6 ? ue_ip_v6(pj_sockaddr_get_addr(&p->rem_addr))
+                                : ue_ip_v4(pj_sockaddr_get_addr(&p->rem_addr));
     t->rem_port = pj_sockaddr_get_port(&p->rem_addr);
     t->rem_rtcp_port = pj_sockaddr_has_addr(&p->rem_rtcp)
                            ? pj_sockaddr_get_port(&p->rem_rtcp)

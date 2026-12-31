@@ -2,8 +2,8 @@
  * ims_sip_engine.c -- PJSIP endpoint, custom transport and transactions.
  *
  * Wire access: there is no socket. The custom pjsip_transport hands complete
- * IPv4/UDP datagrams to ims_ip_build_udp_ipv4() on the way out, and inbound
- * datagrams parsed by ims_ip_parse_udp_ipv4() are injected with
+ * IP/UDP datagrams to ims_ip_build_udp_to() on the way out, and inbound
+ * datagrams parsed by ims_ip_parse_udp() are injected with
  * pjsip_tpmgr_receive_packet(). The external resolver always answers with the
  * P-CSCF, so no DNS is ever attempted.
  *
@@ -28,7 +28,13 @@
 #include "ims_sip_engine.h"
 #include "ims_sip_engine_internal.h"
 
+#if !PJ_HAS_IPV6
+#error "this PJSIP is built without IPv6: run tools/build-pjproject.sh"
+#endif
+
 #define IMS_SIP_MAX_PKT  4096
+/* The IPv6 and UDP headers, the longest. */
+#define IMS_SIP_IP_UDP_HDR 48
 
 /* ------------------------------------------------------------------------ */
 /* pjlib runtime                                                             */
@@ -143,6 +149,17 @@ static struct ims_sip_engine *engine_of_mod(const pjsip_module *mod)
 /* resolver: always the P-CSCF, never DNS                                    */
 /* ------------------------------------------------------------------------ */
 
+static pjsip_transport_type_e tp_type(const struct ue_ip_addr *ip)
+{
+    return ip->family == 6 ? PJSIP_TRANSPORT_UDP6 : PJSIP_TRANSPORT_UDP;
+}
+
+static void to_sockaddr(pj_sockaddr *sa, const struct ue_ip_addr *ip, uint16_t port)
+{
+    pj_sockaddr_init(ip->family == 6 ? pj_AF_INET6() : pj_AF_INET(), sa, NULL, port);
+    memcpy(pj_sockaddr_get_addr(sa), ip->b, ue_ip_len(ip));
+}
+
 static void eng_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
                         const pjsip_host_info *target, void *token,
                         pjsip_resolver_callback *cb)
@@ -160,9 +177,8 @@ static void eng_resolve(pjsip_resolver_t *resolver, pj_pool_t *pool,
     }
     pj_bzero(&addrs, sizeof(addrs));
     addrs.count = 1;
-    addrs.entry[0].type = PJSIP_TRANSPORT_UDP;
-    pj_sockaddr_init(pj_AF_INET(), &addrs.entry[0].addr, NULL, eng->peer_port);
-    memcpy(pj_sockaddr_get_addr(&addrs.entry[0].addr), eng->peer_ip.b, 4);
+    addrs.entry[0].type = tp_type(&eng->peer_ip);
+    to_sockaddr(&addrs.entry[0].addr, &eng->peer_ip, eng->peer_port);
     addrs.entry[0].addr_len = (int)pj_sockaddr_get_len(&addrs.entry[0].addr);
     cb(PJ_SUCCESS, token, &addrs);
 }
@@ -461,11 +477,12 @@ static pj_status_t tp_send_msg(pjsip_transport *transport,
 {
     struct ims_tp *tp = (struct ims_tp *)transport;
     struct ims_sip_engine *eng = tp->eng;
-    uint8_t packet[IMS_SIP_MAX_PKT + 64];
+    uint8_t packet[IMS_SIP_MAX_PKT + IMS_SIP_IP_UDP_HDR];
     long payload_len = (long)(tdata->buf.cur - tdata->buf.start);
     pjsip_transaction *first;
     struct ims_sip_tx_meta meta;
-    int packet_len, rc = -1;
+    size_t packet_len;
+    int rc = -1;
 
     PJ_UNUSED_ARG(remote);
     PJ_UNUSED_ARG(addr_len);
@@ -485,15 +502,14 @@ static pj_status_t tp_send_msg(pjsip_transport *transport,
         sec_tag_of(eng, tdata, first, &meta.tag, &meta.auth_register) != 0)
         payload_len = 0;    /* refused below */
     if (payload_len > 0 && payload_len <= IMS_SIP_MAX_PKT) {
-        packet_len = ims_ip_build_udp_ipv4(packet, sizeof(packet),
-                                           eng->local_ip.b, eng->peer_ip.b,
-                                           eng->local_port, eng->peer_port,
-                                           (const uint8_t *)tdata->buf.start,
-                                           (size_t)payload_len);
-        if (packet_len > 0) {
+        if (ims_ip_build_udp_to(&eng->local_ip, eng->local_port,
+                                &eng->peer_ip, eng->peer_port,
+                                (const uint8_t *)tdata->buf.start,
+                                (size_t)payload_len, packet, sizeof(packet),
+                                &packet_len) == 0) {
             LOG_TRC(IMS, "IMS SIP TX %ld bytes:\n%.*s", payload_len,
                     (int)payload_len, tdata->buf.start);
-            rc = eng->tx_cb ? eng->tx_cb(packet, (size_t)packet_len, &meta,
+            rc = eng->tx_cb ? eng->tx_cb(packet, packet_len, &meta,
                                          eng->tx_user)
                             : -1;
         }
@@ -561,7 +577,6 @@ static int tp_create(struct ims_sip_engine *eng)
 {
     pj_pool_t *pool;
     struct ims_tp *tp;
-    pj_str_t host;
 
     pool = pjsip_endpt_create_pool(eng->endpt, "ims-tp", 1024, 512);
     if (!pool)
@@ -577,15 +592,13 @@ static int tp_create(struct ims_sip_engine *eng)
     ue_ip_str(&eng->local_ip, tp->local_str, sizeof(tp->local_str));
     ue_ip_str(&eng->peer_ip, tp->peer_str, sizeof(tp->peer_str));
 
-    tp->base.key.type = PJSIP_TRANSPORT_UDP;
-    host = pj_str(tp->peer_str);
-    pj_sockaddr_init(pj_AF_INET(), &tp->base.key.rem_addr, &host, eng->peer_port);
+    tp->base.key.type = tp_type(&eng->peer_ip);
+    to_sockaddr(&tp->base.key.rem_addr, &eng->peer_ip, eng->peer_port);
     tp->base.type_name = (char *)"UDP";
     tp->base.info = (char *)"virtuallte-ims";
     tp->base.flag = PJSIP_TRANSPORT_DATAGRAM;
-    tp->base.addr_len = (int)sizeof(pj_sockaddr_in);
-    pj_sockaddr_init(pj_AF_INET(), &tp->base.local_addr, NULL, eng->local_port);
-    memcpy(pj_sockaddr_get_addr(&tp->base.local_addr), eng->local_ip.b, 4);
+    to_sockaddr(&tp->base.local_addr, &eng->local_ip, eng->local_port);
+    tp->base.addr_len = (int)pj_sockaddr_get_len(&tp->base.local_addr);
     tp->base.dir = PJSIP_TP_DIR_NONE;
     tp->base.endpt = eng->endpt;
     tp->base.tpmgr = eng->tpmgr;
@@ -1039,7 +1052,8 @@ int ims_sip_engine_set_addresses(struct ims_sip_engine *eng,
                                  const struct ue_ip_addr *peer,
                                  uint16_t peer_port)
 {
-    if (!eng || !local || !peer || local->family != 4 || peer->family != 4)
+    if (!eng || !local || !peer || !ue_ip_is_set(local) ||
+        local->family != peer->family)
         return -1;
     if (eng->tp && ue_ip_eq(&eng->local_ip, local) &&
         ue_ip_eq(&eng->peer_ip, peer) &&
@@ -1303,7 +1317,7 @@ int ims_sip_engine_rx(struct ims_sip_engine *eng,
 
     if (!eng || !eng->tp || !packet)
         return -1;
-    if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) != 0 ||
+    if (ims_ip_parse_udp(packet, packet_len, &udp) != 0 ||
         udp.dst_port != eng->local_port)
         return -1;
     return rx_dispatch(eng, &udp, 0);
@@ -1316,7 +1330,7 @@ int ims_sip_engine_rx_inner(struct ims_sip_engine *eng, const uint8_t *ip,
 
     if (!eng || !eng->tp || !ip)
         return -1;
-    if (ims_ip_parse_udp_ipv4(ip, len, &udp) != 0)
+    if (ims_ip_parse_udp(ip, len, &udp) != 0)
         return -1;
     return rx_dispatch(eng, &udp, tag);
 }
@@ -1327,8 +1341,7 @@ static int rx_dispatch(struct ims_sip_engine *eng,
     const struct ims_udp_packet udp = *pkt;
     pj_pool_t *pool;
     pjsip_rx_data *rdata;
-    char ip_str[PJ_INET6_ADDRSTRLEN];
-    pj_str_t host;
+    char ip_str[UE_IP_STRLEN];
 
     if (udp.payload_len == 0 || udp.payload_len >= PJSIP_MAX_PKT_LEN)
         return -1;
@@ -1342,9 +1355,8 @@ static int rx_dispatch(struct ims_sip_engine *eng,
     memcpy(rdata->pkt_info.packet, udp.payload, udp.payload_len);
     rdata->pkt_info.packet[udp.payload_len] = '\0';
     rdata->pkt_info.len = (pj_ssize_t)udp.payload_len;
-    pj_inet_ntop(pj_AF_INET(), udp.src_ip, ip_str, sizeof(ip_str));
-    host = pj_str(ip_str);
-    pj_sockaddr_init(pj_AF_INET(), &rdata->pkt_info.src_addr, &host, udp.src_port);
+    ue_ip_str(&udp.src, ip_str, sizeof(ip_str));
+    to_sockaddr(&rdata->pkt_info.src_addr, &udp.src, udp.src_port);
     rdata->pkt_info.src_addr_len = (int)pj_sockaddr_get_len(&rdata->pkt_info.src_addr);
     rdata->pkt_info.src_port = udp.src_port;
     pj_ansi_strxcpy(rdata->pkt_info.src_name, ip_str,

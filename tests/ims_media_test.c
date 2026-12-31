@@ -57,7 +57,7 @@ static void on_dtmf_b(void *ud, char d)
         g_dtmf[g_dtmf_n++] = d;
 }
 
-/* Deliver queued datagrams as the IMS PDU would: parse IPv4/UDP, hand the
+/* Deliver queued datagrams as the IMS PDU would: parse IP and UDP, hand the
  * payload to the destination session by port. */
 static int deliver(void)
 {
@@ -66,7 +66,7 @@ static int deliver(void)
     for (int i = 0; i < n; i++) {
         struct ims_udp_packet u;
 
-        assert(ims_ip_parse_udp_ipv4(g_wire.q[i].pkt, g_wire.q[i].len, &u) == 0);
+        assert(ims_ip_parse_udp(g_wire.q[i].pkt, g_wire.q[i].len, &u) == 0);
         assert(ims_media_rx(g_side[g_wire.q[i].to], u.dst_port, u.payload,
                             u.payload_len));
         rtp++;
@@ -89,7 +89,7 @@ static double frame_freq(const int16_t *s, int n, double *rms)
     return crossings * (double)IMS_MEDIA_CLOCK_RATE / (2.0 * n);
 }
 
-int main(void)
+static void test_stream(bool ipv6)
 {
     pj_caching_pool cp;
     pj_pool_t *pool;
@@ -105,6 +105,11 @@ int main(void)
     double phase = 0, rms, f, best_rms = 0, freq_at_best = 0;
     struct ims_media_stats sa, sb;
 
+    if (ipv6) {
+        ca.local_ip = (struct ue_ip_addr){6, {0x20, 0x01, 0x0d, 0xb8, [15] = 2}};
+        cb.local_ip = (struct ue_ip_addr){6, {0x20, 0x01, 0x0d, 0xb8, [15] = 1}};
+    }
+    g_dtmf_n = 0;
     assert(ims_sip_runtime_thread_enter() == 0);
     pj_caching_pool_init(&cp, &pj_pool_factory_default_policy, 0);
     pool = pj_pool_create(&cp.factory, "test", 4096, 4096, NULL);
@@ -123,7 +128,9 @@ int main(void)
         assert(strstr(txt, "m=audio 40000 RTP/AVP 8 0"));
         assert(strstr(txt, "a=rtpmap:8 PCMA/8000"));
         assert(strstr(txt, "telephone-event/8000"));
-        assert(strstr(txt, "c=IN IP4 10.60.0.2"));
+        assert(strstr(txt, ipv6 ? "c=IN IP6 2001:db8::2\r\n" : "c=IN IP4 10.60.0.2\r\n"));
+        if (ipv6)
+            assert(strstr(txt, " IN IP6 2001:db8::2\r\ns=") && !strstr(txt, "IP4"));
     }
     assert(ims_media_local_sdp(g_side[1], pool, &answer_base) == 0);
     assert(pjmedia_sdp_neg_create_w_local_offer(pool, offer, &na) == PJ_SUCCESS);
@@ -190,6 +197,50 @@ int main(void)
     ims_media_endpt_destroy(me);
     pj_pool_release(pool);
     pj_caching_pool_destroy(&cp);
+}
+
+/* A call on an IPv6 address given an IPv4 answer, or the reverse: no
+ * stream, nothing sent. */
+static void test_other_family_refused(bool ipv6)
+{
+    static const char *const sdp[2] = {
+        "v=0\r\no=- 1 1 IN IP4 10.60.0.1\r\ns=-\r\nc=IN IP4 10.60.0.1\r\nt=0 0\r\n"
+        "m=audio 50000 RTP/AVP 8\r\n",
+        "v=0\r\no=- 1 1 IN IP6 2001:db8::1\r\ns=-\r\nc=IN IP6 2001:db8::1\r\nt=0 0\r\n"
+        "m=audio 50000 RTP/AVP 8\r\n" };
+    struct ims_media_cfg c = { .local_ip = {4, {10, 60, 0, 2}}, .local_port = 40000,
+                               .tx = tx_a };
+    pjmedia_sdp_session *offer, *answer;
+    struct ims_media_endpt *me;
+    struct ims_media *m;
+    pj_caching_pool cp;
+    pj_pool_t *pool;
+    char txt[256];
+
+    if (ipv6)
+        c.local_ip = (struct ue_ip_addr){6, {0x20, 0x01, 0x0d, 0xb8, [15] = 2}};
+    pj_caching_pool_init(&cp, &pj_pool_factory_default_policy, 0);
+    pool = pj_pool_create(&cp.factory, "test", 4096, 4096, NULL);
+    assert(ims_media_endpt_create(&cp.factory, NULL, &me) == 0);
+    assert(ims_media_create(me, &c, &m) == 0);
+    assert(ims_media_local_sdp(m, pool, &offer) == 0);
+    snprintf(txt, sizeof(txt), "%s", sdp[ipv6 ? 0 : 1]);
+    assert(pjmedia_sdp_parse(pool, txt, strlen(txt), &answer) == PJ_SUCCESS);
+    g_wire.n = 0;
+    assert(ims_media_start(m, offer, answer) < 0);
+    assert(!ims_media_running(m) && g_wire.n == 0);
+    ims_media_destroy(m);
+    ims_media_endpt_destroy(me);
+    pj_pool_release(pool);
+    pj_caching_pool_destroy(&cp);
+}
+
+int main(void)
+{
+    test_stream(false);
+    test_stream(true);
+    test_other_family_refused(false);
+    test_other_family_refused(true);
     printf("ims_media_test: OK\n");
     return 0;
 }

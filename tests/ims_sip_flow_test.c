@@ -788,14 +788,14 @@ static struct ims_sip_engine *sec_engine(void)
     ims_sip_engine_test_set_timers(&t);
     assert(ims_sip_engine_create(&g_sec_eng) == 0);
     assert(ims_sip_engine_set_addresses(g_sec_eng, &ue, 5062, &pc, 5060) == 0);
-    /* A pair that is not IPv4 on both sides is refused, the transport kept. */
-    for (int i = 1; i < 4; i++) {
+    /* A pair of two families is refused, the transport kept. */
+    for (int i = 1; i < 3; i++) {
         struct ue_ip_addr l = ue, p = pc;
 
         if (i & 1)
-            l.family = 6;
+            l.family = 10 - ue.family;
         if (i & 2)
-            p.family = 6;
+            p.family = 10 - ue.family;
         assert(ims_sip_engine_set_addresses(g_sec_eng, &l, 5062, &p, 5060) == -1);
         assert(ims_sip_engine_ready(g_sec_eng));
     }
