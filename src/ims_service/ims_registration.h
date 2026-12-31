@@ -302,7 +302,8 @@ struct ims_registration {
     struct ims_reg_identity id;
     enum ims_reg_state state;
 
-    struct ue_ip_addr local_ip;
+    struct ue_ip_pair local_ips;    /* the IMS session's */
+    struct ue_ip_addr local_ip;     /* the one in use: the P-CSCF's family */
     uint16_t local_port;
     char contact[320];
 
@@ -621,11 +622,16 @@ unsigned ims_reg_pcscf_tried(const struct ims_registration *reg);
  * none known). */
 bool ims_reg_all_barred(const struct ims_registration *reg, uint64_t now_ms);
 
+/* The IMS session's addresses, taken by the next attempt. Every P-CSCF of
+ * the list has one of its family (the caller's to see to). */
+void ims_reg_set_local(struct ims_registration *reg, const struct ue_ip_pair *local);
+
 /* Start registering on a fresh binding (new Call-ID), via the P-CSCF the
- * marks and the list order give (ims_reg_pcscf()). While the user plane
+ * marks and the list order give (ims_reg_pcscf()), from the address of its
+ * family. While the user plane
  * is unavailable the attempt is held for it (NONE). */
 enum ims_reg_event ims_reg_start(struct ims_registration *reg,
-                                 const struct ue_ip_addr *local_ip,
+                                 const struct ue_ip_pair *local,
                                  uint16_t local_port,
                                  uint64_t now_ms);
 /*
@@ -636,7 +642,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
  * the attempt on the retry deadline).
  */
 enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
-                                   const struct ue_ip_addr *local_ip,
+                                   const struct ue_ip_pair *local,
                                    uint16_t local_port, uint64_t now_ms);
 /*
  * The IMS PDU session is gone: the registration and the P-CSCF list go, no

@@ -39,7 +39,7 @@ static struct ims_level_facts valid(void)
     s.normal_service = true;
     s.session_gen = 1;
     s.pcscf_gen = 1;
-    s.ip = (struct ue_ip_addr){4, {10, 0, 0, 2}};
+    s.ip.v4 = (struct ue_ip_addr){4, {10, 0, 0, 2}};
     return s;
 }
 
@@ -168,7 +168,7 @@ static void test_n2_after_n1_exhausted(void)
  * counter moves; the next fact ends the wait. */
 static void test_n3_waits_when_pdu_not_valid(void)
 {
-    for (int k = 0; k < 7; k++) {
+    for (int k = 0; k < 8; k++) {
         struct ims_levels lv = fresh();
         struct ims_level_facts s = valid(), end = valid();
         struct ims_level_failure a = timer_f(1, 2, false),
@@ -182,7 +182,8 @@ static void test_n3_waits_when_pdu_not_valid(void)
         case 3: end.procedure = true; break;
         case 4: end.session_gen++; break;
         case 5: end.pcscf_gen++; break;
-        case 6: end.ip.b[3]++; break;
+        case 6: end.ip.v4.b[3]++; break;
+        case 7: end.ip.v6 = (struct ue_ip_addr){6, {0x20, 0x01}}; break;
         }
         ims_levels_on_failure(&lv, &a, &s, 0);
         ims_levels_on_failure(&lv, &b, &end, 100);

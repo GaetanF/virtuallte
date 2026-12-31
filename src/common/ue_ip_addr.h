@@ -74,4 +74,20 @@ static inline const char *ue_ip_uri(const struct ue_ip_addr *ip, char *buf, size
     return buf;
 }
 
+/* What a session can hold: one address of each family, either may be none. */
+struct ue_ip_pair {
+    struct ue_ip_addr v4, v6;
+};
+
+/* The address of a family (4, else 6). */
+static inline const struct ue_ip_addr *ue_ip_of(const struct ue_ip_pair *p, uint8_t family)
+{
+    return family == 4 ? &p->v4 : &p->v6;
+}
+
+static inline bool ue_ip_pair_eq(const struct ue_ip_pair *a, const struct ue_ip_pair *b)
+{
+    return ue_ip_eq(&a->v4, &b->v4) && ue_ip_eq(&a->v6, &b->v6);
+}
+
 #endif

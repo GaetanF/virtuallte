@@ -594,8 +594,9 @@ static bool bridge_ims_access(struct state_bridge *b,
 
 /*
  * Engine thread, engine_lock held: the IMS PDU session as the IMS service
- * is given it, from the engine: up or not, its address, the P-CSCF list in
- * the network's order (IPv4 only) and the list's generation. Nothing of a
+ * is given it, from the engine: up or not, its addresses (the IPv6 one once
+ * its prefix is known), the P-CSCF list in the network's order, of both
+ * families, and the list's generation. Nothing of a
  * session that is not ACTIVE.
  */
 _Static_assert(NAS_PCSCF_MAX <= IMS_PCSCF_MAX,
@@ -610,7 +611,18 @@ static void bridge_ims_pdu(struct state_bridge *b, struct ims_pdu_facts *out)
     out->ims_session_gen = ctx->ims_session_gen;
     if (!out->active)
         return;
-    out->ip = ue_ip_v4(ctx->ims_ip.ipv4_addr);
+    /* The list is followed in its order: with an IPv6 P-CSCF first, the IPv4
+     * address, known at once, does not go ahead of the IPv6 one still
+     * expected. */
+    if (ctx->ims_ip.ipv6_awaited && !ctx->ims_ip.has_ipv6 &&
+        ctx->ims_has_pcscf && ctx->ims_pcscf_list[0].family == 6) {
+        out->active = false;
+        return;
+    }
+    if (ctx->ims_ip.pdu_type != 2)
+        out->ip.v4 = ue_ip_v4(ctx->ims_ip.ipv4_addr);
+    if (ctx->ims_ip.has_ipv6)
+        out->ip.v6 = ue_ip_v6(ctx->ims_ip.ipv6_addr);
     if (ctx->ims_has_pcscf) {
         out->n_pcscf = ctx->ims_pcscf_n;
         memcpy(out->pcscf, ctx->ims_pcscf_list, out->n_pcscf * sizeof(out->pcscf[0]));

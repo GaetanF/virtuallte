@@ -185,6 +185,8 @@ void ims_call_end_all(struct ims_call_mgr *mgr, enum ims_call_end_reason why);
 void ims_call_drop_all(struct ims_call_mgr *mgr, enum ims_call_end_reason why);
 /* Calls not yet released. */
 int ims_call_live_count(const struct ims_call_mgr *mgr);
+/* A live call's media is on this address. */
+bool ims_call_on_address(const struct ims_call_mgr *mgr, const struct ue_ip_addr *ip);
 /* A request of a call's dialog failed (RFC 3261 §12.2.1.2) during PJSIP's
  * callbacks: ims_call_end_failed() ends those calls, outside any PJSIP
  * callback (the worker, after the received datagrams and the timers). */

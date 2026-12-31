@@ -40,6 +40,7 @@ struct ims_call {
     int slot;
     pjsip_inv_session *inv;
     struct ims_media *media;
+    struct ue_ip_addr media_ip;   /* its local address, until its end */
 };
 
 struct ims_call_mgr {
@@ -107,6 +108,17 @@ int ims_call_live_count(const struct ims_call_mgr *mgr)
     return n;
 }
 
+bool ims_call_on_address(const struct ims_call_mgr *mgr, const struct ue_ip_addr *ip)
+{
+    if (!mgr || !ue_ip_is_set(ip))
+        return false;
+    for (int i = 0; i < IMS_CALL_MAX; i++)
+        if (mgr->calls[i].used && mgr->calls[i].state != IMS_CALL_RELEASED &&
+            ue_ip_eq(&mgr->calls[i].media_ip, ip))
+            return true;
+    return false;
+}
+
 static int media_tx(const uint8_t *packet, size_t len, void *ud)
 {
     struct ims_sip_engine *eng = ud;
@@ -145,6 +157,7 @@ static struct ims_call *claim_slot(struct ims_call_mgr *mgr)
     mc.tx_ud = mgr->eng;
     if (ims_media_create(mgr->me, &mc, &c->media) != 0)
         return NULL;
+    c->media_ip = mc.local_ip;
     c->used = true;
     return c;
 }

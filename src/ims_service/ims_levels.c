@@ -124,7 +124,7 @@ static const char *session_doubt(const struct ims_levels *lv,
         return "IMS 5GSM procedure running";
     if (s->session_gen != lv->cycle_session_gen ||
         s->pcscf_gen != lv->cycle_pcscf_gen ||
-        !ue_ip_eq(&s->ip, &lv->cycle_ip))
+        !ue_ip_pair_eq(&s->ip, &lv->cycle_ip))
         return "IMS PDU session, address or P-CSCF list changed in the cycle";
     return NULL;
 }

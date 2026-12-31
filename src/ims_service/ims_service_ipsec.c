@@ -695,7 +695,7 @@ static bool plain_allowed(struct ims_service *svc, const uint8_t *packet, size_t
     /* A response is never a REGISTER request: the classifier says so. */
     if (meta->auth_register || ims_ipsec_installed(svc->ips.ip) != 0)
         return false;
-    if (ims_ip_parse_udp_ipv4(packet, len, &udp) != 0)
+    if (ims_ip_parse_udp(packet, len, &udp) != 0)
         return false;
     return ims_sip_engine_classify(svc->engine, udp.payload, udp.payload_len) ==
            IMS_SIP_KIND_REGISTER_REQ;
@@ -761,7 +761,7 @@ static enum ims_sip_kind kind_of(struct ims_service *svc, const uint8_t *ip, siz
 {
     struct ims_udp_packet udp;
 
-    if (ims_ip_parse_udp_ipv4(ip, len, &udp) != 0)
+    if (ims_ip_parse_udp(ip, len, &udp) != 0)
         return IMS_SIP_KIND_MALFORMED;
     return ims_sip_engine_classify(svc->engine, udp.payload, udp.payload_len);
 }
@@ -826,7 +826,7 @@ static void rx_plain(struct ims_service *svc, const struct ims_ip_item *it)
     bool pending = false, auth = false;
 
     if ((k == IMS_SIP_KIND_REGISTER_RSP_OTHER || k == IMS_SIP_KIND_REGISTER_RSP_2XX) &&
-        ims_ip_parse_udp_ipv4(it->packet, it->packet_len, &udp) == 0)
+        ims_ip_parse_udp(it->packet, it->packet_len, &udp) == 0)
         pending = ims_sip_engine_register_pending(svc->engine, udp.payload,
                                                   udp.payload_len, &tag, &auth);
     ims_ipsec_get_status(svc->ips.ip, &st);
@@ -877,7 +877,7 @@ void ims_svc_ipsec_rx(struct ims_service *svc, const struct ims_ip_item *it)
     size_t pl_len;
     uint8_t proto = 0;
 
-    if (ims_ip_parse_ipv4(it->packet, it->packet_len, &proto, &pl, &pl_len) == 0 &&
+    if (ims_ip_parse(it->packet, it->packet_len, &proto, &pl, &pl_len) == 0 &&
         proto == IMS_IP_PROTO_ESP) {
         rx_esp(svc, it);
         return;

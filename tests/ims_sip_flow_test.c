@@ -636,10 +636,14 @@ static void test_dl_item_4096(void)
     memset(body, 'S', sizeof(body));
     n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), peer.pcscf_ip, peer.ue_ip, 5060, 5062,
                               body, 4000);
+#ifdef PEER_V6              /* a header 20 bytes longer */
+    assert(n == 4048);
+#else
     assert(n == 4028);
+#endif
     assert(ims_service_receive_ip(svc, 2, pkt, (size_t)n) == 0);
     n = ims_ip_build_udp_ipv4(pkt, sizeof(pkt), peer.pcscf_ip, peer.ue_ip, 5060, 5062,
-                              body, 4069);
+                              body, 4069 - (n - 4028));
     assert(n == 4097);
     assert(ims_service_receive_ip(svc, 2, pkt, (size_t)n) == -1);
 
@@ -776,14 +780,26 @@ static void sec_ended(void *ud, const struct ims_sip_result *res,
     }
 }
 
+/* The engine's own address and the P-CSCF's. */
+#ifdef PEER_V6
+#define SEC_UE_IP {6, {0x20, 0x01, 0x0d, 0xb8, 0, 0x46, [12] = 10, 60, 0, 2}}
+#define SEC_PC_IP {6, {0x20, 0x01, 0x0d, 0xb8, 0, 0x46, [12] = 10, 60, 0, 1}}
+#else
+#define SEC_UE_IP {4, {10, 60, 0, 2}}
+#define SEC_PC_IP {4, {10, 60, 0, 1}}
+#endif
+
 /* T1 50 ms, Timer F 2 s, T4 (Timer K) 50 ms: retransmissions and ends come
  * fast. */
 static struct ims_sip_engine *sec_engine(void)
 {
-    static const struct ue_ip_addr ue = {4, {10, 60, 0, 2}}, pc = {4, {10, 60, 0, 1}};
+    static const struct ue_ip_addr ue = SEC_UE_IP, pc = SEC_PC_IP;
     struct ims_sip_test_timers t = { .t1_ms = 50, .t2_ms = 400, .t4_ms = 50,
                                      .timeout_ms = 2000 };
 
+#ifdef PEER_V6
+    g_v6_ipv4_text = true;
+#endif
     memset(&g_sec, 0, sizeof(g_sec));
     ims_sip_engine_test_set_timers(&t);
     assert(ims_sip_engine_create(&g_sec_eng) == 0);
@@ -808,6 +824,9 @@ static void sec_engine_end(void)
 {
     ims_sip_engine_destroy(g_sec_eng);
     g_sec_eng = NULL;
+#ifdef PEER_V6
+    g_v6_ipv4_text = false;
+#endif
     ims_sip_engine_test_set_timers(NULL);
 }
 
@@ -1141,7 +1160,7 @@ static void test_txn_ref_balanced(void)
     struct ims_call_identity id = {
         .from = "<sip:+33600000001@ims.test>",
         .contact = "<sip:208010123456789@10.60.0.2:5100>",
-        .realm = "ims.test", .local_ip = {4, {10, 60, 0, 2}}, .binding = 1,
+        .realm = "ims.test", .local_ip = SEC_UE_IP, .binding = 1,
     };
     struct ims_call_mgr *mgr = NULL;
     char extra[256];
@@ -1189,7 +1208,7 @@ static void test_late_answer_and_ack_keep_their_set(void)
     struct ims_call_identity id = {
         .from = "<sip:+33600000001@ims.test>",
         .contact = "<sip:208010123456789@10.60.0.2:5100>",
-        .realm = "ims.test", .local_ip = {4, {10, 60, 0, 2}}, .binding = 1,
+        .realm = "ims.test", .local_ip = SEC_UE_IP, .binding = 1,
     };
     struct ims_call_mgr *mgr = NULL;
     char inv[2048];
@@ -1248,7 +1267,7 @@ static void test_response_in_dispatch_matched_by_transaction(void)
     struct ims_call_identity id = {
         .from = "<sip:+33600000001@ims.test>",
         .contact = "<sip:208010123456789@10.60.0.2:5100>",
-        .realm = "ims.test", .local_ip = {4, {10, 60, 0, 2}}, .binding = 1,
+        .realm = "ims.test", .local_ip = SEC_UE_IP, .binding = 1,
     };
     struct ims_call_mgr *mgr = NULL;
     char inv[2048], cancel[1024];
@@ -1475,7 +1494,11 @@ int main(void)
     test_disabled_register_golden_ipsec_dimension();
     test_challenges_akav2_first_answered();
     test_accept_before_response();
+#ifndef PEER_V6             /* IPv4 packets built by hand */
     test_rx_queues_esp();
+#else
+    (void)test_rx_queues_esp;
+#endif
     test_rx_still_drops_plain_non_sip();
     test_dl_item_4096();
     test_via_sent_by_follows_local_name();
@@ -1799,6 +1822,7 @@ int main(void)
         assert(strstr(v, "<sip:long@ims.test>"));
         ims_service_destroy(svc);
     }
+#ifndef PEER_V6
     /* 11. The receive path takes one IPv4/UDP datagram of at most
      *     IMS_IP_PACKET_MAX bytes, with no reassembly: an oversize datagram
      *     and a fragment are dropped, with one warning (size and header
@@ -1880,6 +1904,7 @@ int main(void)
         assert(strstr(log, "MF, DF, frag offset 80, proto 17"));
         ims_service_destroy(svc);
     }
+#endif
     printf("ims_sip_flow_test: OK\n");
     return 0;
 }

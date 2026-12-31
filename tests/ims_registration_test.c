@@ -20,7 +20,7 @@
 #include "aka_test_vectors.h"
 #include "ims_usim_fake.h"
 
-static const struct ue_ip_addr IP = {4, {10, 60, 0, 2}};
+static const struct ue_ip_pair IP = { .v4 = {4, {10, 60, 0, 2}} };
 
 /* Every registration of this file starts on a permissive USIM state (each
  * challenge fresh, each accept durable): the sequence-number tests below
@@ -4041,7 +4041,7 @@ static void test_305_uses_other_pcscf(void)
  */
 static void test_restart_waits_for_retry_after_bars(void)
 {
-    static const struct ue_ip_addr new_ip = {4, {10, 60, 0, 9}};
+    static const struct ue_ip_pair new_ip = { .v4 = {4, {10, 60, 0, 9}} };
     const struct ue_ip_addr a[1] = { {4, {10, 60, 0, 1}} };
     struct ims_registration reg;
     uint64_t at;
@@ -4063,7 +4063,7 @@ static void test_restart_waits_for_retry_after_bars(void)
         assert(ims_reg_tick(&reg, at - 1) == IMS_REG_EV_NONE);
         assert(ims_reg_tick(&reg, at) == IMS_REG_EV_SEND && in_use(&reg, PA));
         if (k == 1)
-            assert(ue_ip_eq(&reg.local_ip, &new_ip));
+            assert(ue_ip_eq(&reg.local_ip, &new_ip.v4));
     }
 
     /* Registered via B (no retry delay running), A barred: a list {A}

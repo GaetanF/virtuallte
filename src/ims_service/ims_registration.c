@@ -1120,6 +1120,22 @@ void ims_reg_set_random(struct ims_registration *reg,
     reg->random_ud = ud;
 }
 
+/* The local address is the session's of the P-CSCF's family. */
+static void local_ip_select(struct ims_registration *reg)
+{
+    const struct ue_ip_pair *ips = &reg->local_ips;
+
+    if (reg->pcscf_in_use)
+        reg->local_ip = *ue_ip_of(ips, reg->pcscf_ip.family);
+    else
+        reg->local_ip = ue_ip_is_set(&ips->v4) ? ips->v4 : ips->v6;
+}
+
+void ims_reg_set_local(struct ims_registration *reg, const struct ue_ip_pair *local)
+{
+    reg->local_ips = *local;
+}
+
 /* The Contact on the local address, at `port`. */
 static void contact_build(struct ims_registration *reg, uint16_t port)
 {
@@ -1132,18 +1148,19 @@ static void contact_build(struct ims_registration *reg, uint16_t port)
 }
 
 enum ims_reg_event ims_reg_start(struct ims_registration *reg,
-                                 const struct ue_ip_addr *local_ip,
+                                 const struct ue_ip_pair *local,
                                  uint16_t local_port,
                                  uint64_t now_ms)
 {
     /* A new address: the security agreement's failures in a row start
-     * again. */
-    if (!ue_ip_eq(&reg->local_ip, local_ip))
+     * again (not by a P-CSCF of the other family). */
+    if (!ue_ip_pair_eq(&reg->local_ips, local))
         reg->sec_failures = 0;
-    reg->local_ip = *local_ip;
+    reg->local_ips = *local;
     reg->local_port = local_port;
-    contact_build(reg, local_port);
     pcscf_use(reg, now_ms);
+    local_ip_select(reg);
+    contact_build(reg, local_port);
     if (!reg->access) {
         /* Nothing can leave: the first attempt is held for the access, a
          * retry not yet sent, nothing counted. */
@@ -1193,7 +1210,7 @@ enum ims_reg_event ims_reg_start(struct ims_registration *reg,
  *    attempt waits for the first bar to end, on the retry deadline.
  */
 enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
-                                   const struct ue_ip_addr *local_ip,
+                                   const struct ue_ip_pair *local,
                                    uint16_t local_port, uint64_t now_ms)
 {
     bool waiting = reg->state == IMS_REG_BACKOFF && !reg->due &&
@@ -1203,9 +1220,13 @@ enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
 
     for (unsigned k = 0; k < reg->n_pcscf; k++)
         fresh |= !reg->pcscf[k].tried && !pcscf_marked(&reg->pcscf[k], now_ms);
-    reg->local_ip = *local_ip;
+    reg->local_ips = *local;
     reg->local_port = local_port;
     if (waiting && !fresh) {
+        /* The P-CSCF in use may be of a family the session lost. */
+        if (reg->n_pcscf && !ue_ip_is_set(ue_ip_of(local, reg->pcscf_ip.family)))
+            reg->pcscf_ip = reg->pcscf[0].ip;
+        local_ip_select(reg);
         wait_bars(reg, now_ms);
         LOG_INF(IMS, "IMS initial registration kept at its retry delay "
                 "(%llu ms): every known P-CSCF already failed",
@@ -1218,6 +1239,7 @@ enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
 
         reg->pcscf_ip = reg->pcscf[i].ip;
         reg->pcscf_in_use = true;
+        local_ip_select(reg);
         reg->state = IMS_REG_BACKOFF;
         reg->due = false;
         reg->rereg_in_flight = false;
@@ -1229,7 +1251,7 @@ enum ims_reg_event ims_reg_restart(struct ims_registration *reg,
                 (unsigned long long)(reg->retry_at_ms - now_ms));
         return IMS_REG_EV_NONE;
     }
-    return ims_reg_start(reg, local_ip, local_port, now_ms);
+    return ims_reg_start(reg, local, local_port, now_ms);
 }
 
 /*
@@ -2761,7 +2783,7 @@ static enum ims_reg_event start_retry(struct ims_registration *reg,
     reg->due = false;
     return reg->keep_binding
                ? restart_keeping_binding(reg, now_ms)
-               : ims_reg_start(reg, &reg->local_ip, reg->local_port, now_ms);
+               : ims_reg_start(reg, &reg->local_ips, reg->local_port, now_ms);
 }
 
 enum ims_reg_event ims_reg_tick(struct ims_registration *reg, uint64_t now_ms)
@@ -2924,7 +2946,7 @@ enum ims_reg_event ims_reg_network_removed(struct ims_registration *reg,
     switch (how) {
     case IMS_REG_NET_REREGISTER:
         if (++reg->net_rereg_streak == 1)
-            return ims_reg_restart(reg, &reg->local_ip, reg->local_port,
+            return ims_reg_restart(reg, &reg->local_ips, reg->local_port,
                                    now_ms);
         w = reg->backoff_base_ms;
         for (unsigned k = 1; k < reg->net_rereg_streak && w < reg->backoff_max_ms;

@@ -75,7 +75,7 @@ struct ims_level_facts {
     bool procedure;         /* an IMS 5GSM procedure runs */
     uint32_t session_gen;   /* the IMS PDU session's generation */
     uint32_t pcscf_gen;     /* its P-CSCF list's generation */
-    struct ue_ip_addr ip;   /* its address */
+    struct ue_ip_pair ip;   /* its addresses, whichever is in use */
 };
 
 /* A REGISTER attempt the registration counted as failed (or its binding
@@ -114,7 +114,7 @@ struct ims_levels {
     /* What the session was when the cycle began. */
     bool cycle_open;
     uint32_t cycle_session_gen, cycle_pcscf_gen;
-    struct ue_ip_addr cycle_ip;
+    struct ue_ip_pair cycle_ip;
     /* An event (a cycle's end, a fact) came since the last request was
      * answered: the recycle may be asked again. A refused one is never
      * asked again on its own. */

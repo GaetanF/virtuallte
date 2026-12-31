@@ -1015,7 +1015,7 @@ static void test_disabled_ims_no_register_during_backoff(void)
         /* Released and established again between two pushes. */
         memset(&f, 0, sizeof(f));
         f.active = true;
-        f.ip = ue_ip_v4(peer.ue_ip);
+        f.ip.v4 = ue_ip_v4(peer.ue_ip);
         f.n_pcscf = 1;
         f.pcscf[0] = ue_ip_v4(peer.pcscf_ip);
         f.pcscf_gen = 1;
@@ -2460,7 +2460,7 @@ static void test_coalesced_pdu_release_drops_binding(void)
      * generation, the access facts with it too. */
     memset(&f, 0, sizeof(f));
     f.active = true;
-    f.ip = ue_ip_v4(peer.ue_ip);
+    f.ip.v4 = ue_ip_v4(peer.ue_ip);
     f.n_pcscf = 2;
     peer_ip_list(f.pcscf, k_ab, 2);
     f.pcscf_gen = 1;
@@ -3014,7 +3014,7 @@ static void test_c4_reset_after_first_refresh_on_the_wire(void)
     ims_service_set_pdu_active(svc, false, NULL, false, NULL);
     memset(&f, 0, sizeof(f));
     f.active = true;
-    f.ip = ue_ip_v4(peer.ue_ip);
+    f.ip.v4 = ue_ip_v4(peer.ue_ip);
     f.n_pcscf = 2;
     peer_ip_list(f.pcscf, k_ab, 2);
     f.pcscf_gen = 1;
@@ -3163,7 +3163,7 @@ static void test_retry_after_bar_survives_recycle(void)
     ims_service_set_pdu_active(svc, false, NULL, false, NULL);
     memset(&f, 0, sizeof(f));
     f.active = true;
-    f.ip = ue_ip_v4(peer.ue_ip);
+    f.ip.v4 = ue_ip_v4(peer.ue_ip);
     f.n_pcscf = 2;
     peer_ip_list(f.pcscf, k_ab, 2);
     f.pcscf_gen = 1;

@@ -1221,8 +1221,8 @@ static int give_up_messages(struct ims_service *svc, const char *why)
 }
 
 /*
- * The SIP transport from the IMS address to the P-CSCF the registration
- * uses (ims_reg_pcscf), rebound when either changed. Called from the worker
+ * The SIP transport from the IMS address the registration uses to its
+ * P-CSCF (ims_reg_pcscf), rebound when either changed. Called from the worker
  * cycle, never from within a PJSIP callback: a rebinding gives up the
  * transactions in flight (ims_sip_engine_set_addresses), and a P-CSCF is
  * changed only by an attempt the worker's own pass starts.
@@ -1234,7 +1234,7 @@ static int bind_transport(struct ims_service *svc)
 
     if (!ims_reg_pcscf(&svc->reg, &pcscf))
         return -1;
-    if (svc->tp_bound && ue_ip_eq(&svc->tp_local, &svc->bound.ip) &&
+    if (svc->tp_bound && ue_ip_eq(&svc->tp_local, &svc->reg.local_ip) &&
         ue_ip_eq(&svc->tp_pcscf, &pcscf))
         return 0;
     /* Rebinding abandons outstanding transactions (see set_addresses). The
@@ -1245,14 +1245,14 @@ static int bind_transport(struct ims_service *svc)
     (void)give_up_messages(svc, "SIP transport rebound");
     svc->loss_pending = false;
     svc->tp_bound = false;
-    if (ims_sip_engine_set_addresses(svc->engine, &svc->bound.ip,
+    if (ims_sip_engine_set_addresses(svc->engine, &svc->reg.local_ip,
                                      IMS_SIP_LOCAL_PORT, &pcscf,
                                      IMS_SIP_REMOTE_PORT) != 0) {
         LOG_ERR(IMS, "IMS SIP transport bind failed");
         return -1;
     }
     svc->tp_bound = true;
-    svc->tp_local = svc->bound.ip;
+    svc->tp_local = svc->reg.local_ip;
     svc->tp_pcscf = pcscf;
     LOG_INF(IMS, "IMS SIP transport bound to %s:%u -> %s:%u",
             ue_ip_uri(&svc->tp_local, l, sizeof(l)), IMS_SIP_LOCAL_PORT,
@@ -1318,6 +1318,25 @@ static void pcscf_change_after_calls(struct ims_service *svc, bool stopping)
     register_elsewhere(svc);
 }
 
+/* The session still has the address the registration uses. */
+static bool local_ip_kept(const struct ims_service *svc, const struct ims_pdu_facts *pdu)
+{
+    const struct ue_ip_addr *ip = &svc->reg.local_ip;
+
+    if (!ue_ip_is_set(ip))
+        return ue_ip_pair_eq(&svc->bound.ip, &pdu->ip);
+    return ue_ip_eq(ip, ue_ip_of(&pdu->ip, ip->family));
+}
+
+/* A call is on an address the session no longer has. */
+static bool call_address_lost(const struct ims_service *svc, const struct ims_pdu_facts *pdu)
+{
+    return (!ue_ip_eq(&svc->bound.ip.v4, &pdu->ip.v4) &&
+            ims_call_on_address(svc->voice.mgr, &svc->bound.ip.v4)) ||
+           (!ue_ip_eq(&svc->bound.ip.v6, &pdu->ip.v6) &&
+            ims_call_on_address(svc->voice.mgr, &svc->bound.ip.v6));
+}
+
 /* Apply a new PDU state published by the state bridge. */
 static void apply_pdu_state(struct ims_service *svc,
                             const struct ims_pdu_facts *pdu)
@@ -1375,11 +1394,15 @@ static void apply_pdu_state(struct ims_service *svc,
                 pdu->n_pcscf, (unsigned)pdu->pcscf_gen);
     ims_reg_set_pcscf_list(&svc->reg, pdu->pcscf,
                            pdu->n_pcscf, pdu->pcscf_gen);
-    if (was_usable && ue_ip_eq(&svc->bound.ip, &pdu->ip)) {
-        /* The same address, a new list: nothing changes while it still
-         * holds the P-CSCF in use; else the P-CSCF restoration's initial
+    if (was_usable && local_ip_kept(svc, pdu)) {
+        /* The same address in use, a new list or another address of the
+         * other family: nothing changes while the list still holds the
+         * P-CSCF in use; else the P-CSCF restoration's initial
          * registration. A new list is a new context for the
          * subscription. */
+        if (call_address_lost(svc, pdu))
+            ims_voice_end(svc, IMS_CALL_END_NEW_IP);
+        ims_reg_set_local(&svc->reg, &pdu->ip);
         if (pdu->pcscf_gen != svc->bound.pcscf_gen)
             ims_regsub_on_new_context(&svc->sub, now_ms());
         svc->bound = *pdu;
@@ -1394,7 +1417,7 @@ static void apply_pdu_state(struct ims_service *svc,
      * media), which is gone. They end before the rebinding, locally:
      * nothing is sent for them from the new address. A P-CSCF change
      * alone is not this event. */
-    if (was_usable && !ue_ip_eq(&svc->bound.ip, &pdu->ip))
+    if (was_usable)
         ims_voice_end(svc, IMS_CALL_END_NEW_IP);
     svc->pcscf_change_pending = false;
     svc->bound = *pdu;
@@ -2546,7 +2569,7 @@ void ims_service_set_pdu_active(struct ims_service *svc,
     memset(&f, 0, sizeof(f));
     f.active = active;
     if (active)
-        f.ip = ue_ip_v4(ipv4 ? ipv4 : (const uint8_t[4]){0});
+        f.ip.v4 = ue_ip_v4(ipv4 ? ipv4 : (const uint8_t[4]){0});
     if (active && has_pcscf && pcscf_ipv4) {
         f.n_pcscf = 1;
         f.pcscf[0] = ue_ip_v4(pcscf_ipv4);
@@ -2569,6 +2592,20 @@ static bool ip_item_is_esp(const struct ims_ip_item *it)
            it->packet[9] == IMS_IP_PROTO_ESP;
 }
 
+/* Why the IMS cannot use this P-CSCF on the session, NULL when it can. */
+static const char *pcscf_unusable(const struct ims_service *svc,
+                                  const struct ue_ip_pair *ip,
+                                  const struct ue_ip_addr *pcscf)
+{
+    if (!ue_ip_is_set(ue_ip_of(ip, pcscf->family)))
+        return pcscf->family == 6 ? "the session has no IPv6 address"
+                                  : "the session has no IPv4 address";
+    /* Never reached in plaintext instead. */
+    if (pcscf->family == 6 && svc->ips.required)
+        return "IPsec is not available over IPv6";
+    return NULL;
+}
+
 void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
 {
     struct ims_pdu_facts next;
@@ -2577,13 +2614,15 @@ void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
     if (!svc || !f)
         return;
     memset(&next, 0, sizeof(next));
-    active = next.active = f->active;
+    active = next.active = f->active &&
+                           (ue_ip_is_set(&f->ip.v4) || ue_ip_is_set(&f->ip.v6));
     next.pcscf_gen = f->pcscf_gen;
     next.ims_session_gen = f->ims_session_gen;
     if (active) {
         next.ip = f->ip;
-        next.n_pcscf = f->n_pcscf < IMS_PCSCF_MAX ? f->n_pcscf : IMS_PCSCF_MAX;
-        memcpy(next.pcscf, f->pcscf, next.n_pcscf * sizeof(next.pcscf[0]));
+        for (unsigned i = 0; i < f->n_pcscf && i < IMS_PCSCF_MAX; i++)
+            if (!pcscf_unusable(svc, &f->ip, &f->pcscf[i]))
+                next.pcscf[next.n_pcscf++] = f->pcscf[i];
     }
 
     pthread_mutex_lock(&svc->lock);
@@ -2615,9 +2654,18 @@ void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f)
     }
     pthread_mutex_unlock(&svc->lock);
 
-    if (changed)
-        LOG_INF(IMS, "IMS PDU state active=%s P-CSCF %u (generation %u)",
-                active ? "yes" : "no", next.n_pcscf, (unsigned)next.pcscf_gen);
+    if (!changed)
+        return;
+    LOG_INF(IMS, "IMS PDU state active=%s P-CSCF %u (generation %u)",
+            active ? "yes" : "no", next.n_pcscf, (unsigned)next.pcscf_gen);
+    for (unsigned i = 0; active && i < f->n_pcscf && i < IMS_PCSCF_MAX; i++) {
+        const char *why = pcscf_unusable(svc, &f->ip, &f->pcscf[i]);
+        char t[UE_IP_STRLEN];
+
+        if (why)
+            LOG_INF(IMS, "IMS P-CSCF %s left out: %s",
+                    ue_ip_str(&f->pcscf[i], t, sizeof(t)), why);
+    }
 }
 
 void ims_service_set_access(struct ims_service *svc,
@@ -2935,15 +2983,15 @@ int ims_service_receive_ip(struct ims_service *svc, int psi,
         if (ims_ip_parse_ipv4(packet, packet_len, &proto, &pl, &pl_len) != 0)
             return -1;
         pthread_mutex_lock(&svc->lock);
-        ours = svc->pdu.active && svc->pdu.ip.family == 4 &&
-               !memcmp(packet + 16, svc->pdu.ip.b, 4);
+        ours = svc->pdu.active && ue_ip_is_set(&svc->pdu.ip.v4) &&
+               !memcmp(packet + 16, svc->pdu.ip.v4.b, 4);
         pthread_mutex_unlock(&svc->lock);
         if (!ours)
             return -1;
     } else {
         /* Only SIP is queued for the worker here; anything else on the IMS
-         * PDU is not ours. */
-        if (ims_ip_parse_udp_ipv4(packet, packet_len, &udp) != 0)
+         * PDU is not ours (ESP over IPv6, an IPv6 fragment included). */
+        if (ims_ip_parse_udp(packet, packet_len, &udp) != 0)
             return -1;
         if (ims_call_is_media_port(udp.dst_port))
             return ims_voice_queue_media(svc, udp.dst_port, udp.payload,

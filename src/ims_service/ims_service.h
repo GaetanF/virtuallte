@@ -99,13 +99,13 @@ void ims_service_set_wanted(struct ims_service *svc, bool wanted,
 
 /*
  * The IMS PDU session as the state bridge pushes it, on change only: up or
- * not, its address, and the P-CSCF addresses the network gave it (in its
+ * not, its addresses, and the P-CSCF addresses the network gave it (in its
  * order, the first of the highest priority) with their generation, which
  * the engine moves at each change of the list.
  */
 struct ims_pdu_facts {
     bool active;
-    struct ue_ip_addr ip;
+    struct ue_ip_pair ip;           /* none known: as a session not up */
     unsigned n_pcscf;               /* 0: none given (no registration) */
     struct ue_ip_addr pcscf[IMS_PCSCF_MAX];
     uint32_t pcscf_gen;
@@ -114,7 +114,8 @@ struct ims_pdu_facts {
      * with nothing else changed. */
     uint32_t ims_session_gen;
 };
-/* Takes the service lock, as ims_service_set_access(). */
+/* Takes the service lock, as ims_service_set_access(). A P-CSCF of a family
+ * the session has no address of is left out until it has one. */
 void ims_service_set_pdu(struct ims_service *svc, const struct ims_pdu_facts *f);
 
 /* What the registration went through, as the worker last published it. */

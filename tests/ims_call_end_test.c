@@ -1819,6 +1819,53 @@ static void test_n4_waits_for_call_end(void)
     printf("test_n4_waits_for_call_end: ok\n");
 }
 
+#ifdef PEER_DUAL
+/*
+ * A call on IPv6 whose registration went over to the IPv4 P-CSCF: the
+ * session's IPv6 prefix changes, the call's address with it. The call ends;
+ * the registration, on IPv4, is not touched.
+ */
+static void test_call_ends_when_only_its_address_goes(void)
+{
+    static struct sip_peer peer;
+    const struct peer_rule rules[] = {
+        { .method = "REGISTER", .act = PEER_ACT_ACCEPT, .expires_s = 600 },
+        { .method = "BYE", .act = PEER_ACT_ACCEPT },
+    };
+    static const uint8_t other[4] = { 10, 60, 0, 9 };
+    struct ims_service *svc = start_ab(&peer, rules, 2);
+    struct ims_service_reg_info i;
+    struct ims_pdu_facts f;
+    struct dlg d;
+    uint32_t id = mo_active(&peer, svc, &d), gen;
+
+    sms_lost_by_timer_f(&peer, svc);
+    assert(register_to(&peer, k_pb, 1, 1000) == 0);
+    assert(wait_until(registered_via_pb, svc, 1000) == 0);
+    expect_live(svc, id);
+    assert(rtp_flowing(200));
+    ims_service_registration_info(svc, &i);
+    gen = i.generation;
+
+    memset(&f, 0, sizeof(f));
+    f.active = true;
+    f.ip.v4 = ue_ip_v4(peer.ue_ip);
+    f.ip.v6 = v6_of(other);
+    f.n_pcscf = 2;
+    f.pcscf[0] = v6_of(k_pa);
+    f.pcscf[1] = ue_ip_v4(k_pb);
+    f.pcscf_gen = 1;
+    (ims_service_set_pdu)(svc, &f);
+    (void)expect_end(svc, id, IMS_CALL_END_NEW_IP, IMS_CALL_CAUSE_NETWORK_LOST, 1000);
+    ms_sleep(300);
+    ims_service_registration_info(svc, &i);
+    assert(i.registered && i.generation == gen && peer_count(&peer, "REGISTER") == 2);
+    assert(peer_count(&peer, "BYE") == 0);
+    finish(svc);
+    printf("test_call_ends_when_only_its_address_goes: ok\n");
+}
+#endif
+
 int main(void)
 {
     if (getenv("TEST_LOG")) {
@@ -1849,6 +1896,9 @@ int main(void)
     RUN(test_call_kept_on_refresh_final_failure);
     RUN(test_call_ends_on_sa_gone);
     RUN(test_pcscf_change_waits_for_call_end);
+#ifdef PEER_DUAL
+    RUN(test_call_ends_when_only_its_address_goes);
+#endif
     RUN(test_pcscf_change_with_call_recovery_trigger_first);
     RUN(test_call_kept_through_request_loss);
     RUN(test_new_ip_initial_registration);

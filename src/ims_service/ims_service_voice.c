@@ -164,7 +164,7 @@ static void sync_identity(struct ims_service *svc)
         id.realm = svc->reg.id.realm;
         id.routes = routes;
         id.n_routes = (size_t)svc->reg.n_service_routes;
-        id.local_ip = svc->bound.ip;
+        id.local_ip = svc->reg.local_ip;
         id.binding = ims_reg_binding(&svc->reg);
         /* Cheap: refreshed every cycle so a re-registration's Service-Route
          * is picked up. */

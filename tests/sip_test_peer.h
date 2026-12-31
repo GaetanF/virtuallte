@@ -996,7 +996,7 @@ PEER_FN void peer_activate_list(struct sip_peer *p, const uint8_t (*list)[4],
 
     memset(&f, 0, sizeof(f));
     f.active = true;
-    f.ip = ue_ip_v4(p->ue_ip);
+    f.ip.v4 = ue_ip_v4(p->ue_ip);
     f.n_pcscf = n;
     peer_ip_list(f.pcscf, list, n);
     f.pcscf_gen = gen;

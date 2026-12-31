@@ -548,7 +548,7 @@ static void test_subscribe_held_lifted_by_new_context(void)
 
             memset(&f, 0, sizeof(f));
             f.active = true;
-            f.ip = ue_ip_v4(peer.ue_ip);
+            f.ip.v4 = ue_ip_v4(peer.ue_ip);
             f.n_pcscf = 1;
             f.pcscf[0] = ue_ip_v4(peer.pcscf_ip);
             f.pcscf_gen = 1;
@@ -612,7 +612,7 @@ static void test_subscribe_no_retry_loop(void)
 
             memset(&f, 0, sizeof(f));
             f.active = true;
-            f.ip = ue_ip_v4(peer.ue_ip);
+            f.ip.v4 = ue_ip_v4(peer.ue_ip);
             f.n_pcscf = 1;
             f.pcscf[0] = ue_ip_v4(peer.pcscf_ip);
             f.pcscf_gen = 1;
