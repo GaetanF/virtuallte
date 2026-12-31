@@ -364,23 +364,27 @@ ifeq ($(UNAME_S),Darwin)
 check-instances:
 	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
 	@$(RUN_IN) --name vlte_sti_instances_test -- echo "SKIP tests/vlte_sti_instances_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
+	@$(RUN_IN) --name vlte_ip_type_test -- echo "SKIP tests/vlte_ip_type_test.sh: the daemon does not build on $(UNAME_S) (needs <linux/usb/raw_gadget.h>)"
 else ifeq ($(HAVE_PJSIP),0)
 check-instances:
 	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
 	@$(RUN_IN) --name vlte_sti_instances_test -- echo "SKIP tests/vlte_sti_instances_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
+	@$(RUN_IN) --name vlte_ip_type_test -- echo "SKIP tests/vlte_ip_type_test.sh: the daemon needs PJSIP (pkg-config libpjproject not found)"
 else ifeq ($(HAVE_LIBCRYPTO),0)
 check-instances:
 	@$(RUN_IN) --name vlte_multi_instance_test -- echo "SKIP tests/vlte_multi_instance_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 	@$(RUN_IN) --name vlte_sti_instances_test -- echo "SKIP tests/vlte_sti_instances_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
+	@$(RUN_IN) --name vlte_ip_type_test -- echo "SKIP tests/vlte_ip_type_test.sh: the daemon needs OpenSSL (pkg-config 'libcrypto >= 3.0' not found)"
 else
 check-instances: $(TARGET) tests/virtuallte-test tests/virtuallte-usim-test tools/bench/fake_core
 	@$(RUN_IN) --name vlte_multi_instance_test -- tests/vlte_multi_instance_test.sh ./$(TARGET)
 	@$(RUN_IN) --name vlte_sti_instances_test -- tests/vlte_sti_instances_test.sh tests/virtuallte-test tests/virtuallte-usim-test tools/bench/fake_core
+	@$(RUN_IN) --name vlte_ip_type_test -- tests/vlte_ip_type_test.sh tests/virtuallte-test tests/virtuallte-usim-test tools/bench/fake_core
 endif
 
 # tests/virtuallte-test: the daemon with the USIM path seam (VLTE_USIM_TEST_ROOT,
-# src/main.c), for tests/vlte_sti_instances_test.sh only: four daemons
-# registered on USIM states the user provisions in a scratch tree. Every
+# src/main.c), for tests/vlte_sti_instances_test.sh and vlte_ip_type_test.sh:
+# daemons registered on USIM states the user provisions in a scratch tree. Every
 # source takes -DUSIM_STATE_TESTING (struct usim_paths changes with it), so
 # it builds from the sources, never from the daemon's objects; it is never
 # installed, and the daemon is checked not to carry the seam (below).
