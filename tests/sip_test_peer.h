@@ -67,6 +67,9 @@
 #include "../src/ims_service/ims_ip.h"
 #include "../src/ims_service/ims_service.h"
 #include "esp_test_peer.h"
+#ifdef PEER_V6
+#include "sip_peer_v6.h"
+#endif
 
 #define PEER_MAX_MSG 8192
 #define PEER_FN static __attribute__((unused))

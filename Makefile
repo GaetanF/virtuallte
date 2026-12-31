@@ -76,6 +76,11 @@ TESTS += ims_secagree_test ue_sm_backoff_test ue_qos_test ims_levels_test ims_re
 TESTS += fake_core_suci_test fake_core_nas_auth_test
 TESTS += ue_usim_sqn_test usim_state_bridge_test
 TESTS += ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_flow_test
+# The same scenarios with the UE and the P-CSCF on IPv6 (tests/sip_peer_v6.h).
+IMS_V6_TESTS := ims_sip_flow_v6_test ims_call_flow_v6_test ims_call_end_v6_test ims_sip_recovery_v6_test
+# And with the first P-CSCF on IPv6, the others on IPv4.
+IMS_DUAL_TESTS := ims_call_end_dual_test ims_sip_recovery_dual_test
+TESTS += $(IMS_V6_TESTS) $(IMS_DUAL_TESTS) ims_dual_stack_test
 TESTS += esp_test_peer_test ims_service_ipsec_test ims_ipsec_enable_test
 TESTS += ipv4_frag_test ue_up_frag_test
 TESTS += ue_ip_addr_test ue_slaac_test ue_up_ipv6_test
@@ -152,7 +157,7 @@ endif
 # PJSIP at both compile and link time.
 PJSIP_TESTS := ims_shutdown_test ims_clock_step_test ims_sip_tools_test ims_sip_recovery_test ims_cireg_test ims_regevent_flow_test ims_register_identity_test ims_sip_flow_test ims_call_flow_test ims_call_end_test ims_media_test ims_aka_conformance_test \
 	       ue_worker_test ue_autonomous_integration_test mbim_core_queues_test usim_state_bridge_test \
-	       esp_test_peer_test ims_service_ipsec_test ims_ipsec_enable_test
+	       esp_test_peer_test ims_service_ipsec_test ims_ipsec_enable_test $(IMS_V6_TESTS) $(IMS_DUAL_TESTS) ims_dual_stack_test
 
 UNAME_S := $(shell uname -s)
 
@@ -750,6 +755,16 @@ tests/ims_call_flow_test: tests/ims_call_flow_test.c tests/sip_test_peer.h $(IMS
 
 tests/ims_call_end_test: tests/ims_call_end_test.c tests/sip_test_peer.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_wire.c src/at/at_redact.c src/common/utils.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS)
+
+IMS_V6_DEPS = tests/sip_test_peer.h tests/sip_peer_v6.h $(IMS_SRC) src/runtime/ue_instance_config.c src/runtime/ue_plmn.c src/common/log.c src/ue_engine/ue_nas_security.c src/ue_engine/ue_usim_sqn.c src/mbim_frontend/mbim_voice.c src/mbim_frontend/mbim_wire.c src/at/at_redact.c src/common/utils.c
+$(addprefix tests/,$(IMS_V6_TESTS)): tests/%_v6_test: tests/%_test.c $(IMS_V6_DEPS)
+	$(CC) $(CPPFLAGS) -DPEER_V6 $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
+
+$(addprefix tests/,$(IMS_DUAL_TESTS)): tests/%_dual_test: tests/%_test.c $(IMS_V6_DEPS)
+	$(CC) $(CPPFLAGS) -DPEER_V6 -DPEER_DUAL $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
+
+tests/ims_dual_stack_test: tests/ims_dual_stack_test.c $(IMS_V6_DEPS)
+	$(CC) $(CPPFLAGS) -DPEER_V6 -DPEER_DUAL $(CFLAGS) -o $@ $(filter %.c,$^) $(LDLIBS) -lm
 
 # Both register through a real state bridge: a provisioned USIM state on
 # injected paths (tests/usim_test_tree.h), -DUSIM_STATE_TESTING on every
