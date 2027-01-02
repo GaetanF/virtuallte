@@ -5082,7 +5082,8 @@ static void test_refresh_after_503_to_reauth_answer_carries_no_answer(void)
     struct peer_msg r2;
     char v[1024];
 
-    reauth_start(&ra, &peer, &esp, rules, 4);
+    /* The refresh goes out at half of the 8 s binding. */
+    reauth_start_wait(&ra, &peer, &esp, rules, 4, 5000);
     assert(peer_wait(&peer, "REGISTER", 3000, &r2) == 0);
     assert(r2.esp_set == ra.sm7.esp_set && same_call_id(&ra.ref, &r2));
     hdr_of(&r2, "Authorization", v, sizeof(v));
