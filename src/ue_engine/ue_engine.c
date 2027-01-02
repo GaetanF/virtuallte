@@ -3106,12 +3106,14 @@ static void engine_ipv6_update(struct ue_context *ctx)
     for (int k = 0; k < 2; k++) {
         struct ue_sm_ctx *sm = k ? &ctx->sm_ims : &ctx->sm;
         struct ue_engine_runtime_ip *ip = k ? &ctx->ims_ip : &sm->ip;
-        struct ue_engine_runtime_ip was = *ip;
+        struct ue_engine_runtime_ip was;
         struct ue_ip_addr a;
 
         if (sm->state != UE_SM_ACTIVE || sm->psi < 1 || sm->psi > 15 ||
             !(psis & (1u << sm->psi)))
             continue;
+        /* Copied whole, padding included: compared with memcmp. */
+        memcpy(&was, ip, sizeof(was));
         ue_up_get_ipv6(&ctx->up, sm->psi, ip);
         a = ue_ip_v6(ip->ipv6_addr);
         LOG_INF(SM, "%s session IPv6 address: %s", k ? "IMS" : "host",
