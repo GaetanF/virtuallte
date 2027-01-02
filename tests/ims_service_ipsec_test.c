@@ -5583,6 +5583,9 @@ static void test_pcscf_restart_bootstrap_with_security_client(void)
     a_set = status_role(svc, IMS_IPSEC_ROLE_CUR, NULL);
     assert(a_set != 0);
     rearm(&peer, 0x55, SQN, false, SRV2, &v);
+    /* B's 200, within a millisecond of the bootstrap, ends the level: the
+     * bootstrap's answer is held until the level has been read. */
+    peer_stall(&peer, "REGISTER", pb, 1, 200);
     assert(peer_wait(&peer, "REGISTER", 3000, &r) == 0 && r.esp_set == sm7.esp_set);
     for (;;) {
         assert(peer_wait(&peer, "REGISTER", 6000, &b) == 0);
@@ -5600,7 +5603,9 @@ static void test_pcscf_restart_bootstrap_with_security_client(void)
     assert(!set_held(svc, a_set));
     /* No SMS leaves unprotected meanwhile. */
     rc = ims_service_submit_sms(svc, k_sms, sizeof(k_sms), &ref);
-    assert(peer_wait(&peer, "REGISTER", 2000, &b7) == 0);
+    do      /* the same bootstrap may be sent again, its answer held */
+        assert(peer_wait(&peer, "REGISTER", 2000, &b7) == 0);
+    while (!strcmp(b.text, b7.text));
     assert(b7.esp_set >= 0 && b7.esp_set != sm7.esp_set && !memcmp(b7.dst_ip, pb, 4));
     assert(wait_until(is_registered, svc, 2000) == 0);
     WAIT_INFO(svc, i.status.n_sets == 1 && role_of(&i.status, IMS_IPSEC_ROLE_CUR, NULL) != 0);
