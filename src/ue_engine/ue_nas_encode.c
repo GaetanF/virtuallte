@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "../common/log.h"
+#include "../common/secure_zero.h"
 
 /*
  * BCD encode helper: pack two decimal digits into one byte.
@@ -502,8 +503,8 @@ int ue_nas_build_initial_registration(uint8_t *out, size_t cap,
                                        full, (size_t)full_len,
                                        "initial Registration Request");
 out:
-    memset(full, 0, sizeof(full));
-    memset(outer, 0, sizeof(outer));
+    secure_zero(full, sizeof(full));
+    secure_zero(outer, sizeof(outer));
     return n;
 }
 
@@ -585,8 +586,8 @@ int ue_nas_build_service_request(uint8_t *out, size_t cap,
     n = protect_initial_with_container(out, cap, sec, outer, head,
                                        sizeof(outer), full, full_len,
                                        "Service Request");
-    memset(full, 0, sizeof(full));
-    memset(outer, 0, sizeof(outer));
+    secure_zero(full, sizeof(full));
+    secure_zero(outer, sizeof(outer));
     return n;
 }
 
