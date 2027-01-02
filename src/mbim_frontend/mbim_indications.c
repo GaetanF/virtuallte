@@ -386,7 +386,7 @@ bool mbim_indications_emit_lte_attach_status(mbim_indications_enqueue_fn enqueue
     mbim_wire_append_string(&b, "", &pwd_ref);
 
     put_le32(&s->lteattachstate, attach_state);
-    put_le32(&s->iptype, state->ip.pdu_type);
+    put_le32(&s->iptype, state ? state->ip.pdu_type : 0);
     mbim_wire_put_string(&s->accessstring, acc_ref);
     mbim_wire_put_string(&s->username, usr_ref);
     mbim_wire_put_string(&s->password, pwd_ref);

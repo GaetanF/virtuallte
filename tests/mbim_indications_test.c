@@ -433,6 +433,30 @@ static void test_enqueue_failure_allows_retry(void)
     assert(le32(p + 4) == 42);
 }
 
+/* The attached access point and its type; without a state: detached. */
+static void test_lte_attach_status(void)
+{
+    struct modem_state st;
+    struct capture c = {0};
+    const uint8_t *p;
+
+    memset(&st, 0, sizeof(st));
+    st.packet_attached = true;
+    st.ip.pdu_type = 3;
+    snprintf(st.apn, sizeof(st.apn), "ims");
+    assert(mbim_indications_emit_lte_attach_status(capture_enqueue, &c, &st));
+    p = assert_indication(&c, UUID_BASIC_CONNECT_EXTENSIONS,
+                          MBIM_EXT_CID_LTE_ATTACH_STATUS, 48);
+    assert(le32(p + 0) == 1 && le32(p + 4) == 3);
+    assert(le32(p + 12) == 6);                  /* "ims" in UTF-16 */
+
+    c.count = 0;
+    assert(mbim_indications_emit_lte_attach_status(capture_enqueue, &c, NULL));
+    p = assert_indication(&c, UUID_BASIC_CONNECT_EXTENSIONS,
+                          MBIM_EXT_CID_LTE_ATTACH_STATUS, 40);
+    assert(le32(p + 0) == 0 && le32(p + 4) == 0 && le32(p + 12) == 0);
+}
+
 int main(void)
 {
     test_sms_store_status();
@@ -445,6 +469,7 @@ int main(void)
     test_connect_deactivated_indication_fields();
     test_ip_configuration_indication_fields();
     test_ip_configuration_ipv6();
+    test_lte_attach_status();
     test_radio_state();
     test_subscriber_ready_status();
     test_enqueue_failure_allows_retry();
